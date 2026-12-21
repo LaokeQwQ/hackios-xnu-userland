@@ -25,6 +25,12 @@
 #   COMPILE_ONLY=1   compile into obj/ and stage into root/, then stop before any image is made
 #   FLASHBOOT_ONLY=1 with FLASHBOOT=1 CRYPTEXES=flash, compile stage0 and build a K90 boot volume
 set -e
+# Only stage the requested jobs by default. The K90 packager adds its own filtered set.
+case "${REST-0}" in
+1) REST_ARG=--rest ;;
+0) REST_ARG= ;;
+*) echo "build.sh: REST must be 0 or 1" >&2; exit 1 ;;
+esac
 cd "$(dirname "$(readlink -f "$0")")"
 for _d in "$PWD/../../hackios-xnu-kernel/xnu-deps/host/bin" "$PWD/../xnu-deps/host/bin"; do
 	[ -d "$_d" ] && PATH="$_d:$PATH"
@@ -408,7 +414,7 @@ PY
 	cp com.annibale.demo.plist com.annibale.wifi.plist com.annibale.trollstore.plist com.annibale.orientd.plist root/LaunchDaemons/
 	VOLUME=""
 	[ -n "$FLASHBOOT" ] && [ -f $IOS/rootfs.slt ] && VOLUME="--root-volume $IOS/rootfs.slt"
-	[ -n "$IOS_JOBS" ] && OSLOG=${OSLOG-com.apple.backboardd} ./mkjobs.py ${REST:+--rest} $VOLUME $IOS/rootfs root/LaunchDaemons $IOS_JOBS
+	[ -n "$IOS_JOBS" ] && OSLOG=${OSLOG-com.apple.backboardd} ./mkjobs.py $REST_ARG $VOLUME $IOS/rootfs root/LaunchDaemons $IOS_JOBS
 fi
 
 # the GPU firmware Qualcomm redistributes is in the repository (firmware-gen8/README.md); ../fw-gpu holds

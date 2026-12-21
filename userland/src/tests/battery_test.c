@@ -9,9 +9,13 @@
  *   battery_test open URL   have SpringBoard open a URL, such as prefs:root=BATTERY_USAGE (Settings >
  *                           Battery): for screenshots of a page that is hard to reach by touches alone
  *                           (needs the entitlement in battery_test.entitlements, which build.sh signs in)
- *   battery_test powerlog   what iOS's power log (aggregated, CurrentPowerlog.PLSQL) has collected: every
- *                           table with rows, how many and over what time; one row of each of the accounting
- *                           tables Settings > Battery reads (the energy per application comes from them)
+ *   battery_test usage      gauge readings and observed unplugged discharge by boot hour.
+ *                           0 = rows, 1 = unavailable, 2 = no covered interval yet.
+ *   battery_test display    requested display-on and known time by boot hour, not per-app use.
+ *                           Exit codes as for usage.
+ *   battery_test powerlog   summarize table counts and numeric timestamp spans without dumping event rows.
+ *                           0 = positive interval, 1 = incomplete read, 2 = no interval. None of these
+ *                           proves that Settings has per-app usage data.
  *   battery_test publish    publish a type 2 test power source through IOPSCreatePowerSource /
  *                           IOPSSetPowerSourceDetails and read the power source lists back: whether the
  *                           test source appears tells powerd's serving side apart from the kernel
@@ -21,7 +25,6 @@
 #include <IOKit/IOKitLib.h>
 #include <dlfcn.h>
 #include <glob.h>
-#include <sqlite3.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -107,8 +110,170 @@ kernel(const char *name)
 	int value = -1;
 	size_t size = sizeof(value);
 
-	sysctlbyname(name, &value, &size, NULL, 0);
+	if (sysctlbyname(name, &value, &size, NULL, 0) != 0 || size != sizeof(value)) {
+		return -1;
+	}
 	return value;
+}
+
+/* Gauge readings only, not a reconstruction of Settings' battery health.
+ * The kernel retains the last complete capacity and cycle readings. Zero is
+ * valid for SOH and cycles, but means unknown for the two capacities. */
+static void
+show_gauge(void)
+{
+	static const struct {
+		const char *name, *unit;
+		int minimum, maximum;
+	} fields[] = {
+		{ "kern.annibale.battery_soh_percent", "%", 0, 100 },
+		{ "kern.annibale.battery_cycles", "", 0, 65535 },
+		{ "kern.annibale.battery_full_uah", " uAh", 1, 32767000 },
+		{ "kern.annibale.battery_design_uah", " uAh", 1, 32767000 },
+	};
+	char text[sizeof(fields) / sizeof(fields[0])][24];
+
+	for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+		int value = kernel(fields[i].name);
+
+		if (value < fields[i].minimum || value > fields[i].maximum) {
+			snprintf(text[i], sizeof(text[i]), "n/a");
+		} else {
+			snprintf(text[i], sizeof(text[i]), "%d%s", value, fields[i].unit);
+		}
+	}
+	printf("battery_test: gauge: SOH %s, cycles %s, learned full %s, design %s\n", text[0], text[1], text[2], text[3]);
+}
+
+/* Accept complete snapshots only. Missing support and header-only snapshots
+ * have different exit codes. A read does not start a power capture. */
+static const char *
+history_rows(const char *key, const char *header, char *data, size_t capacity)
+{
+	size_t n = capacity;
+	size_t len = strlen(header);
+
+	if (sysctlbyname(key, data, &n, NULL, 0) != 0 ||
+	    n <= len || n > capacity || data[n - 1] != '\0' ||
+	    data[n - 2] != '\n' || memchr(data, '\0', n - 1) != NULL ||
+	    memcmp(data, header, len) != 0) {
+		return NULL;
+	}
+	return data + len;
+}
+
+/* Accept canonical unsigned fields only. At most nine decimal digits
+ * fit the largest per-hour value (163840000 uWh). */
+static int
+history_field(const char **cursor, char separator, unsigned limit, unsigned *out)
+{
+	const char *p = *cursor;
+	unsigned value = 0;
+
+	while (*p >= '0' && *p <= '9') {
+		if (p - *cursor == 9 || (p != *cursor && value == 0)) {
+			return 0;
+		}
+		value = value * 10 + (unsigned)(*p++ - '0');
+	}
+	if (p == *cursor || *p != separator || value > limit) {
+		return 0;
+	}
+	*out = value;
+	*cursor = p + 1;
+	return 1;
+}
+
+/* Both histories cover a single 24-hour ring, allowing gaps. A uint64_t
+ * nanosecond boot clock cannot represent hours past 5124095. */
+static int
+history_interval(const char **cursor, unsigned *first, unsigned *previous, unsigned *total, unsigned *covered)
+{
+	unsigned hour;
+
+	if (!history_field(cursor, ' ', 5124095, &hour) ||
+	    !history_field(cursor, ' ', 3600000, covered) || !*covered ||
+	    (*total && (hour <= *previous || hour - *first >= 24))) {
+		return 0;
+	}
+	if (!*total) {
+		*first = hour;
+	}
+	*previous = hour;
+	*total += *covered;
+	return 1;
+}
+
+static int
+show_usage(void)
+{
+	static const char header[] = "boot_hour covered_ms discharge_uAh discharge_uWh\n";
+	char data[4096];
+	const char *p = history_rows("kern.annibale.battery_usage", header, data, sizeof(data));
+	unsigned first = 0, previous = 0, total = 0;
+	unsigned long long charge = 0, energy = 0;
+
+	if (!p) {
+		goto unavailable;
+	}
+	while (*p) {
+		unsigned covered, uah, uwh;
+
+		/* Match the gauge's 32768 mA and 5000 mV bounds and the
+		 * kernel's round-to-nearest conversion for each interval. */
+		if (!history_interval(&p, &first, &previous, &total, &covered) ||
+		    !history_field(&p, ' ', (32768000ULL * covered + 1800000) / 3600000, &uah) ||
+		    !history_field(&p, '\n', (163840000ULL * covered + 1800000) / 3600000, &uwh)) {
+			goto unavailable;
+		}
+		charge += uah;
+		energy += uwh;
+	}
+	show_gauge();
+	if (!total) {
+		puts("battery_test: no measured discharge intervals");
+		return 2;
+	}
+	fputs(data, stdout);
+	printf("battery_test: observed discharge %llu uAh, %llu uWh, covered %u ms\n", charge, energy, total);
+	return 0;
+
+unavailable:
+	puts("battery_test: discharge history unavailable");
+	return 1;
+}
+
+static int
+show_display(void)
+{
+	static const char header[] = "boot_hour known_ms requested_on_ms\n";
+	char data[4096];
+	const char *p = history_rows("kern.annibale.display_usage", header, data, sizeof(data));
+	unsigned first = 0, previous = 0, known = 0, on = 0;
+
+	if (!p) {
+		goto unavailable;
+	}
+	if (!*p) {
+		puts("battery_test: no known display intervals");
+		return 2;
+	}
+	while (*p) {
+		unsigned covered, requested;
+
+		if (!history_interval(&p, &first, &previous, &known, &covered) ||
+		    !history_field(&p, '\n', covered, &requested)) {
+			goto unavailable;
+		}
+		on += requested;
+	}
+	fputs(data, stdout);
+	printf("battery_test: display requested on %u ms, known %u ms (not unlock time)\n", on, known);
+	return 0;
+
+unavailable:
+	puts("battery_test: display history unavailable");
+	return 1;
 }
 
 static void
@@ -127,6 +292,7 @@ once(void)
 	    kernel("kern.annibale.battery_temperature_c"), kernel("kern.annibale.battery_present"),
 	    kernel("kern.annibale.battery_charger_present"), kernel("kern.annibale.battery_charging"),
 	    kernel("kern.annibale.battery_from_dsp"));
+	show_gauge();
 	if (service != 0) {
 		CFMutableDictionaryRef properties = NULL;
 		io_name_t name = "";
@@ -302,77 +468,24 @@ open_url(const char *text)
 	return result ? 0 : 1;
 }
 
-/* the power log's database, read only (aggregated keeps writing it) */
+#include "battery_powerlog.inc"
+
 static int
 powerlog(void)
 {
-	glob_t found;
-	sqlite3 *db;
-	sqlite3_stmt *tables;
+	glob_t found = {0};
+	int result = 1;
 
-	if (glob("/private/var/containers/Shared/SystemGroup/*/Library/BatteryLife/CurrentPowerlog.PLSQL", 0, NULL, &found) != 0 ||
-	    found.gl_pathc == 0) {
-		printf("battery_test: no power log database (is aggregated running?)\n");
-		return 1;
+	if (glob("/private/var/containers/Shared/SystemGroup/*/Library/BatteryLife/CurrentPowerlog.PLSQL",
+	    0, NULL, &found) != 0 || found.gl_pathc == 0) {
+		printf("battery_test: cannot locate the power log database\n");
+	} else if (found.gl_pathc != 1) {
+		printf("battery_test: multiple power log databases; cannot identify the current one\n");
+	} else {
+		result = powerlog_report(found.gl_pathv[0]);
 	}
-	printf("battery_test: the power log: %s\n", found.gl_pathv[0]);
-	if (sqlite3_open_v2(found.gl_pathv[0], &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
-		printf("battery_test: cannot open it: %s\n", sqlite3_errmsg(db));
-		return 1;
-	}
-	sqlite3_busy_timeout(db, 2000);
-	if (sqlite3_prepare_v2(db, "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name", -1, &tables, NULL) != SQLITE_OK) {
-		printf("battery_test: cannot list its tables: %s\n", sqlite3_errmsg(db));
-		return 1;
-	}
-	while (sqlite3_step(tables) == SQLITE_ROW) {
-		const char *name = (const char *)sqlite3_column_text(tables, 0);
-		char query[512];
-		sqlite3_stmt *count;
-		long rows = 0;
-		double first = 0, last = 0;
-
-		snprintf(query, sizeof(query), "SELECT COUNT(*), MIN(timestamp), MAX(timestamp) FROM \"%s\"", name);
-		if (sqlite3_prepare_v2(db, query, -1, &count, NULL) != SQLITE_OK) {
-			snprintf(query, sizeof(query), "SELECT COUNT(*), 0, 0 FROM \"%s\"", name);
-			if (sqlite3_prepare_v2(db, query, -1, &count, NULL) != SQLITE_OK) {
-				continue;
-			}
-		}
-		if (sqlite3_step(count) == SQLITE_ROW) {
-			rows = sqlite3_column_int64(count, 0);
-			first = sqlite3_column_double(count, 1);
-			last = sqlite3_column_double(count, 2);
-		}
-		sqlite3_finalize(count);
-		if (rows == 0) {
-			continue;
-		}
-		printf("battery_test: powerlog %-70s %6ld rows, %.0f s from the first to the last\n", name, rows, last - first);
-		if (strncmp(name, "PLAccountingOperator", 20) == 0 || strncmp(name, "PLBatteryAgent_EventBackward_Battery", 36) == 0) {
-			sqlite3_stmt *row;
-
-			snprintf(query, sizeof(query), "SELECT * FROM \"%s\" ORDER BY ID DESC LIMIT 1", name);
-			if (sqlite3_prepare_v2(db, query, -1, &row, NULL) == SQLITE_OK) {
-				if (sqlite3_step(row) == SQLITE_ROW) {
-					char line[1024] = "";
-
-					for (int c = 0; c < sqlite3_column_count(row) && strlen(line) < sizeof(line) - 80; c++) {
-						const unsigned char *v = sqlite3_column_text(row, c);
-
-						snprintf(line + strlen(line), sizeof(line) - strlen(line), " %s=%.40s", sqlite3_column_name(row, c),
-						    v ? (const char *)v : "-");
-					}
-					printf("battery_test: powerlog   the last row:%s\n", line);
-				}
-				sqlite3_finalize(row);
-			}
-		}
-	}
-	sqlite3_finalize(tables);
-	sqlite3_close(db);
 	globfree(&found);
-	return 0;
+	return result;
 }
 
 int
@@ -380,6 +493,12 @@ main(int argc, char **argv)
 {
 	if (argc > 2 && strcmp(argv[1], "open") == 0) {
 		return open_url(argv[2]);
+	}
+	if (argc > 1 && strcmp(argv[1], "usage") == 0) {
+		return show_usage();
+	}
+	if (argc > 1 && strcmp(argv[1], "display") == 0) {
+		return show_display();
 	}
 	if (argc > 1 && strcmp(argv[1], "powerlog") == 0) {
 		return powerlog();

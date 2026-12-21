@@ -27,6 +27,15 @@ services also retain their native fast-pass tasks and scheduling criteria. RunAt
 and the remaining startup triggers are removed. Left out: jobs without Mach services (nothing could
 ever start them), jobs whose program will not be there at run time, and those in DENY, which
 drive hardware that is not there or do things nobody wants here.
+
+SCREEN_TIME_EVENTS=1 is an opt-in experiment for --rest. Keep the stock Screen Time and
+Managed Settings post-install migrations and managed-settings changes, plus native activity registration and clock-change notifications.
+It does not admit any extra jobs: dmd still needs ALLOW=com.apple.dmd (as in the K90 packager).
+Unset the variable to restore the previous on-demand policy.
+
+USB_DEVICE_EVENTS=1 keeps the original USB cable match on the explicitly named local job
+and configd's original startup policy. It requires a matching packager trial. There is no
+USB controller implementation here, no new listener and no change to pairing decisions.
 """
 import os
 import plistlib
@@ -199,6 +208,8 @@ if '--root-volume' in args:
 args = [a for a in args if a != '--rest']
 src_root, dest, labels = args[0], args[1], args[2:]
 oslog = os.environ.get('OSLOG', '').split()
+screen_time_events = os.environ.get('SCREEN_TIME_EVENTS') == '1'
+usb_device_events = os.environ.get('USB_DEVICE_EVENTS') == '1'
 src = f'{src_root}/System/Library/LaunchDaemons'
 # A program in a cryptex -- on a device a volume of its own, grafted at /System/Cryptexes/NAME (eight of
 # Safari's daemons are in the App cryptex) -- is looked for where fetch.sh unpacked that cryptex, beside
@@ -268,6 +279,73 @@ def normalize_job_plist(job, flags):
     if isinstance(ms, dict):
         job['MachServices'] = {k: v for k, v in ms.items() if v is not False}
     return job
+
+
+SCREEN_TIME_MIGRATIONS = {
+    'com.apple.ScreenTimeAgent': ('com.apple.screentime.task.shadow-migration',),
+    'com.apple.ManagedSettingsAgent': ('com.apple.ManagedSettingsAgent.PostInstall-Migration',
+                                       'com.apple.ManagedSettingsAgent.system.PostInstall-Migration'),
+}
+SCREEN_TIME_SUBSCRIPTIONS = {
+    'com.apple.UsageTrackingAgent': ('com.apple.UsageTrackingAgent.effective-settings.changed',
+                                     'deviceActivity'),
+    'com.apple.dmd': ('com.apple.dmd.effective-settings', 'screenTime'),
+}
+
+
+USAGE_NOTIFICATIONS = {
+    'SignificantTimeChangeNotification',
+    'com.apple.UsageTrackingAgent.registration.application',
+    'com.apple.UsageTrackingAgent.registration.now-playing',
+    'com.apple.UsageTrackingAgent.registration.video',
+    'com.apple.UsageTrackingAgent.registration.web-domain',
+}
+
+
+def usb_host_event(job):
+    # Fail closed on a different build's resource match. Never invent a USBHost resource.
+    topic = 'com.apple.iokit.matching'
+    name = 'com.apple.lockdown.USBHost'
+    match = job.get('LaunchEvents', {}).get(topic, {}).get(name)
+    if (job.get('Label') != 'com.apple.mobile.lockdown' or not isinstance(match, dict)
+            or match.get('IOProviderClass') != 'IOResources'
+            or match.get('IOMatchAll') is not True or match.get('IOMatchLaunchStream') is not True
+            or match.get('IOPropertyMatch') != {'AppleUSBCableType': 'USBHost'}):
+        raise ValueError('unexpected USBHost matching criteria')
+    return {topic: {name: match}}
+
+
+def screen_time_triggers(label, events):
+    """Select existing 23G90 declarations; never invent a trigger or loosen its criteria."""
+    retained = {}
+    if label in SCREEN_TIME_MIGRATIONS:
+        topic = 'com.apple.bg.system.task'
+        tasks = events.get(topic)
+        if not isinstance(tasks, dict):
+            return {}
+        selected = {name: task for name, task in tasks.items()
+                    if name in SCREEN_TIME_MIGRATIONS[label] and isinstance(task, dict)
+                    and task.get('PostInstall') is True and task.get('RequiresBuddyComplete') is True}
+        if selected:
+            return {topic: selected}
+    elif label in SCREEN_TIME_SUBSCRIPTIONS:
+        topic = 'com.apple.ManagedSettings.effective-settings.changed'
+        name, group = SCREEN_TIME_SUBSCRIPTIONS[label]
+        subscriptions = events.get(topic)
+        declaration = subscriptions.get(name) if isinstance(subscriptions, dict) else None
+        groups = declaration.get('SettingsGroups') if isinstance(declaration, dict) else None
+        if isinstance(groups, list) and group in groups:
+            # dmd handles account, screenTime and shield in the same native subscription.
+            retained[topic] = {name: declaration}
+    if label == 'com.apple.UsageTrackingAgent':
+        topic = 'com.apple.notifyd.matching'
+        notifications = events.get(topic)
+        if isinstance(notifications, dict):
+            selected = {name: item for name, item in notifications.items()
+                        if name in USAGE_NOTIFICATIONS and item == {'Notification': name}}
+            if selected:
+                retained[topic] = selected
+    return retained
 
 
 FEATURE_FLAGS = load_feature_flags(src_root)
@@ -340,8 +418,11 @@ for label in labels:
             raise ValueError('unexpected lockdownd socket layout')
         sockets['MyIPv4Socket']['SockNodeName'] = '127.0.0.1'
         sockets['MyIPv6Socket']['SockNodeName'] = '::1'
+        event = usb_host_event(job) if usb_device_events else None
         for key in ('RemoteServices', 'LaunchEvents', 'RunAtLoad'):
             job.pop(key, None)
+        if event:
+            job['LaunchEvents'] = event
     with open(f'{dest}/{label}.plist', 'wb') as f:
         plistlib.dump(job, f, fmt=plistlib.FMT_BINARY)
     program = job.get('Program') or job['ProgramArguments'][0]
@@ -371,6 +452,8 @@ if rest:
         retained = {}
         if events.get('com.apple.xpc.activity'):
             retained['com.apple.xpc.activity'] = events['com.apple.xpc.activity']
+        if screen_time_events and job.get('Label') == label:
+            retained.update(screen_time_triggers(label, events))
         # On 23G90 accessoryd owns the iAP2 transport. Leave USB and NFC
         # matching off while preserving the stock wireless CarPlay triggers.
         if label == 'com.apple.accessoryd' and 'com.apple.accessoryd.btServiceMatching' in events:
@@ -384,6 +467,13 @@ if rest:
             attached = 'com.apple.carkit.carplay-attached'
             if attached in notifications:
                 retained['com.apple.notifyd.matching'] = {attached: notifications[attached]}
+            # Only carkitd subscribes to capability changes on 23G90. Don't pull in
+            # locationd vehicle notifications or driving-mode changes with it.
+            changed = 'com.apple.carkit.capabilities-changed'
+            criteria = notifications.get(changed)
+            if (label == 'com.apple.carkitd' and job.get('Label') == label
+                    and isinstance(criteria, dict) and criteria.get('Notification') == changed):
+                retained.setdefault('com.apple.notifyd.matching', {})[changed] = criteria
         # nsurlsessiond uses this event to wake weatherd for its background sessions.
         if label == 'com.apple.weatherd' and events.get('com.apple.nsurlsessiond-events'):
             retained['com.apple.nsurlsessiond-events'] = events['com.apple.nsurlsessiond-events']
@@ -393,8 +483,16 @@ if rest:
                         if 'FastPassTask' in task.get('NonRepeatingTask', {})}
             if fastpass:
                 retained['com.apple.bg.system.task'] = fastpass
+        if usb_device_events and label == 'com.apple.configd':
+            if (job.get('Label') != label or job.get('KeepAlive') is not True
+                    or job['MachServices'].get('com.apple.SystemConfiguration.USBDeviceConfig') is not True):
+                raise ValueError('unexpected configd USB service or launch policy')
+            retained_keepalive = True
+        else:
+            retained_keepalive = False
         for key in startup_triggers:
-            job.pop(key, None)
+            if key != 'KeepAlive' or not retained_keepalive:
+                job.pop(key, None)
         if retained:
             job['LaunchEvents'] = retained
         if label == 'com.apple.timed':

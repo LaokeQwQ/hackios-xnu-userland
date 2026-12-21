@@ -10,6 +10,39 @@ import unittest
 
 
 class JobGenerationTest(unittest.TestCase):
+    def test_build_rest_flag_is_strict(self):
+        # Run just the option parsing and the real invocation with a recorder
+        # in place of mkjobs. Never build a root, start a daemon or use a device.
+        script = Path(__file__).with_name('build.sh').read_text(encoding='utf-8')
+        parse = script[script.index('case "${REST-'):].split('esac', 1)[0] + 'esac'
+        call, = [line for line in script.splitlines() if './mkjobs.py ' in line]
+        command = parse + '\n' + call.replace('./mkjobs.py ', 'printf "%s\\n" ')
+        import shutil
+        shell = shutil.which('bash')
+        if os.name == 'nt':
+            git = shutil.which('git')
+            bash = Path(git).parents[1] / 'bin' / 'bash.exe' if git else None
+            shell = str(bash) if bash and bash.is_file() else None
+        if not shell:
+            self.skipTest('requires Bash to execute the userland build argument check')
+        for value in (None, '0', '1', '', 'yes', '2'):
+            with self.subTest(rest=value):
+                env = dict(os.environ, IOS='ios', VOLUME='', IOS_JOBS='example.a example.b')
+                env.pop('REST', None)
+                if value is not None:
+                    env['REST'] = value
+                result = subprocess.run([shell, '--noprofile', '--norc', '-c', command],
+                                        env=env, capture_output=True, text=True, timeout=10)
+                if value not in (None, '0', '1'):
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('REST must be 0 or 1', result.stderr)
+                    self.assertEqual(result.stdout, '')
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    prefix = ['--rest'] if value == '1' else []
+                    self.assertEqual(result.stdout.splitlines(),
+                                     prefix + ['ios/rootfs', 'root/LaunchDaemons', 'example.a', 'example.b'])
+
     def test_system_keybag_services(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -44,17 +77,26 @@ class JobGenerationTest(unittest.TestCase):
             bt = 'com.apple.bluetooth.connections'
             notify = 'com.apple.notifyd.matching'
             match = 'com.apple.accessoryd.btServiceMatching'
-            attached = {'com.apple.carkit.carplay-attached': {'Notification': 'attached'}}
+            attached = {'com.apple.carkit.carplay-attached': {'Notification': 'com.apple.carkit.carplay-attached'}}
+            changed = 'com.apple.carkit.capabilities-changed'
+            car_notifications = {**attached, changed: {'Notification': changed}}
             car = {'CarPlay': {'serviceUUIDs': ['test-service']}}
             transport = {match: {'service': {'IOMatchLaunchStream': True}}}
             expected = {'accessoryd': transport, 'caraccessoryd': {notify: attached},
-                        'carkitd': {bt: car, notify: attached}, 'other': {}}
-            events = {**transport, bt: dict(car, Other={}), notify: dict(attached, Other={}),
-                      'com.apple.iokit.matching': {'usbHost': {}}}
+                        'carkitd': {bt: car, notify: car_notifications}, 'other': {}}
+            notifications = dict(car_notifications)
+            for other in ('com.apple.locationd.vehicle.connected', 'com.apple.locationd.vehicle.disconnected',
+                          'com.apple.vehiclePolicy.DNDMode'):
+                notifications[other] = {'Notification': other}
+            events = {**transport, bt: dict(car, Other={}), notify: notifications,
+                      'com.apple.iokit.matching': {'com.apple.accessoryd.matching.usbHost': {
+                          'IOProviderClass': 'IOUSBHostInterface', 'IOMatchLaunchStream': True,
+                          'IOPropertyMatch': {'SupportsIAP': True}}},
+                      'com.apple.accessoryd.nf-events': {'com.apple.accessoryd.nf-events': {}}}
             for name in [*expected, 'dockaccessoryd']:
                 label = 'com.apple.' + name
                 job = dict(Label=label, Program='/usr/libexec/worker', MachServices={label: True},
-                           LaunchEvents=events, RunAtLoad=True)
+                           LaunchEvents=events, RunAtLoad=True, KeepAlive=True)
                 (daemons / (label + '.plist')).write_bytes(plistlib.dumps(job))
             subprocess.run([sys.executable, str(Path(__file__).with_name('mkjobs.py')), '--rest',
                             str(root), str(out)], check=True, env=dict(os.environ, ALLOW=''),
@@ -64,6 +106,31 @@ class JobGenerationTest(unittest.TestCase):
                 job = plistlib.loads((out / f'com.apple.{name}.plist').read_bytes())
                 self.assertEqual(job.get('LaunchEvents', {}), triggers)
                 self.assertNotIn('RunAtLoad', job)
+                self.assertNotIn('KeepAlive', job)
+
+    def test_carkit_capability_notification_requires_a_native_declaration(self):
+        script = Path(__file__).with_name('mkjobs.py')
+        label = 'com.apple.carkitd'
+        changed = 'com.apple.carkit.capabilities-changed'
+        topic = 'com.apple.notifyd.matching'
+        native = {changed: {'Notification': changed}}
+        disabled = {changed: {'#IfFeatureFlagEnabled': 'CarKit/unused', '#Then': native[changed]}}
+        for case, notifications, expected in [('only', native, {topic: native}), ('absent', {}, {}),
+                                              ('disabled', disabled, {}),
+                                              ('different', {changed: {'Notification': 'other'}}, {})]:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                daemons = root / 'System/Library/LaunchDaemons'
+                daemons.mkdir(parents=True)
+                (root / 'worker').touch()
+                job = dict(Label=label, Program='/worker', MachServices={label: True},
+                           LaunchEvents={topic: notifications})
+                name = label + '.plist'
+                (daemons / name).write_bytes(plistlib.dumps(job))
+                subprocess.run([sys.executable, str(script), '--rest', str(root), str(root / 'jobs')],
+                               check=True, stdout=subprocess.DEVNULL)
+                got = plistlib.loads((root / 'jobs' / name).read_bytes())
+                self.assertEqual(got.get('LaunchEvents', {}), expected)
 
     def test_local_device_name_and_wifi_jobs(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -99,6 +166,61 @@ class JobGenerationTest(unittest.TestCase):
             result = subprocess.run(command, capture_output=True, text=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn('unexpected lockdownd socket layout', result.stderr)
+
+    def test_usb_device_event_is_explicit_local_and_exact(self):
+        lockdown = 'com.apple.mobile.lockdown'
+        config = 'com.apple.configd'
+        topic = 'com.apple.iokit.matching'
+        usb = 'com.apple.lockdown.USBHost'
+        service = 'com.apple.SystemConfiguration.USBDeviceConfig'
+        match = dict(IOMatchAll=True, IOMatchLaunchStream=True, IOProviderClass='IOResources',
+                     IOPropertyMatch=dict(AppleUSBCableType='USBHost'))
+        sockets = dict(MyUnixSocket=dict(SockFamily='Unix', SockPathName='/var/run/lockdown.sock'),
+                       MyIPv4Socket=dict(SockFamily='IPv4', SockServiceName='62078'),
+                       MyIPv6Socket=dict(SockFamily='IPv6', SockServiceName='62078'))
+        job = dict(Label=lockdown, ProgramArguments=['/usr/libexec/lockdownd'], Sockets=sockets,
+                   RemoteServices={'unused': True}, RunAtLoad=True,
+                   LaunchEvents={topic: {usb: match, 'other': {}}, 'com.apple.notifyd.matching': {'other': {}}})
+        configd = dict(Label=config, ProgramArguments=['/usr/libexec/configd'], KeepAlive=True,
+                       MachServices={service: True, 'unrelated': True})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            daemons = root / 'System/Library/LaunchDaemons'
+            daemons.mkdir(parents=True)
+            out = root / 'jobs'
+            binary = root / 'usr/libexec/configd'
+            binary.parent.mkdir(parents=True)
+            binary.touch()
+            command = [sys.executable, str(Path(__file__).with_name('mkjobs.py')), '--rest',
+                       str(root), str(out), lockdown]
+
+            def run(enabled):
+                for entry in (job, configd):
+                    (daemons / (entry['Label'] + '.plist')).write_bytes(plistlib.dumps(entry))
+                return subprocess.run(command, env=dict(os.environ, USB_DEVICE_EVENTS=enabled),
+                                      capture_output=True, text=True)
+
+            for value in ('0', '1'):
+                result = run(value)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                local = plistlib.loads((out / (lockdown + '.plist')).read_bytes())
+                cfg = plistlib.loads((out / (config + '.plist')).read_bytes())
+                self.assertEqual(local.get('LaunchEvents'), {topic: {usb: match}} if value == '1' else None)
+                self.assertFalse({'RemoteServices', 'RunAtLoad', 'KeepAlive'} & local.keys())
+                self.assertEqual(local['Sockets']['MyUnixSocket'], sockets['MyUnixSocket'])
+                self.assertEqual(local['Sockets']['MyIPv4Socket']['SockNodeName'], '127.0.0.1')
+                self.assertEqual(local['Sockets']['MyIPv6Socket']['SockNodeName'], '::1')
+                self.assertEqual(cfg['MachServices'], configd['MachServices'])
+                self.assertIs(cfg.get('KeepAlive'), True if value == '1' else None)
+            for key in tuple(match):
+                saved = match.pop(key)
+                self.assertIn('unexpected USBHost', run('1').stderr)
+                match[key] = saved
+            configd['KeepAlive'] = False
+            self.assertIn('unexpected configd USB', run('1').stderr)
+            configd['KeepAlive'] = True
+            del configd['MachServices'][service]
+            self.assertIn('unexpected configd USB', run('1').stderr)
 
     def test_on_demand_jobs_with_environment_setting(self):
         script = Path(__file__).with_name('mkjobs.py')
@@ -136,6 +258,53 @@ class JobGenerationTest(unittest.TestCase):
                     if index:
                         self.assertNotIn('RunAtLoad', data)
                         self.assertNotIn('KeepAlive', data)
+
+    def test_cache_keeps_the_stock_sharing_angel(self):
+        # build.sh can stage angels before package.py gets a chance to add them.
+        # The directory holding a staged copy is not the launchd job class.
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            folder = base / 'LaunchDaemons'
+            folder.mkdir()
+            angel = '/System/Library/LaunchAngels/'
+            daemon = '/System/Library/LaunchDaemons/'
+            sharing = 'com.apple.sharinguiservice'
+            service = 'com.apple.sharinguiservice.services'
+            src = {'Label': sharing, 'MachServices': {service: True}}
+            stock = {angel + sharing + '.plist': src,
+                     daemon + 'ordinary.plist': {'Label': 'com.example.worker'},
+                     angel + 'unused.plist': {'Label': 'com.example.unused'},
+                     angel + 'other.plist': {'Label': 'com.example.other'},
+                     angel + 'custom.plist': {'Label': 'com.example.customized',
+                                              'MachServices': {'service': {'_ExperimentalNonLaunching': True}}}}
+            apple = base / 'apple.plist'
+            out = base / 'launchd.plist'
+            metadata = {'VersionNumber': 1, 'Symlinks': {'a': 'b'}, 'AppExtensions': {}}
+            script = Path(__file__).with_name('mkcache.py')
+
+            def build():
+                apple.write_bytes(plistlib.dumps(dict(metadata, LaunchDaemons=stock)))
+                subprocess.run([sys.executable, str(script), str(apple), str(folder), str(out)],
+                               check=True, stdout=subprocess.DEVNULL)
+                cache = plistlib.loads(out.read_bytes())
+                jobs = cache.pop('LaunchDaemons')
+                self.assertEqual(cache, metadata)
+                return jobs
+
+            staged = dict(src, StandardOutPath='/dev/console')
+            present = {sharing: staged, 'ordinary': {'Label': 'com.example.worker'},
+                       'other': {'Label': 'com.example.custom'}, 'extra': {'Label': 'com.example.extra'},
+                       'custom': {'Label': 'com.example.customized', 'MachServices': {'service': True}}}
+            for name, job in present.items():
+                (folder / (name + '.plist')).write_bytes(plistlib.dumps(job))
+            jobs = build()
+            expected = {(angel if name == sharing else daemon) + name + '.plist': job
+                        for name, job in present.items()}
+            self.assertEqual(jobs, expected)
+            # When both sources provide the same file, mkjobs chooses the daemon.
+            stock[daemon + sharing + '.plist'] = src
+            expected[daemon + sharing + '.plist'] = expected.pop(angel + sharing + '.plist')
+            self.assertEqual(build(), expected)
 
     def test_rest_retains_photo_fastpass_dependencies(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -181,6 +350,90 @@ class JobGenerationTest(unittest.TestCase):
                     expected['com.apple.bg.system.task'] = fastpass
                 self.assertEqual(job['LaunchEvents'], expected)
                 self.assertNotIn('RunAtLoad', job)
+
+    def test_screen_time_events_are_opt_in_and_job_specific(self):
+        script = Path(__file__).with_name('mkjobs.py')
+        tasks = 'com.apple.bg.system.task'
+        changes = 'com.apple.ManagedSettings.effective-settings.changed'
+        screen = 'com.apple.ScreenTimeAgent'
+        managed = 'com.apple.ManagedSettingsAgent'
+        usage = 'com.apple.UsageTrackingAgent'
+        dmd = 'com.apple.dmd'
+        shadow = 'com.apple.screentime.task.shadow-migration'
+        migration = managed + '.PostInstall-Migration'
+        system_migration = managed + '.system.PostInstall-Migration'
+        activity_change = usage + '.effective-settings.changed'
+        policy_change = dmd + '.effective-settings'
+        install = dict(PostInstall=True, RequiresBuddyComplete=True)
+        native = {
+            screen: {tasks: {shadow: dict(install, Priority='Maintenance',
+                                          RequiresNetworkConnectivity=True, RequiresProtectionClass='C')}},
+            managed: {tasks: {name: dict(install, NonRepeatingTask={'ScheduleAfter': 5,
+                                                                    'TrySchedulingBefore': 60})
+                              for name in (migration, system_migration)}},
+            usage: {changes: {activity_change: {'SettingsGroups': ['deviceActivity']}}},
+            dmd: {changes: {policy_change: {'SettingsGroups': ['account', 'screenTime', 'shield']}}},
+            'com.apple.FamilyControlsAgent': {},
+            'com.apple.ScreenTimeSettingsAgent': {},
+            'com.example.other': {},
+        }
+        notify = 'com.apple.notifyd.matching'
+        app = usage + '.registration.application'
+        native[usage][notify] = {name: {'Notification': name}
+                                 for name in (app, 'SignificantTimeChangeNotification',
+                                              usage + '.registration.now-playing',
+                                              usage + '.registration.video', usage + '.registration.web-domain')}
+        # Give every job all the entries. Neither a familiar topic nor the right event
+        # name on the wrong job should opt in other tasks, listeners or wake-ups.
+        common = {'com.apple.xpc.activity': {'com.example.activity': {'Interval': 3600}}}
+        events = dict(common)
+        events[tasks] = {**native[screen][tasks], **native[managed][tasks], 'unrelated': install}
+        events[changes] = {**native[usage][changes], **native[dmd][changes],
+                           'unrelated': {'SettingsGroups': ['screenTime']}}
+        events[notify] = {**native[usage][notify], 'unrelated': {'Notification': 'unrelated'}}
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'ios'
+            daemons = root / 'System/Library/LaunchDaemons'
+            daemons.mkdir(parents=True)
+            binary = root / 'usr/libexec/worker'
+            binary.parent.mkdir(parents=True)
+            binary.touch()
+
+            def generate(tag, flag, allow=dmd):
+                for label in native:
+                    job = dict(Label=label, Program='/usr/libexec/worker', MachServices={label: True},
+                               RunAtLoad=True, KeepAlive=True, LaunchEvents=events)
+                    (daemons / (label + '.plist')).write_bytes(plistlib.dumps(job))
+                env = dict(os.environ, ALLOW=allow)
+                env.pop('SCREEN_TIME_EVENTS', None)
+                if flag is not None:
+                    env['SCREEN_TIME_EVENTS'] = flag
+                dest = Path(directory) / tag
+                subprocess.run([sys.executable, str(script), '--rest', str(root), str(dest)],
+                               env=env, check=True, stdout=subprocess.DEVNULL)
+                return {p.stem: plistlib.loads(p.read_bytes()) for p in dest.iterdir()}
+
+            for flag in (None, '0', '1'):
+                generated = generate('jobs-' + str(flag), flag)
+                self.assertEqual(set(generated), set(native))
+                for label, extra in native.items():
+                    with self.subTest(flag=flag, label=label):
+                        job = generated[label]
+                        self.assertEqual(job['LaunchEvents'], {**common, **extra} if flag == '1' else common)
+                        self.assertEqual(job['MachServices'], {label: True})
+                        self.assertNotIn('RunAtLoad', job)
+                        self.assertNotIn('KeepAlive', job)
+            # A future OS may reuse a name for a broader task. Do not schedule it.
+            events[tasks][shadow] = {'PostInstall': True}
+            events[tasks][migration] = {'RequiresBuddyComplete': True}
+            events[tasks][system_migration] = dict(install, PostInstall=False)
+            events[changes][activity_change] = {'SettingsGroups': ['unrelated']}
+            events[changes][policy_change] = {'SettingsGroups': ['account']}
+            events[notify] = {app: {'Notification': 'unrelated'}, 'unrelated': {'Notification': app}}
+            for job in generate('changed', '1').values():
+                self.assertEqual(job['LaunchEvents'], common)
+            self.assertNotIn(dmd, generate('denied', '1', allow=''))
 
     def test_feature_flag_conditionals(self):
         script = Path(__file__).with_name('mkjobs.py')

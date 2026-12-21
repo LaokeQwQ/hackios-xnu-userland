@@ -347,6 +347,14 @@ flash_wait_for_exposure(struct flash_meter *meter, const struct isp *isp, const 
 	    (f->exposure_lines != meter->lines || f->gain != meter->gain);
 }
 
+/* A failed open or capture must not undo a concurrent graph Stop. */
+static void
+worker_fault_if_active(struct stream *s)
+{
+	int active = CAM_STREAM_ACTIVE;
+	(void)atomic_compare_exchange_strong(&s->state, &active, CAM_STREAM_FAULTED);
+}
+
 static kern_return_t
 worker_set_realtime(const mach_timebase_info_data_t *tb, uint32_t fps_milli)
 {
@@ -394,7 +402,7 @@ worker(void *context)
 	pthread_setname_np("annibale-camera");
 	if (device < 0) {
 		say("no %s (%s): no frames", ANNIBALE_CAMERA_DEVICE, strerror(errno));
-		s->state = CAM_STREAM_FAULTED;
+		worker_fault_if_active(s);
 		return NULL;
 	}
 	size_t main_bytes = sizeof(struct annibale_camera_frame) + (size_t)profile.stride * profile.height;
@@ -403,7 +411,7 @@ worker(void *context)
 	buffer = malloc(bytes);
 	if (buffer == NULL) {
 		close(device);
-		s->state = CAM_STREAM_FAULTED;
+		worker_fault_if_active(s);
 		return NULL;
 	}
 	bool eeprom_loaded = false;
@@ -462,6 +470,11 @@ worker(void *context)
 			}
 			say("capture failed: state %u flags %#x error %u (%s)", capture.state, capture.flags,
 			    capture.error, strerror(errno));
+			break;
+		}
+		/* Stop can complete its state transition while the sensor read blocks.
+		 * Discard that frame before ISP/AE/AF and use the normal teardown. */
+		if (s->state != CAM_STREAM_ACTIVE) {
 			break;
 		}
 		consecutive_failures = 0;
@@ -533,8 +546,13 @@ worker(void *context)
 		if (lux >= 0) {
 			isp_tune(&isp, lux, cct);
 		}
-		isp.zoom = s->zoom;
 		pthread_mutex_lock(&s->lock);
+		/* Metering may outlive Stop. Do not start the old graph's AE/AF work. */
+		if (s->state != CAM_STREAM_ACTIVE) {
+			pthread_mutex_unlock(&s->lock);
+			break;
+		}
+		isp.zoom = s->zoom;
 		isp.bias = s->exposure_bias / 256.0f;
 		pthread_mutex_unlock(&s->lock);
 		mark[1] = mach_absolute_time();
@@ -565,6 +583,10 @@ worker(void *context)
 		bool af_now, af_locked;
 		float af_win[4];
 		pthread_mutex_lock(&s->lock);
+		if (s->state != CAM_STREAM_ACTIVE) {
+			pthread_mutex_unlock(&s->lock);
+			break;
+		}
 		if (af.state != AF_SEARCH && af.state != AF_SETTLE) {
 			af.search = s->af_search;
 		}
@@ -607,15 +629,26 @@ worker(void *context)
 		 */
 		if (metadata != NULL) {
 			pthread_mutex_lock(&s->metadata_lock);
-			if (s->metadata != NULL) {
-				CFRelease(s->metadata);
+			if (s->state == CAM_STREAM_ACTIVE) {
+				if (s->metadata != NULL) {
+					CFRelease(s->metadata);
+				}
+				s->metadata = CFRetain(metadata);
 			}
-			s->metadata = CFRetain(metadata);
 			pthread_mutex_unlock(&s->metadata_lock);
 		}
 		worker_stamp(timing, METADATA_DONE, 0);
 		pthread_mutex_lock(&s->lock);
 		worker_stamp(timing, LOCK_ACQUIRED, 0);
+		/* Stop may also win the lock during ISP. Do not relight a pending
+		 * still flash or schedule work for the old graph in that case. */
+		if (s->state != CAM_STREAM_ACTIVE) {
+			pthread_mutex_unlock(&s->lock);
+			if (metadata != NULL) {
+				CFRelease(metadata);
+			}
+			break;
+		}
 		/* a rise is a shutter just asked for, read on the way in: a lone photograph is asked for and given within one pass */
 		if (s->stills_wanted > wanted) {
 			pace_armed = 15;        /* (~500 ms at 30 frames a second: both photographs' renders are inside) */
@@ -747,9 +780,7 @@ worker(void *context)
 	s->still_flash_wanted = false;
 	s->still_redeye_wanted = false;
 	pthread_mutex_unlock(&s->lock);
-	if (s->state == CAM_STREAM_ACTIVE) {
-		s->state = CAM_STREAM_FAULTED;
-	}
+	worker_fault_if_active(s);
 	if (timings != NULL) {
 		double us = (double)tb.numer / tb.denom / 1000;
 		uint64_t first = timing_count > PREVIEW_TRACE_FRAMES ? timing_count - PREVIEW_TRACE_FRAMES : 0;

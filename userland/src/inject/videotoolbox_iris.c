@@ -188,6 +188,7 @@ struct iris_vt_decoder {
 	bool sent_params;
 	bool ioctl_error_reported;
 	VTDecoderSessionRef session;
+	CMVideoFormatDescriptionRef format;
 	uint8_t *param_annexb;
 	size_t param_annexb_len;
 	uint8_t *annexb_buf;
@@ -419,6 +420,8 @@ iris_close_hw_session(struct iris_vt_decoder *dec)
 		(void)iris_sys_close(dec->fd);
 		dec->fd = -1;
 	}
+	if (dec->format) CFRelease(dec->format);
+	dec->format = NULL;
 	dec->session = NULL;
 	dec->sent_params = false;
 }
@@ -562,7 +565,7 @@ static OSStatus
 iris_configure_session_Locked(struct iris_vt_decoder *dec, VTDecoderSessionRef session,
     CMVideoFormatDescriptionRef format_desc)
 {
-	if (session == NULL || format_desc == NULL) {
+	if (session == NULL || format_desc == NULL || CMFormatDescriptionGetMediaSubType(format_desc) != dec->codec) {
 		return paramErr;
 	}
 	CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(format_desc);
@@ -576,35 +579,44 @@ iris_configure_session_Locked(struct iris_vt_decoder *dec, VTDecoderSessionRef s
 		return kVTVideoDecoderUnsupportedDataFormatErr;
 	}
 
-	if (dec->param_annexb == NULL) {
-		dec->param_annexb = (uint8_t *)malloc(IRIS_VT_PARAM_CAP);
-		if (dec->param_annexb == NULL) {
-			return memFullErr;
-		}
-	}
-	dec->param_annexb_len = 0;
-	dec->nal_len_size = 4u;
-
+	/* Validate into a separate buffer: a rejected reset must not change the
+	 * length field or SPS/PPS used by the still-running stream. */
+	uint8_t *params = NULL;
+	size_t params_len = 0;
+	uint8_t nal_len_size = 4u;
 	if (cfg != NULL) {
+		params = (uint8_t *)malloc(IRIS_VT_PARAM_CAP);
+		if (params == NULL) return memFullErr;
 		const uint8_t *ptr = CFDataGetBytePtr(cfg);
 		size_t len = (size_t)CFDataGetLength(cfg);
 		bool ok = (dec->iris_codec == IRIS_CODEC_H264) ?
-		    iris_parse_avcc(ptr, len, &dec->nal_len_size, dec->param_annexb, IRIS_VT_PARAM_CAP, &dec->param_annexb_len) :
-		    iris_parse_hvcc(ptr, len, &dec->nal_len_size, dec->param_annexb, IRIS_VT_PARAM_CAP, &dec->param_annexb_len);
-		if (!ok) return kVTVideoDecoderBadDataErr;
+		    iris_parse_avcc(ptr, len, &nal_len_size, params, IRIS_VT_PARAM_CAP, &params_len) :
+		    iris_parse_hvcc(ptr, len, &nal_len_size, params, IRIS_VT_PARAM_CAP, &params_len);
+		if (!ok) {
+			free(params);
+			return kVTVideoDecoderBadDataErr;
+		}
 	}
 
 	if (dec->annexb_buf == NULL) {
 		dec->annexb_cap = 512u * 1024u;
 		dec->annexb_buf = (uint8_t *)malloc(dec->annexb_cap);
 		if (dec->annexb_buf == NULL) {
+			free(params);
 			return memFullErr;
 		}
 	}
 
+	CFRetain(format_desc);
 	iris_close_hw_session(dec);
+	free(dec->param_annexb);
+	dec->param_annexb = params;
+	dec->param_annexb_len = params_len;
+	dec->nal_len_size = nal_len_size;
+	dec->format = format_desc;
 	dec->fd = iris_sys_open("/dev/annibale-iris", O_RDWR | O_CLOEXEC);
 	if (dec->fd < 0) {
+		iris_close_hw_session(dec);
 		return kVTVideoDecoderMalfunctionErr;
 	}
 
@@ -627,9 +639,12 @@ iris_configure_session_Locked(struct iris_vt_decoder *dec, VTDecoderSessionRef s
 	dec->session = session;
 	dec->ioctl_error_reported = false;
 
+	/* Iris copies NV12/P010 planes verbatim, without rescaling luma. */
+	bool full = CMFormatDescriptionGetExtension(format_desc,
+	    kCMFormatDescriptionExtension_FullRangeVideo) == kCFBooleanTrue;
 	int32_t fmt_val = (bit_depth == 10u) ?
-	    (int32_t)kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange :
-	    (int32_t)kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+	    (full ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange) :
+	    (full ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
 	int32_t w_val = dims.width;
 	int32_t h_val = dims.height;
 	CFNumberRef cf_fmt = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &fmt_val);
@@ -644,9 +659,13 @@ iris_configure_session_Locked(struct iris_vt_decoder *dec, VTDecoderSessionRef s
 		kCVPixelBufferIOSurfacePropertiesKey,
 	};
 	const void *pvals[] = { cf_fmt, cf_w, cf_h, iosurf_props };
-	CFDictionaryRef pb_attrs = CFDictionaryCreate(kCFAllocatorDefault, pkeys, pvals, 4,
-	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-	OSStatus attr_err = VTDecoderSessionSetPixelBufferAttributes(session, pb_attrs);
+	CFDictionaryRef pb_attrs = NULL;
+	if (cf_fmt && cf_w && cf_h && iosurf_props) {
+		pb_attrs = CFDictionaryCreate(kCFAllocatorDefault, pkeys, pvals, 4,
+		    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	}
+	OSStatus attr_err = pb_attrs ? VTDecoderSessionSetPixelBufferAttributes(session, pb_attrs) : memFullErr;
+	if (attr_err != noErr) iris_close_hw_session(dec);
 	if (pb_attrs) CFRelease(pb_attrs);
 	if (iosurf_props) CFRelease(iosurf_props);
 	if (cf_h) CFRelease(cf_h);
@@ -685,17 +704,31 @@ iris_vt_can_accept_format(CFTypeRef decoder, CMFormatDescriptionRef new_format)
 	if (dec == NULL || new_format == NULL) {
 		return false;
 	}
-	if (CMFormatDescriptionGetMediaSubType(new_format) != dec->codec) {
-		return false;
+	/* Equal dimensions and depth do not imply the same parameter sets, range
+	 * or colour description. Force renegotiation before accepting such a change. */
+	/* VT may ask during a completion callback under this same mutex. */
+	if (pthread_mutex_trylock(&dec->lock) != 0) return false;
+	bool equal = dec->format != NULL && CMFormatDescriptionEqual(dec->format, new_format);
+	pthread_mutex_unlock(&dec->lock);
+	return equal;
+}
+
+static void
+iris_set_color_tags(CMVideoFormatDescriptionRef format, CVPixelBufferRef buffer)
+{
+	const CFStringRef keys[] = { kCMFormatDescriptionExtension_ColorPrimaries,
+	    kCMFormatDescriptionExtension_TransferFunction, kCMFormatDescriptionExtension_YCbCrMatrix };
+	const CFStringRef tags[] = { kCVImageBufferColorPrimariesKey,
+	    kCVImageBufferTransferFunctionKey, kCVImageBufferYCbCrMatrixKey };
+	for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i) {
+		CFTypeRef value = CMFormatDescriptionGetExtension(format, keys[i]);
+		if (value && CFGetTypeID(value) == CFStringGetTypeID()) {
+			CVBufferSetAttachment(buffer, tags[i], value, kCVAttachmentMode_ShouldPropagate);
+		} else {
+			/* A recycled surface may still carry the previous stream's tag. */
+			CVBufferRemoveAttachment(buffer, tags[i]);
+		}
 	}
-	uint8_t new_depth = 8u;
-	if (dec->iris_codec == IRIS_CODEC_HEVC &&
-	    (!iris_hevc_bit_depth(iris_codec_config(new_format, dec->iris_codec), &new_depth) ||
-	    new_depth != dec->bit_depth)) {
-		return false;
-	}
-	CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions((CMVideoFormatDescriptionRef)new_format);
-	return (uint32_t)dims.width == dec->width && (uint32_t)dims.height == dec->height;
 }
 
 static OSStatus
@@ -752,6 +785,7 @@ iris_run_decode_step_Locked(struct iris_vt_decoder *dec, VTDecodeFrameRef alloc_
 			CFRelease(pixbuf);
 			return kVTVideoDecoderMalfunctionErr;
 		}
+		if (decoded) iris_set_color_tags(dec->format, pixbuf);
 		/* A damaged delayed output completes its own token; other pending inputs remain valid. */
 		status = VTDecoderSessionEmitDecodedFrame(dec->session, target_ref,
 		    corrupt ? kVTVideoDecoderBadDataErr : noErr,

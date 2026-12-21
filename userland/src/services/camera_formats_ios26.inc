@@ -133,16 +133,42 @@ populate_outputs(CFMutableDictionaryRef f, uint32_t width, uint32_t height, doub
 	put(f, "SupportedOutputs", outputs);
 }
 
+/* Use the same SDR primaries, matrix and transfer as VideoOutputsColorInfo
+ * and the pixel buffers. Pixel format depth alone is not an HDR signal. */
+static CFDictionaryRef colour_attachments(void);
+
+static CFMutableDictionaryRef
+new_stream_format(uint32_t width, uint32_t height)
+{
+	CFDictionaryRef colours = colour_attachments();
+	CMVideoFormatDescriptionRef fd = NULL;
+
+	if (colours == NULL) {
+		return NULL;
+	}
+	OSStatus status = CMVideoFormatDescriptionCreate(NULL, PF_420F, (int32_t)width, (int32_t)height,
+	    colours, &fd);
+	if (status != 0 || fd == NULL) {
+		say("cannot create camera format %ux%u (%d)", width, height, (int)status);
+		return NULL;
+	}
+	CFMutableDictionaryRef f = (CFMutableDictionaryRef)new_dict();
+	if (f == NULL) {
+		CFRelease(fd);
+		return NULL;
+	}
+	put(f, "FormatDescription", fd);
+	return f;
+}
+
 static CFDictionaryRef
 native_format(const struct annibale_camera_profile *profile, uint32_t width, uint32_t height, double field_of_view)
 {
-	CFMutableDictionaryRef f = (CFMutableDictionaryRef)new_dict();
-	CMVideoFormatDescriptionRef fd = NULL;
+	CFMutableDictionaryRef f = new_stream_format(width, height);
 	double fps = profile->fps_milli / 1000.0;
 
-	CMVideoFormatDescriptionCreate(NULL, PF_420F, (int32_t)width, (int32_t)height, NULL, &fd);
-	if (fd != NULL) {
-		put(f, "FormatDescription", fd);
+	if (f == NULL) {
+		return NULL;
 	}
 	put(f, "VideoMinFrameRate", number_f(fps));
 	put(f, "VideoMaxFrameRate", number_f(fps));
@@ -178,15 +204,13 @@ native_format(const struct annibale_camera_profile *profile, uint32_t width, uin
 static CFDictionaryRef
 v57_stream_format(const struct ios26_stream_format_spec *sp, double field_of_view)
 {
-	CFMutableDictionaryRef f = (CFMutableDictionaryRef)new_dict();
-	CMVideoFormatDescriptionRef fd = NULL;
 	uint32_t out_w = sp->fes ? sp->fes_w : sp->sensor_w;
 	uint32_t out_h = sp->fes ? sp->fes_h : sp->sensor_h;
 	double max_fps = sp->max_fps > 0 ? (double)sp->max_fps : 60.0;
 
-	CMVideoFormatDescriptionCreate(NULL, PF_420F, (int32_t)out_w, (int32_t)out_h, NULL, &fd);
-	if (fd != NULL) {
-		put(f, "FormatDescription", fd);
+	CFMutableDictionaryRef f = new_stream_format(out_w, out_h);
+	if (f == NULL) {
+		return NULL;
 	}
 	put(f, "VideoMinFrameRate", number_f(1.0));
 	put(f, "VideoMaxFrameRate", number_f(max_fps));
@@ -227,7 +251,12 @@ v57_stream_format(const struct ios26_stream_format_spec *sp, double field_of_vie
 static CFArrayRef
 build_stream_formats(const struct annibale_camera_profile *profile, double field_of_view)
 {
+	CFArrayRef arr = NULL;
 	CFDictionaryRef list[40];
+	_Static_assert(3 + sizeof(v57_back_specs) / sizeof(v57_back_specs[0]) <= sizeof(list) / sizeof(list[0]),
+	    "back camera format table too large");
+	_Static_assert(3 + sizeof(v57_front_specs) / sizeof(v57_front_specs[0]) <= sizeof(list) / sizeof(list[0]),
+	    "front camera format table too large");
 	CFIndex nf = 0;
 
 	if (profile != NULL) {
@@ -236,7 +265,11 @@ build_stream_formats(const struct annibale_camera_profile *profile, double field
 		size_t nspecs = 0;
 
 		for (int i = 0; i < 3; i++) {
-			list[nf++] = native_format(profile, sizes[i][0], sizes[i][1], field_of_view);
+			list[nf] = native_format(profile, sizes[i][0], sizes[i][1], field_of_view);
+			if (list[nf] == NULL) {
+				goto done;
+			}
+			nf++;
 		}
 		if (profile->sensor == 1) {
 			specs = v57_back_specs;
@@ -246,10 +279,16 @@ build_stream_formats(const struct annibale_camera_profile *profile, double field
 			nspecs = sizeof(v57_front_specs) / sizeof(v57_front_specs[0]);
 		}
 		for (size_t i = 0; i < nspecs; i++) {
-			list[nf++] = v57_stream_format(&specs[i], field_of_view);
+			list[nf] = v57_stream_format(&specs[i], field_of_view);
+			if (list[nf] == NULL) {
+				goto done;
+			}
+			nf++;
 		}
 	}
-	CFArrayRef arr = CFArrayCreate(NULL, (const void **)list, nf, &kCFTypeArrayCallBacks);
+	/* A partial list would silently renumber the graph's FormatIndex. */
+	arr = CFArrayCreate(NULL, (const void **)list, nf, &kCFTypeArrayCallBacks);
+done:
 	for (CFIndex i = 0; i < nf; i++) {
 		CFRelease(list[i]);
 	}

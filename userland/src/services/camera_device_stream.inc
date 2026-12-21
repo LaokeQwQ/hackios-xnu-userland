@@ -744,13 +744,15 @@ stream_start(CMBaseObjectRef o)
 	if (s->profile.bytes == 0) {
 		return ERR_NOT_AVAILABLE;
 	}
-	if (s->state == CAM_STREAM_FAULTED && s->worker_started) {
+	/* One snapshot: a worker that faults between two state checks still needs joining. */
+	int state = s->state;
+	if (state == CAM_STREAM_ACTIVE) {
+		return 0;
+	}
+	if (state == CAM_STREAM_FAULTED && s->worker_started) {
 		pthread_join(s->worker, NULL);
 		s->worker_started = false;
 		s->state = CAM_STREAM_STOPPED;
-	}
-	if (s->state == CAM_STREAM_ACTIVE) {
-		return 0;
 	}
 	/* one camera at a time: the kernel gives one sensor's frames (the other stream's worker stopped first) */
 	for (int i = 0; i < MAX_STREAMS; i++) {
@@ -786,6 +788,14 @@ stream_stop(CMBaseObjectRef o)
 		pthread_join(s->worker, NULL);
 		s->worker_started = false;
 	}
+	/* The fallback for buffers without attachments belongs only to this graph.
+	 * Wait for the last worker and its still queues before dropping it. */
+	pthread_mutex_lock(&s->metadata_lock);
+	if (s->metadata != NULL) {
+		CFRelease(s->metadata);
+		s->metadata = NULL;
+	}
+	pthread_mutex_unlock(&s->metadata_lock);
 	pthread_mutex_lock(&s->lock);
 	say("stream: stop (%llu frames, %llu pictures given)", (unsigned long long)s->frames,
 	    (unsigned long long)s->out[0].delivered);
@@ -938,12 +948,19 @@ stream_create(CFAllocatorRef allocator, const struct camera *camera, CFStringRef
 	CMBaseObjectRef o = NULL;
 	struct stream *s;
 
+	CFArrayRef formats = build_stream_formats(profile, camera->field_of_view);
+	if (formats == NULL) {
+		say("cannot build stream formats for sensor %u", camera->sensor);
+		return NULL;
+	}
 	if (derived_create(allocator, &stream_vtable, stream_class_id(), &o) != 0 || o == NULL) {
+		CFRelease(formats);
 		say("the stream cannot be made");
 		return NULL;
 	}
 	s = stream_of(o);
 	memset(s, 0, sizeof(*s));
+	atomic_init(&s->state, CAM_STREAM_STOPPED);
 	pthread_mutex_init(&s->lock, NULL);
 	pthread_mutex_init(&s->metadata_lock, NULL);
 	dispatch_queue_attr_t still_attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
@@ -951,7 +968,7 @@ stream_create(CFAllocatorRef allocator, const struct camera *camera, CFStringRef
 	s->still_queue = dispatch_queue_create("annibale-camera-still", still_attr);
 	s->still_deliver_queue = dispatch_queue_create("annibale-camera-still-deliver", still_attr);
 	s->torch = torch_fd;
-	s->zoom = 1;
+	atomic_init(&s->zoom, 1.0f);
 	s->exposure_bias = s->said_bias = 256;
 	/* (CMCapture's for the wide camera, until it sends them) */
 	s->af_search = (struct af_search){ 13, { 13, 31, 48, 66, 86, 107, 128, 149, 171, 192, 213, 234, 255 }, true, 2, 56 / 256.0f,
@@ -968,7 +985,7 @@ stream_create(CFAllocatorRef allocator, const struct camera *camera, CFStringRef
 		s->profile = *profile;
 		s->min_fps = s->max_fps = profile->fps_milli / 1000.0;
 	}
-	s->formats = build_stream_formats(profile, camera->field_of_view);
+	s->formats = formats;
 	if (profile != NULL) {
 		CFMutableDictionaryRef sup = (CFMutableDictionaryRef)supported(stream_props,
 		    sizeof(stream_props) / sizeof(stream_props[0]));

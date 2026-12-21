@@ -240,14 +240,11 @@ motion_dispatch_due(uint32_t event_type)
 		return false;
 	}
 	int64_t interval = atomic_load(&motion_report_interval_us[index]);
-	if (interval == 0) {
-		return false;
-	}
-	if (interval < 0) {
-		return true;
+	if (interval <= 0) {
+		return interval < 0;
 	}
 	uint64_t now = motion_now_us();
-	if (now - motion_last_dispatch_us[index] < (uint64_t)interval) {
+	if (motion_last_dispatch_us[index] && now - motion_last_dispatch_us[index] < (uint64_t)interval) {
 		return false;
 	}
 	motion_last_dispatch_us[index] = now;
@@ -813,7 +810,7 @@ sequence_after(uint32_t sequence, uint32_t previous)
 static void
 poll_environment(IOHIDEventSystemClientRef client, IOHIDServiceClientRef prox_service)
 {
-	static uint32_t last_als_lux = UINT32_MAX;
+	static struct annibale_environment_snapshot_v1 last_als;
 	static uint32_t last_prox_near = UINT32_MAX;
 	static uint32_t last_prox_generation;
 	static uint64_t edge_generation;
@@ -831,7 +828,7 @@ poll_environment(IOHIDEventSystemClientRef client, IOHIDServiceClientRef prox_se
 	pthread_mutex_unlock(&environment_lock);
 
 	if (!env.als_received_at) {
-		last_als_lux = UINT32_MAX;
+		last_als.als_received_at = 0;
 	} else {
 		if (!als_service) {
 			als_service = make_service_ext(client, "Annibale ambient light sensor",
@@ -840,15 +837,16 @@ poll_environment(IOHIDEventSystemClientRef client, IOHIDServiceClientRef prox_se
 				say("input26: ALS service registered (source_flags=%#x)\n", env.sample.source_flags);
 			}
 		}
-		if (als_service && env.sample.als_lux != last_als_lux) {
+		if (als_service && (!last_als.als_received_at || env.sample.als_lux != last_als.sample.als_lux ||
+		    env.sample.clear_raw != last_als.sample.clear_raw || env.sample.ir_raw != last_als.sample.ir_raw)) {
 			IOHIDEventRef ev = create_als_event(env.als_received_at, env.sample.als_lux,
 			    env.sample.clear_raw, env.sample.ir_raw);
 			if (ev) {
 				if (IOHIDVirtualServiceClientDispatchEvent(als_service, ev)) {
-					if (last_als_lux == UINT32_MAX) {
+					if (!last_als.als_received_at) {
 						say("input26: dispatched initial ALS lux=%u\n", env.sample.als_lux);
 					}
-					last_als_lux = env.sample.als_lux;
+					last_als = env;
 				}
 				CFRelease(ev);
 			}
@@ -931,8 +929,6 @@ start_sensors_poller(dispatch_queue_t queue, IOHIDEventSystemClientRef client, I
 
 static IOHIDServiceClientRef motion_accel_service;
 static IOHIDServiceClientRef motion_gyro_service;
-static uint32_t last_accel_sequence;
-static uint32_t last_gyro_sequence;
 
 static IOHIDEventRef
 create_motion_event(uint32_t type, uint64_t ts, double x, double y, double z)
@@ -973,76 +969,74 @@ static bool
 dispatch_motion_event(IOHIDServiceClientRef service, uint32_t type,
     const struct annibale_motion_snapshot_v2 *sample)
 {
-	IOHIDEventRef event = create_motion_event_from_sample(type, sample);
-	if (!event) {
-		return false;
-	}
 	if (!motion_dispatch_due(type)) {
-		CFRelease(event);
 		return false;
 	}
-	bool sent = IOHIDVirtualServiceClientDispatchEvent(service, event);
-	CFRelease(event);
+	IOHIDEventRef event = create_motion_event_from_sample(type, sample);
+	bool sent = event && IOHIDVirtualServiceClientDispatchEvent(service, event);
+	if (event) CFRelease(event);
+	if (!sent) motion_last_dispatch_us[motion_index(type)] = 0;
 	return sent;
 }
 
-static void
+/* ENOTTY means this ioctl was disabled at boot. EAGAIN means the
+ * current SSC stream has no valid sample yet; keep polling for recovery. */
+static bool
 poll_motion(void)
 {
 	static int fd = -1;
-	static bool said_missing;
+	static bool disabled[2], reported[2];
 	if (fd < 0) {
 		fd = open(ANNIBALE_SENSORS_DEVICE, O_RDONLY | O_NONBLOCK);
+		if (fd < 0) return true;
 	}
-	if (fd < 0) {
-		return;
-	}
-	struct annibale_motion_snapshot_v2 accel = { 0 }, gyro = { 0 };
-	static bool said_accel, said_gyro;
-	if (ioctl(fd, ANNIBALE_SENSORS_GET_ACCEL_V2, &accel) == 0 &&
-	    accel.sample.received_at && accel.sample.sequence != last_accel_sequence) {
-		last_accel_sequence = accel.sample.sequence;
-		pthread_mutex_lock(&motion_lock);
-		cached_accel = accel;
-		cached_accel_valid = true;
-		pthread_mutex_unlock(&motion_lock);
-		if (motion_accel_service) {
-			bool sent = dispatch_motion_event(motion_accel_service, HID_EVENT_TYPE_ACCEL, &accel);
-			if (!said_accel) {
-				say("input26: motion accel seq=%u xyz=%d,%d,%d sent=%d\n", accel.sample.sequence,
-				    accel.sample.xyz_milli[0], accel.sample.xyz_milli[1],
-				    accel.sample.xyz_milli[2], sent);
-				said_accel = true;
-			}
+	for (int i = 0; i < 2; i++) {
+		if (disabled[i]) continue;
+		struct annibale_motion_snapshot_v2 sample = { 0 };
+		unsigned long cmd = i ? ANNIBALE_SENSORS_GET_GYRO_V2 : ANNIBALE_SENSORS_GET_ACCEL_V2;
+		int error = ioctl(fd, cmd, &sample) == 0 ? 0 : errno;
+		if (error == EINTR) continue;
+		if (error == EBADF || error == ENXIO) {
+			pthread_mutex_lock(&motion_lock);
+			cached_accel_valid = cached_gyro_valid = false;
+			pthread_mutex_unlock(&motion_lock);
+			motion_last_dispatch_us[0] = motion_last_dispatch_us[1] = 0;
+			close(fd);
+			fd = -1;
+			return true;
 		}
-	} else if (errno == ENOTTY && !said_missing) {
-		say("input26: motion diagnostics disabled\n");
-		said_missing = true;
-	}
-	if (ioctl(fd, ANNIBALE_SENSORS_GET_GYRO_V2, &gyro) == 0 &&
-	    gyro.sample.received_at && gyro.sample.sequence != last_gyro_sequence) {
-		last_gyro_sequence = gyro.sample.sequence;
+		if (error == ENOTTY) {
+			disabled[i] = true;
+			say("input26: motion %s unavailable\n", i ? "gyro" : "accel");
+		}
+		struct annibale_motion_snapshot_v2 *cache = i ? &cached_gyro : &cached_accel;
+		bool *valid = i ? &cached_gyro_valid : &cached_accel_valid;
+		bool fresh = !error && sample.sample.received_at;
 		pthread_mutex_lock(&motion_lock);
-		cached_gyro = gyro;
-		cached_gyro_valid = true;
+		bool changed = fresh && (!*valid || sample.sample.sequence != cache->sample.sequence);
+		if (changed) *cache = sample;
+		*valid = fresh;
 		pthread_mutex_unlock(&motion_lock);
-		if (motion_gyro_service) {
-			bool sent = dispatch_motion_event(motion_gyro_service, HID_EVENT_TYPE_GYRO, &gyro);
-			if (!said_gyro) {
-				say("input26: motion gyro seq=%u xyz=%d,%d,%d sent=%d\n", gyro.sample.sequence,
-				    gyro.sample.xyz_milli[0], gyro.sample.xyz_milli[1],
-				    gyro.sample.xyz_milli[2], sent);
-				said_gyro = true;
-			}
+		if (!fresh) motion_last_dispatch_us[i] = 0;
+		IOHIDServiceClientRef service = i ? motion_gyro_service : motion_accel_service;
+		if (!changed || !service) continue;
+		bool sent = dispatch_motion_event(service, i ? HID_EVENT_TYPE_GYRO : HID_EVENT_TYPE_ACCEL, &sample);
+		if (!reported[i]) {
+			say("input26: motion %s seq=%u xyz=%d,%d,%d sent=%d\n", i ? "gyro" : "accel",
+			    sample.sample.sequence, sample.sample.xyz_milli[0], sample.sample.xyz_milli[1],
+			    sample.sample.xyz_milli[2], sent);
+			reported[i] = true;
 		}
 	}
+	if (!disabled[0] || !disabled[1]) return true;
+	close(fd);
+	fd = -1;
+	return false;
 }
 
 static void
 start_motion_poller(dispatch_queue_t queue, IOHIDEventSystemClientRef client)
 {
-	atomic_store(&motion_report_interval_us[0], -1);
-	atomic_store(&motion_report_interval_us[1], -1);
 	motion_accel_service = make_service_ext(client, "Annibale accelerometer",
 	    HID_PAGE_APPLE_VENDOR, HID_USAGE_APPLE_ACCEL, false, false);
 	motion_gyro_service = make_service_ext(client, "Annibale gyroscope",
@@ -1054,7 +1048,10 @@ start_motion_poller(dispatch_queue_t queue, IOHIDEventSystemClientRef client)
 	dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC),
 	    50 * NSEC_PER_MSEC, 5 * NSEC_PER_MSEC);
 	dispatch_source_set_event_handler(timer, ^{
-		poll_motion();
+		if (!poll_motion()) {
+			dispatch_source_cancel(timer);
+			dispatch_release(timer);
+		}
 	});
 	dispatch_resume(timer);
 	say("input26: motion services accel=%p gyro=%p\n",

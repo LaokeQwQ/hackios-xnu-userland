@@ -35,6 +35,7 @@
 #include <math.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -467,7 +468,7 @@ struct stream {
 	unsigned        stills_wanted;  /* photographs asked for by StillImageCaptureNow, not yet given */
 	int             format_index;
 	double          min_fps, max_fps;
-	float           zoom;           /* ZoomFactor: the picture is the middle 1/zoom of the sensor each way */
+	_Atomic float   zoom;           /* ZoomFactor: the picture is the middle 1/zoom of the sensor each way */
 	/*
 	 * ExposureBias: the exposure the user asked for over AE's, 2^EV in 1/256ths, 1 to 65535 -- as
 	 * CMCapture's sender (0x1aea2eb08) makes it of the EV, llroundf(exp2f(EV) * 256): 256 none.
@@ -489,7 +490,7 @@ struct stream {
 	dispatch_queue_t still_queue;     /* the photographs' renders, off the worker (still_prepare/still_run) */
 	dispatch_queue_t still_deliver_queue; /* serial PixelBufferHandler delivery, decoupled from demosaic */
 	struct still_slot still_pool[STILL_POOL_SLOTS];
-	volatile int    state;
+	_Atomic int     state;          /* Also observed outside lock, over a blocking capture. */
 	bool            worker_started;
 	int             torch;
 	int             flash_mode;     /* 0 ForceFlashOff, 1 ForceFlashOn, 2 Auto */
@@ -790,10 +791,10 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 			CFNumberGetValue(value, kCFNumberDoubleType, &zoom);
 		}
 		zoom = zoom < 1 ? 1 : zoom > MAX_ZOOM ? MAX_ZOOM : zoom;
-		if (fabs(zoom - s->zoom) >= 0.25 || (zoom == 1) != (s->zoom == 1)) {
+		float previous = atomic_exchange(&s->zoom, (float)zoom);
+		if (fabs(zoom - previous) >= 0.25 || (zoom == 1) != (previous == 1)) {
 			say("stream: zoom %.2fx", zoom);
 		}
-		s->zoom = (float)zoom;
 		return 0;
 	}
 	if (key_is(key, "MinimumFrameRate") || key_is(key, "MaximumFrameRate")) {
