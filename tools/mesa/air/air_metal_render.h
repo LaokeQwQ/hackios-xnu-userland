@@ -742,7 +742,9 @@ struct rwa_draw {
 	 * attachment i, on the pass's first draw only and 0 on the others. Appended, like the
 	 * fields above it, and filled by the same driver build. What the library does with it is
 	 * a hint to the GPU driver that the attachment's contents can be left out of the tile
-	 * memory; the picture is the same with it ignored.
+	 * memory; the picture is the same with it ignored. Likewise on the pass's last draw,
+	 * bit 16 + i for attachment i and bit 24 for depth and stencil together: what the pass
+	 * does not store (MTLStoreActionDontCare).
 	 */
 	unsigned discard;
 	/* { r, g, b, a } of -setBlendColorRed:green:blue:alpha:, or NULL for {0, 0, 0, 0}. */

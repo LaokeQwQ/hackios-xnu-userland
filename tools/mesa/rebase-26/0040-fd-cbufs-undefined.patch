@@ -1,0 +1,86 @@
+--- a/src/gallium/drivers/freedreno/freedreno_context.h
++++ b/src/gallium/drivers/freedreno/freedreno_context.h
+@@ -469,6 +469,11 @@
+    /* which state objects need to be re-emit'd: */
+    BITMASK_ENUM(fd_dirty_3d_state) dirty dt;
+ 
++   /* HackiOS: the color buffers, bit i for cbufs[i], of which the next draw needs nothing that memory
++    * holds (fd_cbufs_undefined()):
++    */
++   uint8_t undefined_cbufs dt;
++
+    /* As above, but also needs draw time resource tracking: */
+    BITMASK_ENUM(fd_dirty_3d_state) dirty_resource dt;
+ 
+--- a/src/gallium/drivers/freedreno/freedreno_draw.c
++++ b/src/gallium/drivers/freedreno/freedreno_draw.c
+@@ -73,6 +73,41 @@
+    return !blend || blend->rt[blend->independent_blend_enable ? i : 0].colormask != 0;
+ }
+ 
++/*
++ * HackiOS (libannibaleair, a Metal pass that begins with attachments of MTLLoadActionDontCare): the next
++ * draw's batch does not have to read these color buffers back into gmem.  Only that: the batch that wrote
++ * them last keeps its resolve, and a batch after this one reads what memory holds, also when this one wrote
++ * nothing to them.  rsc->valid could say neither, and it is one flag for every level and layer.
++ */
++void
++fd_cbufs_undefined(struct pipe_context *pctx, unsigned mask) in_dt
++{
++   struct fd_context *ctx = fd_context(pctx);
++
++   ctx->undefined_cbufs = mask;
++   if (mask)
++      fd_context_dirty(ctx, FD_DIRTY_FRAMEBUFFER);
++}
++
++/*
++ * HackiOS (a Metal pass that ends with attachments of MTLStoreActionDontCare): nothing after the last draw
++ * needs these buffers, so its batch does not resolve them.  Another pass over the same framebuffer may be
++ * added to the batch, and its first draw has to ask for the resolve again.
++ */
++void
++fd_cbufs_discard(struct pipe_context *pctx, unsigned mask, bool zs) in_dt
++{
++   struct fd_context *ctx = fd_context(pctx);
++   unsigned buffers = mask * PIPE_CLEAR_COLOR0;
++
++   if (zs)
++      buffers |= FD_BUFFER_DEPTH | FD_BUFFER_STENCIL;
++   if (ctx->batch) {
++      ctx->batch->resolve &= ~buffers;
++      ctx->dirty_resource |= FD_DIRTY_FRAMEBUFFER | FD_DIRTY_ZSA;
++   }
++}
++
+ static void
+ batch_draw_tracking_for_dirty_bits(struct fd_batch *batch) assert_dt
+ {
+@@ -128,7 +163,7 @@
+ 
+          surf = pfb->cbufs[i].texture;
+ 
+-         if (fd_resource(surf)->valid) {
++         if (fd_resource(surf)->valid && !(ctx->undefined_cbufs & BITFIELD_BIT(i))) {
+             restore_buffers |= PIPE_CLEAR_COLOR0 << i;
+          } else {
+             batch->invalidated |= PIPE_CLEAR_COLOR0 << i;
+@@ -144,6 +179,7 @@
+ 
+          resource_written(batch, pfb->cbufs[i].texture);
+       }
++      ctx->undefined_cbufs = 0;
+    }
+ 
+    if (dirty & (FD_DIRTY_CONST | FD_DIRTY_TEX | FD_DIRTY_SSBO | FD_DIRTY_IMAGE)) {
+--- a/src/gallium/drivers/freedreno/freedreno_draw.h
++++ b/src/gallium/drivers/freedreno/freedreno_draw.h
+@@ -20,6 +20,8 @@
+ struct fd_ringbuffer;
+ 
+ void fd_draw_init(struct pipe_context *pctx);
++void fd_cbufs_undefined(struct pipe_context *pctx, unsigned mask);
++void fd_cbufs_discard(struct pipe_context *pctx, unsigned mask, bool zs);
+ 
+ #ifndef __cplusplus
+ static inline void

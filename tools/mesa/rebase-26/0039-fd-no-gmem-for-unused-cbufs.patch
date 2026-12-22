@@ -1,0 +1,85 @@
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -4021,6 +4021,9 @@
+       compile_assert(ctx, ctx->so->type == MESA_SHADER_FRAGMENT);
+ 
+       ctx->so->fb_read = true;
++      int handle = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
++      ctx->so->fb_read_mask |= handle >= 0 && nir_src_is_const(tex->src[handle].src) ?
++         BITFIELD_BIT(nir_src_as_uint(tex->src[handle].src)) : 0xff;
+       if (ctx->compiler->options.bindless_fb_read_descriptor >= 0) {
+          ctx->so->bindless_tex = true;
+          ctx->so->bindless_samp = true;
+--- a/src/freedreno/ir3/ir3_shader.h
++++ b/src/freedreno/ir3/ir3_shader.h
+@@ -848,6 +848,7 @@
+     * the last "real" texture)
+     */
+    bool fb_read;
++   uint8_t fb_read_mask; /* HackiOS: which color buffers it reads, bit i for MRT i */
+ 
+    /* do we have one or more SSBO instructions: */
+    bool has_ssbo;
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc
+@@ -650,6 +650,7 @@
+          ctx->batch->barrier |= FD6_INVALIDATE_CCHE;
+    }
+    ctx->batch->prev_draw_read_fb = emit.fs->fb_read;
++   ctx->batch->in_gmem |= PIPE_CLEAR_COLOR0 * emit.fs->fb_read_mask;
+ 
+    fd6_barrier_flush<CHIP>(cs, ctx->batch);
+ 
+--- a/src/gallium/drivers/freedreno/freedreno_batch.h
++++ b/src/gallium/drivers/freedreno/freedreno_batch.h
+@@ -109,6 +109,12 @@
+     */
+    BITMASK_ENUM(fd_buffer_mask) invalidated, cleared, restore, resolve;
+ 
++   /* HackiOS: the color buffers that a draw or a clear of this batch writes, that a fragment shader of it
++    * reads, or that it restores.  Unlike 'resolve' a later invalidate does not take a bit back.  The others
++    * need no room in gmem.
++    */
++   BITMASK_ENUM(fd_buffer_mask) in_gmem;
++
+    /* is this a non-draw batch (ie compute/blit which has no pfb state)? */
+    bool nondraw : 1;
+    bool needs_flush : 1;
+--- a/src/gallium/drivers/freedreno/freedreno_draw.c
++++ b/src/gallium/drivers/freedreno/freedreno_draw.c
+@@ -217,6 +217,7 @@
+    batch->restore |= restore_buffers & (FD_BUFFER_ALL & ~batch->invalidated);
+    /* and any buffers used, need to be resolved: */
+    batch->resolve |= buffers;
++   batch->in_gmem |= buffers | batch->restore;
+ }
+ 
+ static bool
+@@ -752,6 +753,7 @@
+    batch->invalidated |= cleared_buffers;
+ 
+    batch->resolve |= buffers;
++   batch->in_gmem |= buffers;
+ 
+    fd_screen_lock(ctx->screen);
+ 
+--- a/src/gallium/drivers/freedreno/freedreno_gmem.c
++++ b/src/gallium/drivers/freedreno/freedreno_gmem.c
+@@ -490,8 +490,17 @@
+       batch->resolve &= ~(FD_BUFFER_DEPTH | FD_BUFFER_STENCIL);
+    }
+ 
++   /* HackiOS: a color buffer that is bound but neither written, restored nor read by the shaders gets no
++    * room.  CoreAnimation's full-screen pass has such an RGBA16Float one, which took two thirds of gmem.
++    */
++   unsigned used = batch->in_gmem;
++   if (!is_a6xx(screen) || !(used & FD_BUFFER_COLOR))
++      used = FD_BUFFER_COLOR;
++
+    key->nr_cbufs = pfb->nr_cbufs;
+    for (unsigned i = 0; i < pfb->nr_cbufs; i++) {
++      if (pfb->cbufs[i].texture && !(used & (PIPE_CLEAR_COLOR0 << i)))
++         continue;
+       if (pfb->cbufs[i].texture)
+          key->cbuf_cpp[i] = util_format_get_blocksize(pfb->cbufs[i].format);
+       else

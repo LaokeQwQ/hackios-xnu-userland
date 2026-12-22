@@ -1,0 +1,15 @@
+--- a/src/freedreno/common/freedreno_devices.py
++++ b/src/freedreno/common/freedreno_devices.py
+@@ -1410,7 +1410,11 @@
+         num_vsc_pipes = 32,
+         cs_shared_mem_size = 32 * 1024,
+         wave_granularity = 2,
+-        fibers_per_sp = 128 * 2 * 16,
++        # Wave slots of a uSPTP are numbered 0 to 31, also when each holds a doubled wave of 128
++        # fibers. The private memory of a wave is found by that number: after the shader cores
++        # have been without power (IFPC) numbers of 16 and more are given out, and with room
++        # for 16 they reach into the next uSPTP's memory and past the end of the last one's.
++        fibers_per_sp = 128 * 2 * 32,
+         magic_regs = dict(),
+         raw_magic_regs = a8xx_base_raw_magic_regs,
+     ))
