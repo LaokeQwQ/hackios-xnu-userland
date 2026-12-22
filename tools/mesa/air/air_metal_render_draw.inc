@@ -132,6 +132,15 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    struct rwa_device *device = render->device;
    rwa_deferred_drain_locked(device);
    struct pipe_context *pipe = device->pipe;
+   const struct rwa_draw *original_draw;
+   struct pipe_resource *redirect_resource[PIPE_MAX_COLOR_BUFS] = { 0 };
+   struct pipe_surface redirect_surf[PIPE_MAX_COLOR_BUFS] = { 0 };
+   struct rwa_texture redirect_texture[PIPE_MAX_COLOR_BUFS] = { 0 };
+   struct rwa_texture *redirect_color[PIPE_MAX_COLOR_BUFS] = { 0 };
+   struct rwa_draw redirect_draw = { 0 };
+   unsigned redirect_mask = 0;
+   bool redirected = false;
+   bool redirect_fb_active = false;
    uint64_t began = draw_mark(), mark;
    /* Taken before anything else so that one draw longer than a frame can be reported with its
     * own split. The window below accumulates six phases over 256 draws and averages a second
@@ -147,6 +156,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       say(why, why_size, "a draw with no description");
       return -1;
    }
+   original_draw = draw;
    /* The attachments of the pass must be the attachments the pipeline was compiled for:
     * Metal requires the render pass descriptor's colour formats to match the pipeline
     * state's, and a fragment shader writing a colour a different format would read back
@@ -576,6 +586,19 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    state_framebuffer(device, &fb);
    /* rwa_draw.discard: preserve rsc->valid; marking undefined drops GMEM tile resolve
     * when writeMask is 0 and corrupts multi-pass offscreen widget rendering. */
+   /* Metal's yInvert flips only the store rows of an IOSurface-backed colour attachment:
+    * fragment coordinates, culling, depth and stencil keep their logical rows, and pixels
+    * the draw does not write keep the rows they already had. A scratch colour target
+    * keeps those semantics -- the target is loaded reversed so a reversed copy back leaves
+    * untouched pixels in place, and each draw's result lands in reversed rows -- while the
+    * depth and stencil attachments stay where they are. Multisample colour attachments go
+    * through resolve_color_attachments instead.
+    */
+   for (unsigned i = 0; i < draw->color_count; i++) {
+      if ((draw->output_yinvert_mask & (1u << i)) != 0 && draw->color[i] != NULL &&
+          draw->color[i]->res->nr_samples <= 1)
+         redirect_mask |= 1u << i;
+   }
    /* The viewport, and now its z as well. Gallium's window depth is
     * clip_z/w * scale[2] + translate[2], and with clip_halfz (the rasterizer state
     * above) the depth range [znear, zfar] is scale = zfar - znear, translate = znear --
@@ -767,8 +790,60 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    draw_phase_add(1, mark);
    mark = draw_mark();
 
-   struct rwa_bound fbound = { 0 }, vbound = { 0 };
    int rc = -1;
+   if (redirect_mask) {
+      for (unsigned i = 0; i < draw->color_count; i++) {
+         if (!(redirect_mask & (1u << i)))
+            continue;
+         struct pipe_resource tmpl = {
+            .target = PIPE_TEXTURE_2D,
+            .format = draw->color[i]->res->format,
+            .width0 = w,
+            .height0 = h,
+            .depth0 = 1,
+            .array_size = 1,
+            .bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW,
+            .usage = PIPE_USAGE_DEFAULT,
+         };
+         redirect_resource[i] = device->screen->resource_create(device->screen, &tmpl);
+         if (!redirect_resource[i]) {
+            say(why, why_size, "out of memory staging y-inverted colour attachment %u", i);
+            rc = -1;
+            goto unbind;
+         }
+         redirect_texture[i].device = device;
+         redirect_texture[i].res = redirect_resource[i];
+         redirect_texture[i].shape = draw->color[i]->shape;
+         redirect_texture[i].shape.width = w;
+         redirect_texture[i].shape.height = h;
+         redirect_texture[i].first_level = 0;
+         redirect_texture[i].first_layer = 0;
+         redirect_texture[i].format_name = draw->color[i]->format_name;
+      }
+      for (unsigned i = 0; i < draw->color_count; i++)
+         redirect_color[i] = (redirect_mask & (1u << i)) ? &redirect_texture[i] : draw->color[i];
+      redirect_draw = *draw;
+      redirect_draw.color = redirect_color;
+      redirect_draw.resolve = NULL;
+      redirect_draw.resolve_yinvert_mask = 0;
+      redirect_draw.output_yinvert_mask = 0;
+      pipe->flush(pipe, NULL, 0);
+      for (unsigned i = 0; i < draw->color_count; i++) {
+         if (!(redirect_mask & (1u << i)))
+            continue;
+         resolve_blit(pipe, draw->color[i]->res, draw->color[i]->first_level,
+                      draw->color[i]->first_layer, texture_format(draw->color[i]),
+                      redirect_resource[i], 0, 0, redirect_resource[i]->format, w, h, true);
+         pipe_surface_init(pipe, &redirect_surf[i], redirect_resource[i], 0, 0);
+         fb.cbufs[i] = redirect_surf[i];
+      }
+      state_framebuffer(device, &fb);
+      redirect_fb_active = true;
+      draw = &redirect_draw;
+      redirected = true;
+   }
+
+   struct rwa_bound fbound = { 0 }, vbound = { 0 };
    if (bind_stage(device, MESA_SHADER_FRAGMENT, &render->finfo, render->frag_slots, render->frag_own_sampler,
                   render->frag_compare_sampler, &fyuv,
                   &draw->fragment, draw->fragment_buffer_table, draw->fragment_buffer_table_count,
@@ -849,7 +924,26 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     * sample counts (util_blitter's resolve path), and a pass would need a framebuffer, a
     * viewport and a shader to do what one copy does.
     */
-   rc = resolve_color_attachments(pipe, draw, why, why_size);
+   if (redirected) {
+      for (unsigned i = 0; i < original_draw->color_count; i++) {
+         if (redirect_mask & (1u << i))
+            fb.cbufs[i] = surf[i];
+      }
+      state_framebuffer(device, &fb);
+      redirect_fb_active = false;
+      for (unsigned i = 0; i < original_draw->color_count; i++) {
+         if (!(redirect_mask & (1u << i)))
+            continue;
+         resolve_blit(pipe, redirect_resource[i], 0, 0, redirect_resource[i]->format,
+                      original_draw->color[i]->res, original_draw->color[i]->first_level,
+                      original_draw->color[i]->first_layer,
+                      texture_format(original_draw->color[i]), w, h, true);
+         texture_written(original_draw->color[i]);
+      }
+      rc = resolve_color_attachments(pipe, original_draw, redirect_mask, why, why_size);
+   } else {
+      rc = resolve_color_attachments(pipe, draw, 0, why, why_size);
+   }
    if (rc != 0) goto unbind;
    draw_phase_add(5, mark);
 
@@ -874,8 +968,19 @@ unbind:
    /* The framebuffer, views and samplers stay bound for the next draw (air_metal_state.inc,
     * which holds references of its own); these are this call's references.
     */
+   if (redirect_fb_active) {
+      for (unsigned i = 0; i < PIPE_MAX_COLOR_BUFS; i++) {
+         if (redirect_mask & (1u << i))
+            fb.cbufs[i] = surf[i];
+      }
+      state_framebuffer(device, &fb);
+   }
    for (unsigned i = 0; i < PIPE_MAX_COLOR_BUFS; i++)
       pipe_resource_reference(&surf[i].texture, NULL);
+   for (unsigned i = 0; i < PIPE_MAX_COLOR_BUFS; i++) {
+      pipe_resource_reference(&redirect_surf[i].texture, NULL);
+      pipe_resource_reference(&redirect_resource[i], NULL);
+   }
    pipe_resource_reference(&zsurf.texture, NULL);
    /* One draw that cost more than an eighth of a second, split the same way the window is.
     * `mark` is not used here: the whole draw is what decides whether the split is worth a line,

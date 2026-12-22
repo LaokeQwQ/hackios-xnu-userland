@@ -807,6 +807,9 @@ struct rwa_draw {
 	float depth_bias;
 	float depth_bias_slope_scale;
 	float depth_bias_clamp;
+	/* bit i: the colour attachment i stores its rows bottom-up (an IOSurface-backed
+	 * Metal yInvert drawable target). */
+	unsigned output_yinvert_mask;
 };
 
 int rwa_render_clear(struct rwa_device *, const struct rwa_draw *, char *, size_t);

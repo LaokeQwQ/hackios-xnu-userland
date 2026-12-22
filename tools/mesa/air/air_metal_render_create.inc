@@ -229,7 +229,7 @@ static_assert(sizeof(struct rwa_render_info) == 116 &&
                  offsetof(struct rwa_render_info, blend_enabled_mask) == 108,
               "struct rwa_render_info is not the shape annibalemetal.m asserts, and this "
               "one the LIBRARY writes into: a driver with a shorter one is overrun");
-static_assert(sizeof(struct rwa_draw) == 376 &&
+static_assert(sizeof(struct rwa_draw) == 384 &&
                  offsetof(struct rwa_draw, resolve_yinvert_mask) == 324 &&
                  offsetof(struct rwa_draw, pass_opengl_mode_enabled) == 328 &&
                  offsetof(struct rwa_draw, point_coord_yflip_enabled) == 332 &&
@@ -240,7 +240,8 @@ static_assert(sizeof(struct rwa_draw) == 376 &&
                  offsetof(struct rwa_draw, triangle_fill_mode) == 360 &&
                  offsetof(struct rwa_draw, depth_bias) == 364 &&
                  offsetof(struct rwa_draw, depth_bias_slope_scale) == 368 &&
-                 offsetof(struct rwa_draw, depth_bias_clamp) == 372,
+                 offsetof(struct rwa_draw, depth_bias_clamp) == 372 &&
+                 offsetof(struct rwa_draw, output_yinvert_mask) == 376,
               "struct rwa_draw is not the shape annibalemetal.m asserts: pass state was "
               "inserted in the middle, or only one of the two copies was rebuilt");
 
