@@ -25,6 +25,9 @@
 #   COMPILE_ONLY=1   compile into obj/ and stage into root/, then stop before any image is made
 #   FLASHBOOT_ONLY=1 with FLASHBOOT=1 CRYPTEXES=flash, compile stage0 and build a K90 boot volume
 set -e
+# Root images are consumed by launchd and dyld. Do not let a caller's
+# restrictive host umask turn staged executables into 0700/0600 files.
+umask 022
 # Only stage the requested jobs by default. The K90 packager adds its own filtered set.
 case "${REST-0}" in
 1) REST_ARG=--rest ;;
@@ -301,6 +304,22 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 	fi
 
 	mkdir -p root/dev root/private/var root/lib
+	apple_spu_plist=$IOS/rootfs/System/Library/Extensions/AppleSPU.kext/PlugIns/AppleSPULib.plugin/Info.plist
+	if [ -f obj/AppleSPULib ] && [ -f "$apple_spu_plist" ]; then
+		mkdir -p root/lib/AppleSPULib.plugin
+		cp obj/AppleSPULib root/lib/AppleSPULib.plugin/AppleSPULib
+		cp "$apple_spu_plist" root/lib/AppleSPULib.plugin/Info.plist
+	else
+		echo "build.sh: the AppleSPULib bundle shim was not built" >&2
+	fi
+	iohidlib_plist=$IOS/rootfs/System/Library/Extensions/IOHIDFamily.kext/PlugIns/IOHIDLib.plugin/Info.plist
+	if [ -f obj/IOHIDLib ] && [ -f "$iohidlib_plist" ]; then
+		mkdir -p root/lib/IOHIDLib.plugin
+		cp obj/IOHIDLib root/lib/IOHIDLib.plugin/IOHIDLib
+		cp "$iohidlib_plist" root/lib/IOHIDLib.plugin/Info.plist
+	else
+		echo "build.sh: the IOHIDLib bundle shim was not built" >&2
+	fi
 	for l in libannibale.dylib libannibale-sb26.dylib libannibale-sbmetal-experiment.dylib \
 		libannibale-media.dylib libannibale-vt.dylib libannibale-store.dylib \
 		libannibale-fairplay.dylib libannibale-app.dylib libannibale-tweaks.dylib \
@@ -319,17 +338,20 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 			;;
 		esac
 		cp "$air_lib" root/lib/libannibaleair.dylib
+		chmod 0755 root/lib/libannibaleair.dylib
 	fi
 
 	if [ -f obj/AnnibaleAudio ]; then
 		mkdir -p root/lib/AnnibaleAudio.driver
 		cp obj/AnnibaleAudio root/lib/AnnibaleAudio.driver/
+		chmod 0755 root/lib/AnnibaleAudio.driver/AnnibaleAudio
 		cp src/services/audio_plugin.plist root/lib/AnnibaleAudio.driver/Info.plist
 	fi
 
 	if [ -f obj/AnnibaleMetal ]; then
 		mkdir -p root/lib/AnnibaleMetal.bundle
 		cp obj/AnnibaleMetal root/lib/AnnibaleMetal.bundle/
+		chmod 0755 root/lib/AnnibaleMetal.bundle/AnnibaleMetal
 		cp src/gfx/metal_plugin.plist root/lib/AnnibaleMetal.bundle/Info.plist
 	fi
 

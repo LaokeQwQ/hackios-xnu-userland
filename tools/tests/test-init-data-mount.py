@@ -93,7 +93,7 @@ static int fake_sysctlbyname(const char *name, void *old, size_t *oldlen, void *
     }
     assert(!strcmp(name, "kern.bootargs"));
     size_t n = strlen(kernel_bootargs);
-    if (n > *oldlen) n = *oldlen;
+    if (n + 1 > *oldlen) { errno = ENOMEM; return -1; }
     memcpy(old, kernel_bootargs, n); *oldlen = n; return 0;
 }
 #define sysctlbyname fake_sysctlbyname
@@ -174,7 +174,11 @@ int main(void) {
     assert(cam_vol_unlinks == 2 && mg_cache_unlinks == 1);
 
     /* 4. Flash-root boot (root_apfs=) with missing darwin_var: refuses volatile ramfs and halts */
-    kernel_bootargs = "debug=0x10e init_selftest=1 root_apfs=ufs_darwin";
+    char long_line[4096];
+    const char suffix[] = " init_selftest=1 root_apfs=ufs_darwin";
+    memset(long_line, ' ', sizeof(long_line));
+    memcpy(long_line + sizeof(long_line) - sizeof(suffix), suffix, sizeof(suffix));
+    kernel_bootargs = long_line;
     var_bytes = 0; var_apfs = 0; mount_error = 0;
     checks = failures = skeleton_reads = restores = processes = rc_runs = halts = 0;
     apfs_mounts = ramfs_mounts = 0;
@@ -199,7 +203,8 @@ def main():
                       + function(mounts, 'static int\nvar_is_apfs(void)')
                       + function(mounts, 'static int\nmount_writable(void)'))
     startup = init[init.index('\tshow_system();'):]
-    source = PRELUDE + mount_function + STUBS + '\nstatic int startup(void) {\nvar_on_flash = 0;\n' + startup + SCENARIOS
+    boot_args = (ROOT / 'userland/src/annibale_boot_args.h').read_text()
+    source = PRELUDE + boot_args + mount_function + STUBS + '\nstatic int startup(void) {\nvar_on_flash = 0;\n' + startup + SCENARIOS
     compiler = shlex.split(os.environ.get('CC', 'clang'))
     mutations = {
         'mount failure falls through to seed': ('\tif (!ok) {\n\t\treturn 0;\n\t}', ''),

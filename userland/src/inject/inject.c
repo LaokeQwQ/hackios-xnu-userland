@@ -38,6 +38,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
+#include "../annibale_boot_args.h"
 #include <signal.h>
 #include <sys/ucontext.h>
 #include <unistd.h>
@@ -599,13 +600,12 @@ my_detect_displays(id server, SEL selector)
 static void
 window_server_keeps_opengl_es(void)
 {
-	char arguments[1024] = "";
-	size_t size = sizeof(arguments) - 1;
+	annibale_boot_args arguments;
 	Class cls;
 	Method method;
 	IMP original;
 
-	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0 && strstr(arguments, "camtl=1") != NULL) {
+	if (annibale_read_boot_args(arguments) == 0 && strstr(arguments, "camtl=1") != NULL) {
 		say("annibale: camtl=1: CoreAnimation may have the Metal device (it needs "
 		    "QuartzCore.framework/default.metallib in the image)\n");
 		return;
@@ -650,10 +650,9 @@ window_server_fixes(void)
 		say("annibale: the shader compiler of CoreAnimation is %s\n", orig_compile_shader ? "watched" : "NOT watched");
 		watch_for_faults();
 		{
-			char arguments[1024] = "";
-			size_t size = sizeof(arguments) - 1;
+			annibale_boot_args arguments;
 
-			if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0 &&
+			if (annibale_read_boot_args(arguments) == 0 &&
 			    strstr(arguments, "glsb3=1") != NULL) {
 				give_the_renderer_a_shader(40, shadow_blur_source);
 			}
@@ -727,8 +726,7 @@ typedef struct __IOHIDServiceClient *IOHIDServiceClientRef;
 static void
 opengl_es(void)
 {
-	char arguments[1024] = "";
-	size_t size = sizeof(arguments) - 1;
+	annibale_boot_args arguments;
 	const char *argument;
 	io_service_t gpu;
 	void *library;
@@ -737,7 +735,7 @@ opengl_es(void)
 	if (access(ANNIBALE_GL, R_OK) != 0) {
 		return;                                 /* (an image built without it) */
 	}
-	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
+	if (annibale_read_boot_args(arguments) == 0) {
 		functions_said_yes(arguments);
 		compile_shaders_said = strstr(arguments, "glcompile=1") != NULL;
 		for (argument = arguments; (argument = strstr(argument, "gl=")) != NULL; argument += 3) {
@@ -787,8 +785,7 @@ annibale_init(void)
 	}
 	slide = (uintptr_t)cache - CACHE_BASE;
 	if (strcmp(name, "backboardd") == 0) {
-		char arguments[1024] = "";
-		size_t size = sizeof(arguments) - 1;
+		annibale_boot_args arguments;
 
 		/*
 		 * Boot-arg ca_vbl=1: CoreAnimation's frame clock from the display driver's refresh
@@ -797,7 +794,7 @@ annibale_init(void)
 		 * (CADeviceUseVBL()); on the iPhone X it runs a timer of its own instead (CADisplayTimer),
 		 * whose phase it would set from the frame timings of a display driver this one is not.
 		 */
-		if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0 && strstr(arguments, "ca_vbl=1") != NULL) {
+		if (annibale_read_boot_args(arguments) == 0 && strstr(arguments, "ca_vbl=1") != NULL) {
 			setenv("CA_FORCE_TIMER", "1", 1);
 			say("annibale: ca_vbl=1: CoreAnimation is to take the display driver's refresh notifications\n");
 		}

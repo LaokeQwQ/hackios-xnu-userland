@@ -42,10 +42,25 @@ TARGETS = [
     {
         "name": "input26-service",
         "type": "exe",
-        "sources": ["src/services/input26_service.c"],
+        "sources": ["src/services/input26_service.c", "src/services/input26_mag.c",
+                    "src/services/input26_motion_fusion.c"],
         "flags": ["-Os", "-Wall", "-Wextra", "-Werror", "-framework", "CoreFoundation", "-framework", "IOKit"],
         "entitlements": "src/services/input26_service.entitlements",
         "check_hid": True,
+    },
+    {
+        "name": "AppleSPULib",
+        "type": "dylib",
+        "install_name": "/annibale/lib/AppleSPULib.plugin/AppleSPULib",
+        "sources": ["src/services/apple_spu_shim.c"],
+        "flags": ["-Os", "-Wall", "-Wextra", "-Werror", "-framework", "CoreFoundation"],
+    },
+    {
+        "name": "IOHIDLib",
+        "type": "dylib",
+        "install_name": "/annibale/lib/IOHIDLib.plugin/IOHIDLib",
+        "sources": ["src/services/iohidlib_shim.c"],
+        "flags": ["-Os", "-Wall", "-Wextra", "-Werror", "-framework", "CoreFoundation"],
     },
     {
         "name": "libannibale-sb26.dylib",

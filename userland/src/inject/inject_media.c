@@ -32,6 +32,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
+#include "../annibale_boot_args.h"
 #include <unistd.h>
 #if __has_feature(ptrauth_calls)
 #include <ptrauth.h>
@@ -872,10 +873,9 @@ static bool metal_left_alone;                   /* boot-arg mediamtl=1, or iOS 2
 static bool
 boot_arg(const char *what)
 {
-	char arguments[1024] = "";
-	size_t size = sizeof(arguments) - 1;
+	annibale_boot_args arguments;
 
-	return sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0 &&
+	return annibale_read_boot_args(arguments) == 0 &&
 	    strstr(arguments, what) != NULL;
 }
 

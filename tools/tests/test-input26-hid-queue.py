@@ -36,6 +36,30 @@ static unsigned fixture_sleep(unsigned);
 #undef open
 #undef ioctl
 #undef sleep
+CFTypeRef IOHIDServiceClientGetRegistryID(IOHIDServiceClientRef service) {
+    (void)service;
+    return NULL;
+}
+
+void
+input26_mag_start(IOHIDEventSystemClientRef client, dispatch_queue_t queue)
+{
+    (void)client;
+    (void)queue;
+}
+
+void
+input26_mag_set_report_interval(int64_t interval)
+{
+    (void)interval;
+}
+
+IOHIDEventRef
+input26_mag_copy_event(uint32_t type)
+{
+    (void)type;
+    return NULL;
+}
 
 struct wire_state {
     struct annibale_sensor_sample sample;
@@ -49,7 +73,7 @@ struct service_stub {
 };
 
 static dispatch_queue_t scheduled_hid_queue;
-static struct service_stub stubs[8];
+static struct service_stub stubs[24];
 static unsigned stub_count;
 static struct service_stub *prox_stub;
 static dispatch_semaphore_t done_sem;
@@ -98,6 +122,9 @@ fixture_ioctl(int fd, unsigned long op, ...)
     if (op == ANNIBALE_SENSORS_GET_ACCEL_V2 || op == ANNIBALE_SENSORS_GET_GYRO_V2) {
         errno = EAGAIN;
         return -1;
+    }
+    if (op == ANNIBALE_SENSORS_SET_SPU_ID || op == ANNIBALE_SENSORS_SPU_EVENT) {
+        return 0;
     }
     struct wire_state w = { 0 };
     w.sample.timestamp = 500;
@@ -166,7 +193,7 @@ IOHIDVirtualServiceClientCreateWithCallbacks(IOHIDEventSystemClientRef c, CFDict
 {
     (void)c;
     assert(scheduled_hid_queue != NULL);
-    assert(stub_count < 8);
+    assert(stub_count < 24);
     struct service_stub *st = &stubs[stub_count++];
     st->cb = cb;
     st->target = target;
@@ -186,7 +213,9 @@ IOHIDVirtualServiceClientCreateWithCallbacks(IOHIDEventSystemClientRef c, CFDict
         if (pthread_get_qos_class_np(pthread_self(), &q, &rel) == 0) {
             atomic_store(&hid_qos_seen, (int)q);
         }
-        st->cb->setProperty(st->target, st->ctx, handle, CFSTR("DeviceOpenedByEventSystem"), kCFBooleanTrue);
+        if (st->cb->setProperty) {
+            st->cb->setProperty(st->target, st->ctx, handle, CFSTR("DeviceOpenedByEventSystem"), kCFBooleanTrue);
+        }
         if (st->is_als) {
             atomic_store(&als_opened_before_return, 1);
         }
@@ -242,6 +271,7 @@ with tempfile.TemporaryDirectory(prefix="input26-hid-queue-") as tmp:
     src.write_text(CHECK)
     subprocess.run(["cc", "-Os", "-fblocks", "-I", str(SOURCE), "-Wl,-dead_strip",
                     "-Wl,-undefined,dynamic_lookup", "-framework", "CoreFoundation", "-framework",
-                    "IOKit", str(src), "-o", str(exe)], check=True)
+                    "IOKit", str(SOURCE / "input26_motion_fusion.c"), str(src),
+                    "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True, timeout=10)
 print("PASS: input26 HID callbacks stay responsive during sensor polling and ALS registration")

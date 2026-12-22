@@ -10,6 +10,10 @@ CHECK = r'''
 #define main input26_main
 #include "input26_service.c"
 #undef main
+CFTypeRef IOHIDServiceClientGetRegistryID(IOHIDServiceClientRef service) {
+    (void)service;
+    return NULL;
+}
 #include <assert.h>
 extern CFIndex IOHIDEventGetIntegerValue(IOHIDEventRef event, uint32_t field);
 
@@ -21,6 +25,24 @@ IOHIDEventSystemClientCreateWithType(CFAllocatorRef alloc, int type, CFDictionar
 
 void
 IOHIDEventSystemClientScheduleWithDispatchQueue(IOHIDEventSystemClientRef c, dispatch_queue_t q) {}
+
+void
+IOHIDEventSystemClientUnscheduleFromDispatchQueue(IOHIDEventSystemClientRef c, dispatch_queue_t q) {}
+
+Boolean
+IOHIDVirtualServiceClientRemove(IOHIDServiceClientRef service)
+{
+    (void)service;
+    return true;
+}
+
+Boolean
+IOHIDVirtualServiceClientDispatchEvent(IOHIDServiceClientRef service, IOHIDEventRef event)
+{
+    (void)service;
+    (void)event;
+    return true;
+}
 
 static int int_property(CFDictionaryRef attrs, CFStringRef key)
 {
@@ -53,7 +75,9 @@ IOHIDVirtualServiceClientCreateWithCallbacks(IOHIDEventSystemClientRef c, CFDict
         exit(0);
     }
     assert(!CFDictionaryContainsKey(attrs, CFSTR("Placement")));
-    cb->setProperty(target, ctx, service, CFSTR("DeviceOpenedByEventSystem"), kCFBooleanTrue);
+    if (cb->setProperty) {
+        cb->setProperty(target, ctx, service, CFSTR("DeviceOpenedByEventSystem"), kCFBooleanTrue);
+    }
     return service;
 }
 
@@ -73,6 +97,7 @@ with tempfile.TemporaryDirectory(prefix='input26-proximity-') as tmp:
     binary = Path(tmp) / 'check'
     test.write_text(CHECK)
     subprocess.run(['cc', '-Os', '-I', SOURCE, '-Wl,-dead_strip', '-Wl,-undefined,dynamic_lookup',
-                    '-framework', 'CoreFoundation', '-framework', 'IOKit', test, '-o', binary], check=True)
+                    '-framework', 'CoreFoundation', '-framework', 'IOKit',
+                    str(SOURCE / 'input26_motion_fusion.c'), test, '-o', binary], check=True)
     subprocess.run([binary], check=True, timeout=10, cwd=tmp)
 print('PASS: input26 proximity registration matches the top sensor expected by backboardd')

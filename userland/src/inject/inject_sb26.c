@@ -24,6 +24,7 @@
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include "../annibale_boot_args.h"
 #include <mach/mach_time.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
@@ -476,9 +477,8 @@ boot_unlock(void *context)
 int
 sb26_boot_arg_present(const char *wanted)
 {
-    char args[1024] = "";
-    size_t size = sizeof(args) - 1;
-    if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) return 0;
+    annibale_boot_args args;
+    if (annibale_read_boot_args(args) != 0) return 0;
     size_t length = strlen(wanted);
     for (const char *at = strstr(args, wanted); at; at = strstr(at + 1, wanted))
         if ((at == args || at[-1] == ' ') && (at[length] == ' ' || at[length] == 0)) return 1;

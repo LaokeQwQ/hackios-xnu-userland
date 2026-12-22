@@ -1,3 +1,5 @@
+#include "../annibale_boot_args.h"
+
 static void
 my_glUseProgram(void *context, GLuint program)
 {
@@ -1036,12 +1038,11 @@ install(void)
 	};
 	Class class = objc_getClass("EAGLContext");
 	unsigned replaced = 0;
-	char arguments[1024] = "";
-	size_t size = sizeof(arguments) - 1;
+	annibale_boot_args arguments;
 	const char *argument;
 
 	/* the kernel's boot-args are where a run is told things */
-	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
+	if (annibale_read_boot_args(arguments) == 0) {
 		if ((argument = strstr(arguments, "gltrace=")) != NULL) {
 			trace_last = trace_first = (unsigned)strtoul(argument + 8, (char **)&argument, 10);
 			if (*argument == '-') {

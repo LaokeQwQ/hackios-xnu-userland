@@ -18,8 +18,11 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/sysctl.h>
+#include "../annibale_boot_args.h"
 #include <unistd.h>
+#include <IOKit/IOKitLib.h>
 #include "annibale_input.h"
+#include "input26_motion_fusion.h"
 
 static void say(const char *format, ...)
 {
@@ -51,6 +54,7 @@ struct virtual_service_callbacks {
 extern IOHIDEventSystemClientRef IOHIDEventSystemClientCreateWithType(CFAllocatorRef allocator, int type, CFDictionaryRef attributes);
 extern void IOHIDEventSystemClientScheduleWithDispatchQueue(IOHIDEventSystemClientRef client, dispatch_queue_t queue);
 extern void IOHIDEventSystemClientUnscheduleFromDispatchQueue(IOHIDEventSystemClientRef client, dispatch_queue_t queue);
+extern CFTypeRef IOHIDServiceClientGetRegistryID(IOHIDServiceClientRef service);
 extern IOHIDServiceClientRef IOHIDVirtualServiceClientCreateWithCallbacks(IOHIDEventSystemClientRef client, CFDictionaryRef attributes,
     const struct virtual_service_callbacks *callbacks, void *target, void *refcon);
 extern Boolean IOHIDVirtualServiceClientRemove(IOHIDServiceClientRef service);
@@ -73,6 +77,12 @@ extern IOHIDEventRef IOHIDEventCreateAccelerometerEvent(CFAllocatorRef allocator
     double x, double y, double z, uint32_t options);
 extern IOHIDEventRef IOHIDEventCreateGyroEvent(CFAllocatorRef allocator, uint64_t time,
     double x, double y, double z, uint32_t options);
+extern IOHIDEventRef IOHIDEventCreateDeviceOrientationEventWithUsage(CFAllocatorRef allocator,
+    uint64_t time, uint32_t usage, uint32_t options);
+extern IOHIDEventRef IOHIDEventCreateVendorDefinedEvent(CFAllocatorRef allocator, uint64_t time,
+    uint32_t usage_page, uint32_t usage, uint32_t version, const uint8_t *data, uint32_t size,
+    uint32_t options);
+extern CFDataRef IOHIDEventCreateData(CFAllocatorRef allocator, IOHIDEventRef event);
 extern void IOHIDEventAppendEvent(IOHIDEventRef parent, IOHIDEventRef child, uint32_t options);
 extern void IOHIDEventSetIntegerValue(IOHIDEventRef event, uint32_t field, CFIndex value);
 extern void IOHIDEventSetFloatValue(IOHIDEventRef event, uint32_t field, double value);
@@ -87,10 +97,16 @@ extern void IOHIDEventSetFloatValue(IOHIDEventRef event, uint32_t field, double 
 #define HID_USAGE_APPLE_PROXIMITY       0x0008  /* 23G90 backboardd proximity service usage */
 #define HID_USAGE_APPLE_ACCEL           0x0003
 #define HID_USAGE_APPLE_GYRO            0x0009
+#define HID_USAGE_APPLE_MAG             0x000a
 #define HID_EVENT_TYPE_ALS              12      /* kIOHIDEventTypeAmbientLightSensor */
 #define HID_EVENT_TYPE_PROXIMITY        14      /* kIOHIDEventTypeProximity */
 #define HID_EVENT_TYPE_ACCEL            13
 #define HID_EVENT_TYPE_GYRO             20
+#define HID_EVENT_TYPE_MAG              21
+#define HID_PAGE_SENSOR                 0x20
+#define HID_USAGE_DEVICE_ORIENTATION    0x8a
+#define HID_EVENT_TYPE_ORIENTATION      10
+#define HID_PAGE_SPU_MOTION             0xff0c
 #define HID_USAGE_POWER                 0x30    /* the lock button */
 #define HID_USAGE_MENU                  0x40    /* the home button */
 #define HID_USAGE_VOLUME_UP             0xe9
@@ -110,6 +126,7 @@ extern void IOHIDEventSetFloatValue(IOHIDEventRef event, uint32_t field, double 
 #define PROXIMITY_MASK_NEAR             0x440
 
 #define ANNIBALE_SENSORS_DEVICE          "/dev/annibale-sensors"
+#define ANNIBALE_SENSORS_SET_SPU_ID      _IOW('S', 10, uint64_t)
 
 /* Sample source flags of the kernel driver (bsd/sys/annibale_sensors.h). The ALS service may be
  * registered only while one of these bits is set: the compile-time placeholder carries none of
@@ -174,6 +191,13 @@ struct annibale_motion_snapshot_v2 {
 #define ANNIBALE_SENSORS_GET_ACCEL_V2 _IOR('S', 4, struct annibale_motion_snapshot_v2)
 #define ANNIBALE_SENSORS_GET_GYRO_V2  _IOR('S', 5, struct annibale_motion_snapshot_v2)
 
+struct annibale_spu_event {
+	uint64_t registry_id;
+	uint32_t length;
+	uint8_t data[256];
+};
+#define ANNIBALE_SENSORS_SPU_EVENT _IOW('S', 11, struct annibale_spu_event)
+
 _Static_assert(sizeof(struct annibale_sensor_sample) == 32, "annibale sensor sample size");
 
 #define MAX_FINGERS     10
@@ -204,34 +228,53 @@ number(int value)
 
 /* Callback state remains allocated until process exit. */
 struct service {
-	CFMutableDictionaryRef properties;
+	CFDictionaryRef properties;
+	CFMutableDictionaryRef dynamic_properties;
 	dispatch_semaphore_t opened_sem;
 	uint32_t sensor_event_type;
+	uint16_t spu_usage;
 	_Atomic bool opened;
 };
-
 static dispatch_queue_t hid_callback_queue;
+static pthread_mutex_t service_properties_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic int64_t motion_report_interval_us[2] = { -1, -1 };
 static uint64_t motion_last_dispatch_us[2];
+static _Atomic int64_t spu6_report_interval_us = -1;
+static uint64_t spu6_last_dispatch_us;
+static uint32_t spu6_dispatch_count;
+static uint64_t spu6_registry_id;
+static struct input26_motion_fusion spu6_fusion;
+static struct input26_spu_motion_report spu6_fusion_report;
+static uint64_t spu6_fusion_report_timestamp;
+static uint64_t spu6_fusion_dispatched_sequence;
+static uint64_t spu6_fusion_posted_sequence;
 static pthread_mutex_t motion_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct annibale_motion_snapshot_v2 cached_accel;
 static struct annibale_motion_snapshot_v2 cached_gyro;
 static bool cached_accel_valid;
 static bool cached_gyro_valid;
+static IOHIDServiceClientRef orientation_service;
+static int cached_orientation;
+static uint64_t cached_orientation_time;
+static bool cached_orientation_valid;
+static uint64_t last_orientation_dispatch_us;
+static int last_orientation_sent;
 static IOHIDEventRef create_motion_event_from_sample(uint32_t type, const struct annibale_motion_snapshot_v2 *sample);
-static int motion_index(uint32_t event_type)
-{
-	return event_type == HID_EVENT_TYPE_ACCEL ? 0 : event_type == HID_EVENT_TYPE_GYRO ? 1 : -1;
-}
-
-static uint64_t
-motion_now_us(void)
-{
+static IOHIDEventRef create_orientation_event(int orientation, uint64_t ts);
+extern IOHIDEventRef input26_mag_copy_event(uint32_t type);
+extern void input26_mag_start(IOHIDEventSystemClientRef client, dispatch_queue_t queue);
+extern void input26_mag_set_report_interval(int64_t interval);
+static int motion_index(uint32_t event_type) { return event_type == HID_EVENT_TYPE_ACCEL ? 0 : event_type == HID_EVENT_TYPE_GYRO ? 1 : -1; }
+static uint64_t motion_now_us(void) {
 	static mach_timebase_info_data_t base;
 	if (base.denom == 0) mach_timebase_info(&base);
 	return mach_absolute_time() * base.numer / base.denom / 1000;
 }
-
+static uint64_t motion_ticks_to_ns(uint64_t ticks) {
+	static mach_timebase_info_data_t base;
+	if (base.denom == 0) mach_timebase_info(&base);
+	return ticks * base.numer / base.denom;
+}
 static bool
 motion_dispatch_due(uint32_t event_type)
 {
@@ -254,8 +297,37 @@ motion_dispatch_due(uint32_t event_type)
 static CFTypeRef
 service_copy_property(__unused void *target, void *refcon, __unused IOHIDServiceClientRef service, CFStringRef key)
 {
-    CFTypeRef value = key ? CFDictionaryGetValue(((struct service *)refcon)->properties, key) : NULL;
-    return value ? CFRetain(value) : NULL;
+    struct service *srv = refcon;
+    CFTypeRef value = NULL;
+    if (!srv || !key) {
+        return NULL;
+    }
+    pthread_mutex_lock(&service_properties_lock);
+    if (srv->dynamic_properties) {
+        value = CFDictionaryGetValue(srv->dynamic_properties, key);
+    }
+    if (!value && srv->properties) {
+        value = CFDictionaryGetValue(srv->properties, key);
+    }
+    if (value) {
+        CFRetain(value);
+    }
+    pthread_mutex_unlock(&service_properties_lock);
+    return value;
+}
+
+static void
+service_store_property(struct service *srv, CFStringRef key, CFTypeRef value)
+{
+    pthread_mutex_lock(&service_properties_lock);
+    if (!srv->dynamic_properties) {
+        srv->dynamic_properties = CFDictionaryCreateMutable(NULL, 0,
+            &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    }
+    if (srv->dynamic_properties) {
+        CFDictionarySetValue(srv->dynamic_properties, key, value);
+    }
+    pthread_mutex_unlock(&service_properties_lock);
 }
 
 /*
@@ -298,7 +370,6 @@ create_prox_event(uint64_t ts, bool near)
 	IOHIDEventSetIntegerValue(event, FIELD_IS_BUILT_IN, 1);
 	return event;
 }
-
 static bool
 dispatch_prox_event(IOHIDServiceClientRef service, uint64_t ts, bool near)
 {
@@ -310,7 +381,6 @@ dispatch_prox_event(IOHIDServiceClientRef service, uint64_t ts, bool near)
 	}
 	return sent;
 }
-
 static IOHIDEventRef
 service_copy_event(__unused void *target, void *refcon, __unused IOHIDServiceClientRef service,
     uint32_t type, __unused IOHIDEventRef matching, __unused uint32_t options)
@@ -318,6 +388,14 @@ service_copy_event(__unused void *target, void *refcon, __unused IOHIDServiceCli
 	const struct service *srv = refcon;
 	if (!srv || !srv->sensor_event_type || srv->sensor_event_type != type) {
 		return NULL;
+	}
+	if (type == HID_EVENT_TYPE_ORIENTATION) {
+		pthread_mutex_lock(&motion_lock);
+		int orientation = cached_orientation;
+		uint64_t stamp = cached_orientation_time;
+		bool valid = cached_orientation_valid;
+		pthread_mutex_unlock(&motion_lock);
+		return valid ? create_orientation_event(orientation, stamp) : NULL;
 	}
 	if (type == HID_EVENT_TYPE_ACCEL || type == HID_EVENT_TYPE_GYRO) {
 		struct annibale_motion_snapshot_v2 sample;
@@ -327,6 +405,9 @@ service_copy_event(__unused void *target, void *refcon, __unused IOHIDServiceCli
 		valid = type == HID_EVENT_TYPE_ACCEL ? cached_accel_valid : cached_gyro_valid;
 		pthread_mutex_unlock(&motion_lock);
 		return valid ? create_motion_event_from_sample(type, &sample) : NULL;
+	}
+	if (type == HID_EVENT_TYPE_MAG) {
+		return input26_mag_copy_event(type);
 	}
 	pthread_mutex_lock(&environment_lock);
 	struct annibale_environment_snapshot_v1 env = cached_environment;
@@ -349,10 +430,11 @@ service_set_property(__unused void *target, void *refcon, __unused IOHIDServiceC
     CFTypeRef value)
 {
     struct service *srv = (struct service *)refcon;
-    if (key && value && srv && srv->properties) {
-        CFDictionarySetValue(srv->properties, key, value);
+    if (!srv || !key || !value) {
+        return false;
     }
-    if (key && value && srv) {
+    service_store_property(srv, key, value);
+    {
         int index = motion_index(srv->sensor_event_type);
         if (index >= 0 && CFEqual(key, CFSTR("ReportInterval")) &&
             CFGetTypeID(value) == CFNumberGetTypeID()) {
@@ -368,21 +450,41 @@ service_set_property(__unused void *target, void *refcon, __unused IOHIDServiceC
             say("input26: motion shake property service=%p type=%lu\n",
                 (void *)service, (unsigned long)CFGetTypeID(value));
         }
+        if (srv->sensor_event_type == HID_EVENT_TYPE_MAG && CFEqual(key, CFSTR("ReportInterval")) &&
+            CFGetTypeID(value) == CFNumberGetTypeID()) {
+            double asked = -1;
+            if (CFNumberGetValue(value, kCFNumberDoubleType, &asked) && asked >= 0 &&
+                asked < 4294967295.0) {
+                input26_mag_set_report_interval((int64_t)asked);
+                say("input26: magnetometer report interval us=%.0f\n", asked);
+            }
+        }
+        if (srv->spu_usage != 0 && CFEqual(key, CFSTR("ReportInterval")) &&
+            CFGetTypeID(value) == CFNumberGetTypeID()) {
+            double asked = -1;
+            if (CFNumberGetValue(value, kCFNumberDoubleType, &asked) && asked >= 0 &&
+                asked < 4294967295.0) {
+                if (srv->spu_usage == 5) {
+                    atomic_store(&spu6_report_interval_us, (int64_t)asked);
+                    say("input26: SPU motion 5 report interval us=%.0f\n", asked);
+                }
+            }
+        }
     }
-    if (key && value && CFEqual(key, CFSTR("DeviceOpenedByEventSystem")) &&
+    if (CFEqual(key, CFSTR("DeviceOpenedByEventSystem")) &&
         CFGetTypeID(value) == CFBooleanGetTypeID() && CFBooleanGetValue(value)) {
         if (!atomic_exchange(&srv->opened, true) && srv->opened_sem) {
             dispatch_semaphore_signal(srv->opened_sem);
         }
         say("input26: DeviceOpenedByEventSystem service=%p\n", (void *)service);
     }
-    if (key && value && CFEqual(key, CFSTR("TouchDetectionMode")) && CFGetTypeID(value) == CFNumberGetTypeID()) {
+    if (CFEqual(key, CFSTR("TouchDetectionMode")) && CFGetTypeID(value) == CFNumberGetTypeID()) {
         int mode = 0;
         CFNumberGetValue(value, kCFNumberIntType, &mode);
         if (mode != touch_mode) say("input26: touch detection mode %#x\n", mode);
         touch_mode = mode;
     }
-    if (srv && srv->sensor_event_type == HID_EVENT_TYPE_PROXIMITY && key && value &&
+    if (srv->sensor_event_type == HID_EVENT_TYPE_PROXIMITY &&
         CFEqual(key, CFSTR("DetectionMode")) && CFGetTypeID(value) == CFNumberGetTypeID()) {
         int mode = 0;
         if (CFNumberGetValue(value, kCFNumberIntType, &mode)) {
@@ -394,7 +496,6 @@ service_set_property(__unused void *target, void *refcon, __unused IOHIDServiceC
     }
     return true;
 }
-
 static void
 service_notification(__unused void *target, __unused void *refcon, __unused IOHIDServiceClientRef service,
     uint32_t type, __unused CFDictionaryRef property)
@@ -407,15 +508,121 @@ service_notification(__unused void *target, __unused void *refcon, __unused IOHI
         _exit(1);
     }
 }
-
 static const struct virtual_service_callbacks service_callbacks = {
 	.version = 2, .notification = service_notification, .setProperty = service_set_property,
 	.copyProperty = service_copy_property, .copyEvent = service_copy_event,
 };
 
+/* The probe callback may be queued when the startup timeout expires. */
+static pthread_mutex_t probe_lock = PTHREAD_MUTEX_INITIALIZER;
+static dispatch_semaphore_t probe_reset_semaphore;
+
+static void
+probe_set_reset(dispatch_semaphore_t reset)
+{
+	pthread_mutex_lock(&probe_lock);
+	probe_reset_semaphore = reset;
+	pthread_mutex_unlock(&probe_lock);
+}
+
+static void
+probe_notification(__unused void *target, __unused void *refcon, __unused IOHIDServiceClientRef service,
+    uint32_t type, __unused CFDictionaryRef property)
+{
+	pthread_mutex_lock(&probe_lock);
+	if (type == 5 && probe_reset_semaphore != NULL) {
+		dispatch_semaphore_signal(probe_reset_semaphore);
+	}
+	pthread_mutex_unlock(&probe_lock);
+}
+
+static const struct virtual_service_callbacks probe_callbacks = {
+	.version = 2, .notification = probe_notification,
+};
+
+/* 23G90 resets HID services once while backboardd's HID system is starting.
+ * A virtual service registered before that reset is torn down; exiting for
+ * launchd to restart it delays input26 past locationd's CLMotionCoprocessor
+ * setup, which opens the SPU historical interface with memory mapping only
+ * when the service already exists. Register a throwaway service, wait for
+ * the reset, then let the caller build the real services on a fresh client. */
+static void
+wait_for_hid_service_reset(void)
+{
+	dispatch_queue_t queue = dispatch_queue_create("annibale.input.probe", DISPATCH_QUEUE_SERIAL);
+	dispatch_semaphore_t reset = dispatch_semaphore_create(0);
+	IOHIDEventSystemClientRef client = NULL;
+	IOHIDServiceClientRef service = NULL;
+	if (queue == NULL || reset == NULL) {
+		if (reset != NULL) dispatch_release(reset);
+		if (queue != NULL) dispatch_release(queue);
+		return;
+	}
+	for (int attempt = 0; attempt < 400 && client == NULL; attempt++) {
+		client = IOHIDEventSystemClientCreateWithType(NULL, HID_CLIENT_SIMPLE, NULL);
+		if (client == NULL) {
+			usleep(20000);
+			continue;
+		}
+		IOHIDEventSystemClientScheduleWithDispatchQueue(client, queue);
+		CFMutableDictionaryRef properties = CFDictionaryCreateMutable(NULL, 0,
+		    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+		CFMutableDictionaryRef pair = CFDictionaryCreateMutable(NULL, 0,
+		    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+		CFArrayRef pairs = NULL;
+		CFStringRef name = CFStringCreateWithCString(NULL, "Annibale HID probe", kCFStringEncodingUTF8);
+		CFNumberRef page = number(0xff00), usage = number(0xfd), zero = number(0);
+		if (properties != NULL && pair != NULL && name != NULL && page != NULL && usage != NULL && zero != NULL) {
+			CFDictionarySetValue(pair, CFSTR("DeviceUsagePage"), page);
+			CFDictionarySetValue(pair, CFSTR("DeviceUsage"), usage);
+			pairs = CFArrayCreate(NULL, (const void **)&pair, 1, &kCFTypeArrayCallBacks);
+		}
+		if (pairs != NULL) {
+			CFDictionarySetValue(properties, CFSTR("PrimaryUsagePage"), page);
+			CFDictionarySetValue(properties, CFSTR("PrimaryUsage"), usage);
+			CFDictionarySetValue(properties, CFSTR("DeviceUsagePairs"), pairs);
+			CFDictionarySetValue(properties, CFSTR("Built-In"), kCFBooleanTrue);
+			CFDictionarySetValue(properties, CFSTR("Manufacturer"), CFSTR("annibale"));
+			CFDictionarySetValue(properties, CFSTR("Product"), name);
+			CFDictionarySetValue(properties, CFSTR("Transport"), CFSTR("SPI"));
+			probe_set_reset(reset);
+			service = IOHIDVirtualServiceClientCreateWithCallbacks(client, properties, &probe_callbacks, NULL, NULL);
+		}
+		if (pairs != NULL) CFRelease(pairs);
+		if (name != NULL) CFRelease(name);
+		if (page != NULL) CFRelease(page);
+		if (usage != NULL) CFRelease(usage);
+		if (zero != NULL) CFRelease(zero);
+		if (pair != NULL) CFRelease(pair);
+		if (properties != NULL) CFRelease(properties);
+		if (service == NULL) {
+			probe_set_reset(NULL);
+			IOHIDEventSystemClientUnscheduleFromDispatchQueue(client, queue);
+			CFRelease(client);
+			client = NULL;
+			usleep(20000);
+		}
+	}
+	if (client != NULL) {
+		bool reset_seen = dispatch_semaphore_wait(reset,
+		    dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC)) == 0;
+		probe_set_reset(NULL);
+		if (service != NULL && !reset_seen) {
+			IOHIDVirtualServiceClientRemove(service);
+		}
+		IOHIDEventSystemClientUnscheduleFromDispatchQueue(client, queue);
+		CFRelease(client);
+		if (reset_seen) {
+			usleep(20000);
+		}
+	}
+	dispatch_release(reset);
+	dispatch_release(queue);
+}
+
 /* Each service gets one registration attempt and its own callback state.
  * On failure the process exits, so pending callbacks retain valid refcon data. */
-static IOHIDServiceClientRef
+IOHIDServiceClientRef
 make_service_ext(IOHIDEventSystemClientRef client, const char *product, int page, int usage, bool display, bool require_open)
 {
 	struct service *made = calloc(1, sizeof(*made));
@@ -424,6 +631,7 @@ make_service_ext(IOHIDEventSystemClientRef client, const char *product, int page
 	    &kCFTypeDictionaryValueCallBacks);
 	CFMutableDictionaryRef pair = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
 	    &kCFTypeDictionaryValueCallBacks);
+	CFMutableDictionaryRef plugin_types = NULL;
 	CFStringRef name = CFStringCreateWithCString(NULL, product, kCFStringEncodingUTF8);
 	CFNumberRef page_number = number(page), usage_number = number(usage), zero = number(0);
 	CFArrayRef pairs;
@@ -466,11 +674,30 @@ make_service_ext(IOHIDEventSystemClientRef client, const char *product, int page
 	CFDictionarySetValue(properties, CFSTR("DeviceUsage"), usage_number);
 	CFDictionarySetValue(properties, CFSTR("DeviceUsagePairs"), pairs);
 	CFDictionarySetValue(properties, CFSTR("Built-In"), kCFBooleanTrue);
-	CFDictionarySetValue(properties, CFSTR("Transport"), CFSTR("SPI"));
 	CFDictionarySetValue(properties, CFSTR("Manufacturer"), CFSTR("annibale"));
 	CFDictionarySetValue(properties, CFSTR("Product"), name);
 	CFDictionarySetValue(properties, CFSTR("VendorID"), zero);
 	CFDictionarySetValue(properties, CFSTR("ProductID"), zero);
+	if (page == HID_PAGE_SPU_MOTION ||
+	    (page == HID_PAGE_APPLE_VENDOR &&
+	    (usage == HID_USAGE_APPLE_ACCEL || usage == HID_USAGE_APPLE_GYRO)) ||
+	    (page == HID_PAGE_SENSOR && usage == HID_USAGE_DEVICE_ORIENTATION)) {
+		plugin_types = CFDictionaryCreateMutable(NULL, 3, &kCFTypeDictionaryKeyCallBacks,
+		    &kCFTypeDictionaryValueCallBacks);
+		if (plugin_types) {
+			CFDictionarySetValue(plugin_types, CFSTR("7ACF5332-1A35-4893-87CB-BA64E1887FAE"),
+			    CFSTR("/annibale/lib/AppleSPULib.plugin"));
+			CFDictionarySetValue(plugin_types, CFSTR("3BC5CC87-845E-48AB-A9C2-9436001BA68A"),
+			    CFSTR("/annibale/lib/AppleSPULib.plugin"));
+			CFDictionarySetValue(plugin_types, CFSTR("0B842ADD-C395-4352-95F6-6585EB515623"),
+			    CFSTR("/annibale/lib/IOHIDLib.plugin"));
+			CFDictionarySetValue(properties, CFSTR("IOCFPlugInTypes"), plugin_types);
+			CFRelease(plugin_types);
+		}
+		CFDictionarySetValue(properties, CFSTR("Transport"), CFSTR("SPU"));
+	} else {
+		CFDictionarySetValue(properties, CFSTR("Transport"), CFSTR("SPI"));
+	}
 	if (display) {
 		CFDictionarySetValue(properties, CFSTR("DisplayIntegrated"), kCFBooleanTrue);
 	}
@@ -483,6 +710,13 @@ make_service_ext(IOHIDEventSystemClientRef client, const char *product, int page
         made->sensor_event_type = HID_EVENT_TYPE_ACCEL;
     } else if (page == HID_PAGE_APPLE_VENDOR && usage == HID_USAGE_APPLE_GYRO) {
         made->sensor_event_type = HID_EVENT_TYPE_GYRO;
+    } else if (page == HID_PAGE_APPLE_VENDOR && usage == HID_USAGE_APPLE_MAG) {
+        made->sensor_event_type = HID_EVENT_TYPE_MAG;
+    } else if (page == HID_PAGE_SENSOR && usage == HID_USAGE_DEVICE_ORIENTATION) {
+        made->sensor_event_type = HID_EVENT_TYPE_ORIENTATION;
+    }
+    if (page == HID_PAGE_SPU_MOTION) {
+        made->spu_usage = (uint16_t)usage;
     }
     CFRelease(pair);
     CFRelease(pairs);
@@ -505,10 +739,23 @@ make_service_ext(IOHIDEventSystemClientRef client, const char *product, int page
     service = IOHIDVirtualServiceClientCreateWithCallbacks(client, properties, &service_callbacks, NULL, made);
     if (service == NULL) {
         say("input26: registration failed for %s\n", product);
+        if (made->dynamic_properties) CFRelease(made->dynamic_properties);
         CFRelease(properties);
         dispatch_release(made->opened_sem);
         free(made);
         return NULL;
+    }
+    CFNumberRef registry_id = service ? (CFNumberRef)IOHIDServiceClientGetRegistryID(service) : NULL;
+    long long registry_value = 0;
+    if (registry_id && CFGetTypeID(registry_id) == CFNumberGetTypeID()) {
+        CFNumberGetValue(registry_id, kCFNumberLongLongType, &registry_value);
+    }
+    say("input26: service %s registryID=%lld\n", product, registry_value);
+    if (registry_value) {
+        CFMutableDictionaryRef match = IORegistryEntryIDMatching((uint64_t)registry_value);
+        io_service_t service_object = match ? IOServiceGetMatchingService(kIOMainPortDefault, match) : 0;
+        say("input26: service %s kernel IOService=%u\n", product, service_object);
+        if (service_object) IOObjectRelease(service_object);
     }
     int64_t wait_ms = require_open ? 2000 : 500;
     if (!atomic_load(&made->opened)) {
@@ -522,6 +769,7 @@ make_service_ext(IOHIDEventSystemClientRef client, const char *product, int page
             dispatch_sync(hid_callback_queue, ^{});
         }
         CFRelease(service);
+        if (made->dynamic_properties) CFRelease(made->dynamic_properties);
         CFRelease(properties);
         dispatch_release(made->opened_sem);
         free(made);
@@ -715,348 +963,7 @@ send_button(IOHIDServiceClientRef buttons, const struct annibale_touch *t)
 	CFRelease(event);
 }
 
-static bool
-read_environment(struct annibale_environment_snapshot_v1 *env,
-    struct annibale_environment_snapshot_v2 *env2, bool als_registered)
-{
-	static int fd = -1;
-	static bool legacy;
-	static bool said_v2, said_v1;
-	memset(env2, 0, sizeof(*env2));
-	if (fd < 0) {
-		fd = open(ANNIBALE_SENSORS_DEVICE, O_RDONLY | O_NONBLOCK);
-	}
-	if (fd >= 0 && !legacy) {
-		if (ioctl(fd, ANNIBALE_SENSORS_GET_ENVIRONMENT_V2, env2) == 0) {
-			if (!said_v2) {
-				say("input26: environment v2 generation=%llu edges=%u\n",
-				    (unsigned long long)env2->generation, env2->edge_count);
-				said_v2 = true;
-			}
-			*env = env2->front;
-			return true;
-		}
-		if (errno == ENXIO || errno == EBADF) {
-			close(fd);
-			fd = -1;
-			memset(env, 0, sizeof(*env));
-			return true;
-		}
-		if (errno != ENOTTY) {
-			return false;
-		}
-		if (ioctl(fd, ANNIBALE_SENSORS_GET_ENVIRONMENT_V1, env) == 0) {
-			if (!said_v1) {
-				say("input26: environment v1 fallback\n");
-				said_v1 = true;
-			}
-			env2->front = *env;
-			return true;
-		}
-		if (errno == ENXIO || errno == EBADF) {
-			close(fd);
-			fd = -1;
-			memset(env, 0, sizeof(*env));
-			return true;
-		}
-		if (errno != ENOTTY) {
-			return false;
-		}
-		legacy = true;
-	}
-	/* Older kernels expose one timestamp for both channels. Only their
-	 * character-device sample identifies the source of an ALS reading. */
-	if (fd >= 0 && pread(fd, &env->sample, sizeof(env->sample), 0) == sizeof(env->sample)) {
-		uint64_t ts = env->sample.timestamp ? env->sample.timestamp : mach_absolute_time();
-		env->als_received_at = (env->sample.source_flags & SENSOR_SRC_ALS_PUBLISH) ? ts : 0;
-		env->prox_received_at = ts;
-		env2->front = *env;
-		return true;
-	}
-
-	/* A missing sysctl supplies no update for that channel. */
-	pthread_mutex_lock(&environment_lock);
-	*env = cached_environment;
-	pthread_mutex_unlock(&environment_lock);
-	env2->front = *env;
-	bool updated = false;
-	int value;
-	size_t size = sizeof(value);
-	if (als_registered && sysctlbyname("kern.annibale.als_lux", &value, &size, NULL, 0) == 0 &&
-	    size == sizeof(value) && value >= 0) {
-		env->sample.als_lux = (uint32_t)value;
-		env->sample.clear_raw = env->sample.als_lux * 4;
-		env->sample.ir_raw = env->sample.als_lux;
-		env->als_received_at = mach_absolute_time();
-		updated = true;
-	}
-	size = sizeof(value);
-	if (sysctlbyname("kern.annibale.prox_near", &value, &size, NULL, 0) == 0 &&
-	    size == sizeof(value) && (value != 0 || legacy || env->prox_received_at)) {
-		env->sample.prox_near = value != 0;
-		env->prox_received_at = mach_absolute_time();
-		updated = true;
-	}
-	env2->front = *env;
-	return updated;
-}
-
-static bool
-sequence_after(uint32_t sequence, uint32_t previous)
-{
-	return (int32_t)(sequence - previous) > 0;
-}
-
-static void
-poll_environment(IOHIDEventSystemClientRef client, IOHIDServiceClientRef prox_service)
-{
-	static struct annibale_environment_snapshot_v1 last_als;
-	static uint32_t last_prox_near = UINT32_MAX;
-	static uint32_t last_prox_generation;
-	static uint64_t edge_generation;
-	static uint32_t last_edge_sequence;
-	static bool edge_have_sequence, edge_generation_seen;
-	static IOHIDServiceClientRef als_service;
-	struct annibale_environment_snapshot_v1 env = { 0 };
-	struct annibale_environment_snapshot_v2 env2 = { 0 };
-	if (!read_environment(&env, &env2, als_service != NULL)) {
-		return;
-	}
-
-	pthread_mutex_lock(&environment_lock);
-	cached_environment = env;
-	pthread_mutex_unlock(&environment_lock);
-
-	if (!env.als_received_at) {
-		last_als.als_received_at = 0;
-	} else {
-		if (!als_service) {
-			als_service = make_service_ext(client, "Annibale ambient light sensor",
-			    HID_PAGE_APPLE_VENDOR, HID_USAGE_APPLE_ALS, true, false);
-			if (als_service) {
-				say("input26: ALS service registered (source_flags=%#x)\n", env.sample.source_flags);
-			}
-		}
-		if (als_service && (!last_als.als_received_at || env.sample.als_lux != last_als.sample.als_lux ||
-		    env.sample.clear_raw != last_als.sample.clear_raw || env.sample.ir_raw != last_als.sample.ir_raw)) {
-			IOHIDEventRef ev = create_als_event(env.als_received_at, env.sample.als_lux,
-			    env.sample.clear_raw, env.sample.ir_raw);
-			if (ev) {
-				if (IOHIDVirtualServiceClientDispatchEvent(als_service, ev)) {
-					if (!last_als.als_received_at) {
-						say("input26: dispatched initial ALS lux=%u\n", env.sample.als_lux);
-					}
-					last_als = env;
-				}
-				CFRelease(ev);
-			}
-		}
-	}
-
-	int mode = atomic_load(&prox_detection_mode);
-	uint32_t mode_generation = atomic_load(&prox_mode_generation);
-	if (!edge_generation_seen || edge_generation != env2.generation) {
-		edge_generation = env2.generation;
-		edge_generation_seen = true;
-		edge_have_sequence = false;
-		if (env2.edge_count) {
-			last_edge_sequence = env2.edges[env2.edge_count - 1].sequence;
-			edge_have_sequence = true;
-		}
-	}
-	if (mode == 0) {
-		/* DetectionMode 0 explicitly disables active proximity reports. Keep the service and
-		 * its SSC subscription, but invalidate the last delivered state so a later nonzero
-		 * mode republishes the current reading even when the sensor has not changed. */
-		last_prox_near = UINT32_MAX;
-		last_prox_generation = mode_generation;
-		if (env2.edge_count) {
-			edge_generation = env2.generation;
-			edge_generation_seen = true;
-			last_edge_sequence = env2.edges[env2.edge_count - 1].sequence;
-			edge_have_sequence = true;
-		}
-		return;
-	}
-
-	if (prox_service && env2.edge_count) {
-		uint32_t first = 0;
-		if (edge_have_sequence) {
-			while (first < env2.edge_count &&
-			    !sequence_after(env2.edges[first].sequence, last_edge_sequence)) {
-				first++;
-			}
-		}
-		for (uint32_t i = first; i < env2.edge_count; i++) {
-			const struct annibale_environment_edge_v1 *edge = &env2.edges[i];
-			if (!dispatch_prox_event(prox_service, edge->received_at, edge->near != 0)) {
-				break;
-			}
-			say("input26: dispatched proximity edge near=%u seq=%u (mode=%#x)\n",
-			    edge->near, edge->sequence, mode);
-			last_prox_near = edge->near;
-			last_edge_sequence = edge->sequence;
-			last_prox_generation = mode_generation;
-			edge_have_sequence = true;
-		}
-	}
-	if (!env.prox_received_at) {
-		last_prox_near = UINT32_MAX;
-	} else if (prox_service && (env.sample.prox_near != last_prox_near ||
-	    mode_generation != last_prox_generation)) {
-		if (dispatch_prox_event(prox_service, env.prox_received_at, env.sample.prox_near != 0)) {
-			say("input26: dispatched proximity near=%u (mode=%#x)\n", env.sample.prox_near, mode);
-			last_prox_near = env.sample.prox_near;
-			last_prox_generation = mode_generation;
-		}
-	}
-}
-
-static void
-start_sensors_poller(dispatch_queue_t queue, IOHIDEventSystemClientRef client, IOHIDServiceClientRef prox_service)
-{
-	dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
-	if (!timer) {
-		return;
-	}
-	dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC),
-	    250 * NSEC_PER_MSEC, 25 * NSEC_PER_MSEC);
-	dispatch_source_set_event_handler(timer, ^{
-		poll_environment(client, prox_service);
-	});
-	dispatch_resume(timer);
-}
-
-static IOHIDServiceClientRef motion_accel_service;
-static IOHIDServiceClientRef motion_gyro_service;
-
-static IOHIDEventRef
-create_motion_event(uint32_t type, uint64_t ts, double x, double y, double z)
-{
-	IOHIDEventRef event;
-	if (type == HID_EVENT_TYPE_ACCEL) {
-		event = IOHIDEventCreateAccelerometerEvent(NULL, ts, x, y, z, 0);
-	} else {
-		event = IOHIDEventCreateGyroEvent(NULL, ts, x, y, z, 0);
-	}
-	if (!event) {
-		return NULL;
-	}
-	IOHIDEventSetIntegerValue(event, FIELD_IS_BUILT_IN, 1);
-	if (type == HID_EVENT_TYPE_ACCEL) {
-		IOHIDEventSetIntegerValue(event, 0xd0003, 0);
-	}
-	return event;
-}
-
-static IOHIDEventRef create_motion_event_from_sample(uint32_t type,
-    const struct annibale_motion_snapshot_v2 *sample)
-{
-	double x, y, z;
-	if (type == HID_EVENT_TYPE_ACCEL) {
-		x = -(double)sample->sample.xyz_milli[0] / 1000.0 / 9.80665;
-		y = -(double)sample->sample.xyz_milli[1] / 1000.0 / 9.80665;
-		z = -(double)sample->sample.xyz_milli[2] / 1000.0 / 9.80665;
-	} else {
-		x = (double)sample->sample.xyz_milli[0] / 1000.0;
-		y = (double)sample->sample.xyz_milli[1] / 1000.0;
-		z = (double)sample->sample.xyz_milli[2] / 1000.0;
-	}
-	return create_motion_event(type, sample->sample.received_at, x, y, z);
-}
-
-static bool
-dispatch_motion_event(IOHIDServiceClientRef service, uint32_t type,
-    const struct annibale_motion_snapshot_v2 *sample)
-{
-	if (!motion_dispatch_due(type)) {
-		return false;
-	}
-	IOHIDEventRef event = create_motion_event_from_sample(type, sample);
-	bool sent = event && IOHIDVirtualServiceClientDispatchEvent(service, event);
-	if (event) CFRelease(event);
-	if (!sent) motion_last_dispatch_us[motion_index(type)] = 0;
-	return sent;
-}
-
-/* ENOTTY means this ioctl was disabled at boot. EAGAIN means the
- * current SSC stream has no valid sample yet; keep polling for recovery. */
-static bool
-poll_motion(void)
-{
-	static int fd = -1;
-	static bool disabled[2], reported[2];
-	if (fd < 0) {
-		fd = open(ANNIBALE_SENSORS_DEVICE, O_RDONLY | O_NONBLOCK);
-		if (fd < 0) return true;
-	}
-	for (int i = 0; i < 2; i++) {
-		if (disabled[i]) continue;
-		struct annibale_motion_snapshot_v2 sample = { 0 };
-		unsigned long cmd = i ? ANNIBALE_SENSORS_GET_GYRO_V2 : ANNIBALE_SENSORS_GET_ACCEL_V2;
-		int error = ioctl(fd, cmd, &sample) == 0 ? 0 : errno;
-		if (error == EINTR) continue;
-		if (error == EBADF || error == ENXIO) {
-			pthread_mutex_lock(&motion_lock);
-			cached_accel_valid = cached_gyro_valid = false;
-			pthread_mutex_unlock(&motion_lock);
-			motion_last_dispatch_us[0] = motion_last_dispatch_us[1] = 0;
-			close(fd);
-			fd = -1;
-			return true;
-		}
-		if (error == ENOTTY) {
-			disabled[i] = true;
-			say("input26: motion %s unavailable\n", i ? "gyro" : "accel");
-		}
-		struct annibale_motion_snapshot_v2 *cache = i ? &cached_gyro : &cached_accel;
-		bool *valid = i ? &cached_gyro_valid : &cached_accel_valid;
-		bool fresh = !error && sample.sample.received_at;
-		pthread_mutex_lock(&motion_lock);
-		bool changed = fresh && (!*valid || sample.sample.sequence != cache->sample.sequence);
-		if (changed) *cache = sample;
-		*valid = fresh;
-		pthread_mutex_unlock(&motion_lock);
-		if (!fresh) motion_last_dispatch_us[i] = 0;
-		IOHIDServiceClientRef service = i ? motion_gyro_service : motion_accel_service;
-		if (!changed || !service) continue;
-		bool sent = dispatch_motion_event(service, i ? HID_EVENT_TYPE_GYRO : HID_EVENT_TYPE_ACCEL, &sample);
-		if (!reported[i]) {
-			say("input26: motion %s seq=%u xyz=%d,%d,%d sent=%d\n", i ? "gyro" : "accel",
-			    sample.sample.sequence, sample.sample.xyz_milli[0], sample.sample.xyz_milli[1],
-			    sample.sample.xyz_milli[2], sent);
-			reported[i] = true;
-		}
-	}
-	if (!disabled[0] || !disabled[1]) return true;
-	close(fd);
-	fd = -1;
-	return false;
-}
-
-static void
-start_motion_poller(dispatch_queue_t queue, IOHIDEventSystemClientRef client)
-{
-	motion_accel_service = make_service_ext(client, "Annibale accelerometer",
-	    HID_PAGE_APPLE_VENDOR, HID_USAGE_APPLE_ACCEL, false, false);
-	motion_gyro_service = make_service_ext(client, "Annibale gyroscope",
-	    HID_PAGE_APPLE_VENDOR, HID_USAGE_APPLE_GYRO, false, false);
-	dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
-	if (!timer) {
-		return;
-	}
-	dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC),
-	    50 * NSEC_PER_MSEC, 5 * NSEC_PER_MSEC);
-	dispatch_source_set_event_handler(timer, ^{
-		if (!poll_motion()) {
-			dispatch_source_cancel(timer);
-			dispatch_release(timer);
-		}
-	});
-	dispatch_resume(timer);
-	say("input26: motion services accel=%p gyro=%p\n",
-	    (void *)motion_accel_service, (void *)motion_gyro_service);
-}
+#include "input26_pollers.inc"
 
 static int
 input_run(void)
@@ -1066,6 +973,7 @@ input_run(void)
 	struct annibale_touch t;
 	unsigned count = 0;
 	int device;
+	bool mag_enabled = false;
 
 	pthread_setname_np("annibale input");
     int qos_set = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
@@ -1076,11 +984,10 @@ input_run(void)
         (unsigned)QOS_CLASS_USER_INTERACTIVE, qos_set, qos_get,
         (unsigned)thread_qos, thread_relative);
 	{
-		char arguments[1024] = "";
-		size_t size = sizeof(arguments) - 1;
-
-		if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
+		annibale_boot_args arguments;
+		if (annibale_read_boot_args(arguments) == 0) {
 			touch_latency = strstr(arguments, "touch_lat=1") != NULL;
+			mag_enabled = strstr(arguments, "sensors_mag_diag=0") == NULL;
 		}
 		mach_timebase_info(&timebase);
 	}
@@ -1090,12 +997,6 @@ input_run(void)
         uint64_t ended = mach_absolute_time();
         say("tl: init thread_self_us %llu sample_limit 8192\n", micros(ended - began));
     }
-    sleep(3);                       /* allow the HID event server to start */
-    client = IOHIDEventSystemClientCreateWithType(NULL, HID_CLIENT_SIMPLE, NULL);
-    if (!client) {
-        say("input26: cannot create HID client\n");
-        return 1;
-    }
     dispatch_queue_attr_t hid_attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
         QOS_CLASS_USER_INTERACTIVE, 0);
     dispatch_queue_t hid_queue = dispatch_queue_create("annibale.input.hid", hid_attr);
@@ -1103,11 +1004,40 @@ input_run(void)
     if (!hid_queue || !sensor_queue) {
         if (hid_queue) dispatch_release(hid_queue);
         if (sensor_queue) dispatch_release(sensor_queue);
-        CFRelease(client);
         return 1;
     }
     hid_callback_queue = hid_queue;
-    IOHIDEventSystemClientScheduleWithDispatchQueue(client, hid_queue);
+    wait_for_hid_service_reset();
+    /* The HID event server starts after init launches input26. Poll for it
+     * instead of sleeping: the SPU services must exist before locationd's
+     * CLMotionCoprocessor constructor opens its historical interface with
+     * memory mapping, or the driver stays unmapped for the whole boot. */
+    for (int attempt = 0; attempt < 400 && client == NULL; attempt++) {
+        client = IOHIDEventSystemClientCreateWithType(NULL, HID_CLIENT_SIMPLE, NULL);
+        if (client != NULL) {
+            IOHIDEventSystemClientScheduleWithDispatchQueue(client, hid_queue);
+            prox_service = make_service_ext(client, "Annibale proximity sensor",
+                HID_PAGE_APPLE_VENDOR, HID_USAGE_APPLE_PROXIMITY, false, false);
+            if (prox_service == NULL) {
+                IOHIDEventSystemClientUnscheduleFromDispatchQueue(client, hid_queue);
+                CFRelease(client);
+                client = NULL;
+            }
+        }
+        if (client == NULL) {
+            usleep(50000);
+        }
+    }
+    if (!client) {
+        say("input26: cannot create HID client\n");
+        hid_callback_queue = NULL;
+        dispatch_release(sensor_queue);
+        dispatch_release(hid_queue);
+        return 1;
+    }
+    start_motion_poller(sensor_queue, client, prox_service);
+    if (mag_enabled) input26_mag_start(client, sensor_queue);
+    start_sensors_poller(sensor_queue, client, prox_service);
     screen = make_service(client, "Annibale touch screen", HID_PAGE_DIGITIZER, HID_USAGE_TOUCH_SCREEN, true);
     if (!screen) {
         IOHIDEventSystemClientUnscheduleFromDispatchQueue(client, hid_queue);
@@ -1126,16 +1056,12 @@ input_run(void)
         CFRelease(client);
         return 1;
     }
-    prox_service = make_service_ext(client, "Annibale proximity sensor", HID_PAGE_APPLE_VENDOR, HID_USAGE_APPLE_PROXIMITY, false, false);
-    start_motion_poller(sensor_queue, client);
-    start_sensors_poller(sensor_queue, client, prox_service);
     say("input26: services registered (prox=%p, ALS pending a real source); reading %s\n", (void *)prox_service, ANNIBALE_TOUCH_DEVICE);
     device = open(ANNIBALE_TOUCH_DEVICE, O_RDONLY);
     if (device < 0) {
         say("input26: %s: %s\n", ANNIBALE_TOUCH_DEVICE, strerror(errno));
         return 1;
     }
-
     for (;;) {
         ssize_t bytes = read(device, &t, sizeof(t));
         if (bytes < 0 && errno == EINTR) continue;

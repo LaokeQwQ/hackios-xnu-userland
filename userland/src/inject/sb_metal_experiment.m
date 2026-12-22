@@ -12,6 +12,7 @@
 #include <string.h>
 #include <mach/mach_time.h>
 #include <sys/sysctl.h>
+#include "../annibale_boot_args.h"
 static id<MTLDevice> held_device;
 static void *baseline_handle;
 static void stage(const char *s) { fprintf(stderr,"sbmetal26: stage=%s\n",s); }
@@ -224,11 +225,10 @@ tl_turn(CFRunLoopObserverRef observer, CFRunLoopActivity activity, void *info)
 static void
 tl_watch_main_loop(void)
 {
-    char args[1024] = "";
-    size_t size = sizeof(args) - 1;
+    annibale_boot_args args;
     const char *arg;
 
-    if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0 ||
+    if (annibale_read_boot_args(args) != 0 ||
         (arg = strstr(args, "touch_lat=1")) == NULL || (arg != args && arg[-1] != ' ')) {
         return;
     }

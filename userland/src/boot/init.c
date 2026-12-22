@@ -14,6 +14,7 @@
  * commands.
  */
 #include "mini.h"
+#include "../annibale_boot_args.h"
 
 #define PATTERN_SIZE    300000
 #define RB_HALT         0x08
@@ -62,13 +63,13 @@ join(const char *a, const char *b, const char *c)
 static const char *
 boot_arg(const char *name)
 {
-	static char args[1024], value[128];
-	size_t len = sizeof(args) - 1, n = strlen(name);
+	static annibale_boot_args args;
+	static char value[128];
+	size_t n = strlen(name);
 
-	if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0) {
+	if (annibale_read_boot_args(args) != 0) {
 		return NULL;
 	}
-	args[len < sizeof(args) ? len : sizeof(args) - 1] = 0;
 	for (char *p = args; *p;) {
 		while (*p == ' ') {
 			p++;

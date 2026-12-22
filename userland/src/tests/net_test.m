@@ -54,6 +54,7 @@
 #include <limits.h>
 #include <mach/mach.h>
 #include <sys/sysctl.h>
+#include "../annibale_boot_args.h"
 #include <mach/mach_time.h>
 #include <net/if.h>
 #include <net/if_dl.h>
@@ -444,12 +445,11 @@ reach(const char *name)
 static void
 wifi(void)
 {
-	char arguments[1024] = "";
-	size_t size = sizeof(arguments) - 1;
+	annibale_boot_args arguments;
 	double start = seconds();
 	bool wanted = false, there = false;
 
-	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0) {
+	if (annibale_read_boot_args(arguments) != 0) {
 		return;
 	}
 	for (const char *word = strtok(arguments, " "); word != NULL; word = strtok(NULL, " ")) {

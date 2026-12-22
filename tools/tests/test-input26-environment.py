@@ -30,6 +30,10 @@ static int fixture_sysctl(const char *, void *, size_t *, void *, size_t);
 #undef ioctl
 #undef pread
 #undef sysctlbyname
+CFTypeRef IOHIDServiceClientGetRegistryID(IOHIDServiceClientRef service) {
+    (void)service;
+    return NULL;
+}
 
 struct wire_state {
     struct annibale_sensor_sample sample;
@@ -334,7 +338,8 @@ with tempfile.TemporaryDirectory(prefix="input26-environment-") as tmp:
     source.write_text(CHECK)
     subprocess.run(["cc", "-Os", "-fblocks", "-I", str(SOURCE), "-Wl,-dead_strip",
                     "-Wl,-undefined,dynamic_lookup", "-framework", "CoreFoundation", "-framework",
-                    "IOKit", str(source), "-o", str(binary)], check=True)
+                    "IOKit", str(SOURCE / "input26_motion_fusion.c"), str(source),
+                    "-o", str(binary)], check=True)
     for scenario in ("snapshot", "legacy", "mode", "edges"):
         subprocess.run([str(binary), scenario], check=True, timeout=15)
 print("PASS: per-service environment dispatch, timestamps, invalidation and legacy input")

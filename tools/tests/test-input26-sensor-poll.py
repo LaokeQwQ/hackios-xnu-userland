@@ -10,6 +10,10 @@ SOURCE = Path(__file__).resolve().parents[2] / "userland/src/services/input26_se
 
 PREAMBLE = r"""
 #include <assert.h>
+#include "input26_motion_fusion.h"
+#include <limits.h>
+#include <math.h>
+#define _IOW(group, number, type) (number)
 #include <errno.h>
 #include <fcntl.h>
 #include <stdbool.h>
@@ -29,8 +33,16 @@ PREAMBLE = r"""
 #endif
 static void say(const char *format, ...) { (void)format; }
 typedef void *IOHIDServiceClientRef, *IOHIDEventSystemClientRef;
-typedef struct event {uint64_t ts; uint32_t a, b, c;} *IOHIDEventRef;
-static struct event evt;
+typedef void *dispatch_queue_t;
+typedef struct event {uint64_t ts; uint32_t a, b, c;} *IOHIDEventRef, *CFDataRef;
+typedef long CFIndex;
+static struct event evt, child;
+static struct input26_spu_motion_report report;
+static unsigned orientation_sends, fusion_sends, posts;
+static uint32_t orientation_usage;
+static int orientation_token, fusion_token;
+static bool post_error;
+static uint8_t serial[52];
 static int lock_depth;
 #define pthread_mutex_t int
 #define PTHREAD_MUTEX_INITIALIZER 0
@@ -44,18 +56,32 @@ static void mach_timebase_info(mach_timebase_info_data_t *p) { p->numer = p->den
 """
 
 FIXTURE = r"""
-static struct annibale_motion_snapshot_v2 wire[2];
+#define ANNIBALE_SENSORS_GET_MAG_V2 _IOR('S', 8, struct annibale_motion_snapshot_v2)
+static struct annibale_motion_snapshot_v2 wire[3];
 static struct annibale_environment_snapshot_v1 light;
-static int errors[2], reads[2], opens, closes, allocations, sends, als_sends;
+static int errors[3], reads[3], opens, closes, allocations, sends, als_sends;
 static bool fail_alloc, fail_delivery;
 static int fd_open(const char *name, int flags) {
     assert(!strcmp(name, ANNIBALE_SENSORS_DEVICE) && flags == (O_RDONLY | O_NONBLOCK));
     return ++opens;
 }
-static int fd_ioctl(int fd, unsigned long op, struct annibale_motion_snapshot_v2 *v) {
+static int fd_ioctl(int fd, unsigned long op, void *data) {
+    if (op == ANNIBALE_SENSORS_SPU_EVENT) {
+        assert(fd == opens && !lock_depth);
+        struct annibale_spu_event *packet = data;
+        assert(packet->registry_id == 42 && packet->length == sizeof(serial));
+        assert(!memcmp(packet->data, serial, sizeof(serial)));
+        for (unsigned i = packet->length; i < sizeof(packet->data); ++i)
+            assert(packet->data[i] == 0);
+        if (post_error) { errno = EAGAIN; return -1; }
+        posts++;
+        return 0;
+    }
+    struct annibale_motion_snapshot_v2 *v = data;
     assert(fd == opens && !lock_depth);
-    assert(op == ANNIBALE_SENSORS_GET_ACCEL_V2 || op == ANNIBALE_SENSORS_GET_GYRO_V2);
-    unsigned i = op == ANNIBALE_SENSORS_GET_GYRO_V2;
+    assert(op == ANNIBALE_SENSORS_GET_ACCEL_V2 || op == ANNIBALE_SENSORS_GET_GYRO_V2 ||
+           op == ANNIBALE_SENSORS_GET_MAG_V2);
+    unsigned i = op == ANNIBALE_SENSORS_GET_MAG_V2 ? 2 : op == ANNIBALE_SENSORS_GET_GYRO_V2;
     reads[i]++;
     if (errors[i]) { errno = errors[i]; return -1; }
     *v = wire[i];
@@ -75,7 +101,40 @@ static IOHIDEventRef motion_event(uint64_t ts) {
 #define IOHIDEventCreateAccelerometerEvent(p, t, x, y, z, o) motion_event(t)
 #define IOHIDEventCreateGyroEvent(p, t, x, y, z, o) motion_event(t)
 #define IOHIDEventSetIntegerValue(...) ((void)0)
-#define CFRelease(ev) assert((ev) == &evt)
+static void CFRelease(IOHIDEventRef ev) { assert(ev == &evt || ev == &child); }
+static IOHIDEventRef IOHIDEventCreateDeviceOrientationEventWithUsage(
+        void *p, uint64_t ts, uint32_t usage, uint32_t opt) {
+    assert(!p && !opt && !lock_depth);
+    if (fail_alloc) return NULL;
+    evt = (struct event){ts, usage, 0, 0};
+    return &evt;
+}
+static IOHIDEventRef IOHIDEventCreateVendorDefinedEvent(void *p, uint64_t ts,
+        uint32_t page, uint32_t usage, unsigned version, const uint8_t *data, uint32_t length,
+        uint32_t options) {
+    assert(!p && !version && !options && !lock_depth);
+    if (fail_alloc) return NULL;
+    if (page == 0xff15) {
+        assert(usage == 2 && length == sizeof(ts) && !memcmp(data, &ts, sizeof(ts)));
+        child.ts = ts;
+        return &child;
+    }
+    assert(page == HID_PAGE_SPU_MOTION && usage == 5 && length == sizeof(report.bytes));
+    memcpy(report.bytes, data, length);
+    evt.ts = ts;
+    return &evt;
+}
+static void IOHIDEventAppendEvent(IOHIDEventRef parent, IOHIDEventRef extra, unsigned options) {
+    assert(!options && parent == &evt && extra == &child && child.ts == evt.ts);
+}
+static CFDataRef IOHIDEventCreateData(void *p, IOHIDEventRef event) {
+    assert(!p && !lock_depth && event == &evt);
+    memcpy(serial, report.bytes, sizeof(serial));
+    return &evt;
+}
+#define CFDataGetLength(ev) ((CFIndex)sizeof(serial))
+#define CFDataGetBytePtr(ev) serial
+#define IOHIDEventCreateCompassEvent(p, t, x, y, z, o) motion_event(t)
 static IOHIDEventRef create_als_event(uint64_t ts, uint32_t lux, uint32_t clear, uint32_t ir) {
     assert(!lock_depth);
     evt = (struct event){ts, lux, clear, ir};
@@ -84,7 +143,11 @@ static IOHIDEventRef create_als_event(uint64_t ts, uint32_t lux, uint32_t clear,
 static bool IOHIDVirtualServiceClientDispatchEvent(IOHIDServiceClientRef s, IOHIDEventRef ev) {
     assert(!lock_depth && ev == &evt);
     if (fail_delivery) return false;
-    if (s == &light) als_sends++;
+    if (s == &orientation_token) {
+        orientation_usage = ev->a;
+        orientation_sends++;
+    } else if (s == &fusion_token) fusion_sends++;
+    else if (s == &light) als_sends++;
     else sends++;
     return true;
 }
@@ -166,7 +229,126 @@ int main(int argc, char **argv) {
         wire[0].sample.sequence++;
         poll_motion();
         assert(allocations == 3 && sends == 1);
+    } else if (!strcmp(argv[1], "mag")) {
+        mag_service = &wire[2];
+        now = 1000000;
+        wire[2].sample.received_at = 199;
+        input26_mag_set_report_interval(1000000);
+        fail_delivery = true;
+        assert(poll_mag() && !sends);
+        fail_delivery = false;
+        wire[2].sample.received_at++;
+        assert(poll_mag() && sends == 1 && copy(HID_EVENT_TYPE_MAG)->ts == 200);
+        assert(poll_mag() && sends == 1);
+        wire[2].sample.received_at++;
+        assert(poll_mag() && sends == 1 && copy(HID_EVENT_TYPE_MAG)->ts == 201);
+        errors[2] = EINTR;
+        assert(poll_mag() && copy(HID_EVENT_TYPE_MAG)->ts == 201);
+        errors[2] = EAGAIN;
+        assert(poll_mag() && !copy(HID_EVENT_TYPE_MAG));
+        errors[2] = 0;
+        assert(poll_mag() && sends == 2);
+        errors[2] = ENXIO;
+        assert(poll_mag() && !copy(HID_EVENT_TYPE_MAG) && closes == 1);
+        errors[2] = 0;
+        input26_mag_set_report_interval(0);
+        assert(poll_mag() && sends == 2 && copy(HID_EVENT_TYPE_MAG) && opens == 2);
+        errors[2] = ENOTTY;
+        assert(!poll_mag() && !copy(HID_EVENT_TYPE_MAG) && closes == 2);
+    } else if (!strcmp(argv[1], "orientation")) {
+        orientation_service = &orientation_token;
+        wire[0].sample.xyz_milli[0] = 9807;
+        assert(poll_motion());
+        assert(orientation_sends == 1 && orientation_usage == 0x67);
+        /* A rotation within the throttle window must still reach a stationary device. */
+        wire[0].sample.received_at++;
+        wire[0].sample.xyz_milli[0] = 0;
+        wire[0].sample.xyz_milli[1] = 9807;
+        now += 50000000;
+        assert(poll_motion());
+        assert(copy(HID_EVENT_TYPE_ORIENTATION)->a == 0x65 && orientation_sends == 1);
+        now += 950000000;
+        fail_delivery = true;
+        assert(poll_motion() && orientation_sends == 1);
+        fail_delivery = false;
+        fail_alloc = true;
+        assert(poll_motion() && orientation_sends == 1);
+        fail_alloc = false;
+        assert(poll_motion() && orientation_sends == 2 && orientation_usage == 0x65);
+        now += 1000000000;
+        assert(poll_motion() && orientation_sends == 2);
+        errors[0] = EAGAIN;
+        assert(poll_motion() && !copy(HID_EVENT_TYPE_ORIENTATION));
+        errors[0] = 0;
+        assert(poll_motion() && orientation_sends == 3);
+        errors[1] = ENXIO;
+        assert(poll_motion() && !copy(HID_EVENT_TYPE_ORIENTATION));
+        const int32_t vectors[][4] = {
+            {9807, 0, 0, 3}, {-9807, 0, 0, 4}, {0, 9807, 0, 1},
+            {0, -9807, 0, 2}, {0, 0, 9807, 5}, {0, 0, -9807, 6},
+            {INT32_MIN, 0, 0, 4}, {0, INT32_MIN, 1, 2}, {2, 1, INT32_MIN, 6},
+        };
+        for (unsigned i = 0; i < sizeof(vectors)/sizeof(vectors[0]); i++) {
+            memcpy(wire[0].sample.xyz_milli, vectors[i], sizeof(wire[0].sample.xyz_milli));
+            assert(orientation_from_accel(&wire[0]) == vectors[i][3]);
+        }
+    } else if (!strcmp(argv[1], "fusion")) {
+        motion_aux_services[7] = &fusion_token;
+        spu6_registry_id = 42;
+        reset_motion_fusion();
+        atomic_store(&motion_report_interval_us[0], 0);
+        atomic_store(&motion_report_interval_us[1], 0);
+        atomic_store(&spu6_report_interval_us, 1000000);
+        wire[0].sample.xyz_milli[1] = 9807;
+        fail_delivery = true;
+        assert(poll_motion() && !fusion_sends && posts == 1);
+        fail_delivery = false;
+        assert(poll_motion() && fusion_sends == 1 && posts == 1 && !sends);
+        assert(evt.ts == wire[1].sample.received_at && !allocations);
+        assert(report.bytes[0] == 3 && !report.bytes[1] && report.bytes[2] == 1);
+        float qx, qw;
+        memcpy(&qx, report.bytes + 12, 4);
+        memcpy(&qw, report.bytes + 24, 4);
+        assert(fabsf(qx - 0.70710678f) < 0.001f && fabsf(qw - 0.70710678f) < 0.001f);
+        wire[1].sample.received_at++;
+        assert(poll_motion() && posts == 1 && fusion_sends == 1);
+        errors[0] = EAGAIN;
+        now += 1000000000;
+        assert(poll_motion() && posts == 1 && fusion_sends == 1 && !spu6_fusion.seeded);
+        errors[0] = 0;
+        wire[0].sample.xyz_milli[1] = 0;
+        wire[0].sample.xyz_milli[2] = 9807;
+        wire[1].sample.received_at++;
+        assert(poll_motion() && fusion_sends == 2 && posts == 2);
+        memcpy(&qw, report.bytes + 24, 4);
+        assert(fabsf(qw - 1.0f) < 0.001f);
+        atomic_store(&spu6_report_interval_us, 0);
+        wire[1].sample.received_at++;
+        now += 1000000000;
+        assert(poll_motion() && fusion_sends == 2 && !spu6_fusion.seeded);
+        atomic_store(&spu6_report_interval_us, -1);
+        assert(poll_motion() && fusion_sends == 2);
+        post_error = true;
+        wire[1].sample.received_at++;
+        assert(poll_motion() && fusion_sends == 3 && posts == 2);
+        assert(poll_motion() && fusion_sends == 3 && posts == 2);
+        errors[1] = ENXIO;
+        assert(poll_motion() && !spu6_fusion.seeded && closes == 1);
+        post_error = false;
+        errors[1] = 0;
+        assert(poll_motion() && opens == 2 && posts == 3 && fusion_sends == 4);
+    } else if (!strcmp(argv[1], "wrap")) {
+        wire[0].sample.sequence = UINT32_MAX;
+        wire[1].sample.sequence = 0;
+        assert(poll_motion() && sends == 2);
+        wire[0].sample.sequence = 0;
+        assert(poll_motion() && sends == 3);
+        wire[1].sample.received_at = 0;
+        assert(poll_motion() && !copy(HID_EVENT_TYPE_GYRO));
+        wire[1].sample.received_at = 103;
+        assert(poll_motion() && sends == 4 && copy(HID_EVENT_TYPE_GYRO)->ts == 103);
     } else {
+        assert(!strcmp(argv[1], "light"));
         assert(!copy(HID_EVENT_TYPE_ALS));
         light.als_received_at = 10;
         poll_environment(NULL, NULL);
@@ -193,12 +375,17 @@ int main(int argc, char **argv) {
 }
 """
 
-source = SOURCE.read_text(encoding="utf-8")
+source = SOURCE.read_text(encoding="utf-8").replace(
+    '#include "input26_pollers.inc"', SOURCE.with_name("input26_pollers.inc").read_text(encoding="utf-8")
+)
 
 
-def block(start, end):
-    offset = source.index(start)
-    return source[offset:source.index(end, offset)]
+mag = SOURCE.with_name("input26_mag.c").read_text(encoding="utf-8")
+
+
+def block(start, end, unit=source):
+    offset = unit.index(start)
+    return unit[offset:unit.index(end, offset)]
 
 
 code = "\n".join((
@@ -207,9 +394,12 @@ code = "\n".join((
     block("static _Atomic int64_t motion_report_interval_us", "static CFTypeRef\nservice_copy_property"),
     block("static _Atomic int prox_detection_mode", "static IOHIDEventRef\ncreate_als_event"),
     FIXTURE,
+    block("static IOHIDServiceClientRef mag_service", "static void\nsay", mag),
+    block("static IOHIDEventRef\ncreate_mag_event", "void\ninput26_mag_start", mag),
     block("static IOHIDEventRef\nservice_copy_event", "static Boolean\nservice_set_property"),
     block("static bool\nsequence_after", "static void\nstart_sensors_poller"),
-    block("static IOHIDServiceClientRef motion_accel_service", "static void\nstart_motion_poller"),
+    block("static IOHIDServiceClientRef motion_accel_service", "static void\nspu_registry_id"),
+    block("static IOHIDEventRef\ncreate_motion_event(", "static void\nstart_motion_poller"),
     TESTS,
 ))
 with tempfile.TemporaryDirectory(prefix="input26-poll-") as tmp:
@@ -218,7 +408,9 @@ with tempfile.TemporaryDirectory(prefix="input26-poll-") as tmp:
     src.write_text(code, encoding="utf-8")
     cc = shlex.split(os.environ.get("CC", "gcc" if os.name == "nt" else "cc"))
     subprocess.run([*cc, "-std=c11", "-Wall", "-Werror", "-Wno-unused-but-set-variable",
-                    "-Wno-unused-function", str(src), "-o", str(exe)], check=True)
-    for case in ("restart", "inactive", "partial", "interval", "retry", "light"):
+                    "-Wno-unused-function", "-I", str(SOURCE.parent), str(src),
+                    str(SOURCE.with_name("input26_motion_fusion.c")), "-lm", "-o", str(exe)],
+                   check=True)
+    for case in ("restart", "inactive", "partial", "interval", "retry", "light", "wrap", "orientation", "fusion", "mag"):
         subprocess.run([str(exe), case], check=True, timeout=10)
-print("PASS: motion recovery and inactive streams; independent light channels")
+print("PASS: input26 recovery, intervals, orientation, SPU fusion, magnetometer and light channels")

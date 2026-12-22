@@ -120,6 +120,13 @@ emit(const char *tag, char *text)
 			*c = ' ';
 	}
 	snprintf(line, sizeof(line), "%s: %s", tag, text);
+	/* kern.annibale.say carries 255 bytes of text, so a long message loses
+	 * its tail (sample fields like variant/mode/status). Forward the tail
+	 * separately when it would be cut. */
+	if (strlen(text) > 200) {
+		size_t length = strlen(text);
+		say(length > 220 ? text + length - 220 : text);
+	}
 	free(text);
 	say(line);
 }

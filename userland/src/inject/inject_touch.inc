@@ -1,3 +1,5 @@
+#include "../annibale_boot_args.h"
+
 /* IOHIDVirtualServiceClientCallbacksV2 */
 struct virtual_service_callbacks {
 	uint64_t version;               /* 2 */
@@ -358,10 +360,9 @@ input_thread(__unused void *arg)
 
 	pthread_setname_np("annibale input");
 	{
-		char arguments[1024] = "";
-		size_t size = sizeof(arguments) - 1;
+		annibale_boot_args arguments;
 
-		if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
+		if (annibale_read_boot_args(arguments) == 0) {
 			touch_latency = strstr(arguments, "touch_lat=1") != NULL;
 		}
 		mach_timebase_info(&timebase);
@@ -485,12 +486,11 @@ window_server_turn(__unused CFRunLoopObserverRef observer, CFRunLoopActivity act
 static void
 watch_window_server_loop(void)
 {
-	char args[1024] = "";
-	size_t size = sizeof(args) - 1;
+	annibale_boot_args args;
 	const char *arg;
 	CFRunLoopObserverContext after = { .info = (void *) 1 };
 
-	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0 || (arg = strstr(args, "touch_lat=1")) == NULL ||
+	if (annibale_read_boot_args(args) != 0 || (arg = strstr(args, "touch_lat=1")) == NULL ||
 	    (arg != args && arg[-1] != ' ')) {
 		return;
 	}
