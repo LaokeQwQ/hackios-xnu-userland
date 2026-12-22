@@ -79,7 +79,8 @@ sb26_airdrop_is_available(id self, SEL cmd)
 {
     (void)self;
     (void)cmd;
-    return YES;
+	/* The offline controller must not advertise a transport that is absent. */
+	return if_nametoindex("awdl0") != 0;
 }
 
 static void
@@ -114,7 +115,7 @@ sb26_airdrop_is_action_disabled(id self, SEL cmd)
 {
     (void)self;
     (void)cmd;
-    return NO;
+	return if_nametoindex("awdl0") == 0;
 }
 
 static void
