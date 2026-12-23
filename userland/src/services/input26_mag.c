@@ -125,8 +125,8 @@ input26_mag_copy_event(uint32_t type)
 	return valid ? create_mag_event(&sample) : NULL;
 }
 
-static void
-poll_mag(void)
+void
+input26_mag_poll(void)
 {
 	static int fd = -1;
 	static bool said_missing;
@@ -169,21 +169,11 @@ poll_mag(void)
 }
 
 void
-input26_mag_start(IOHIDEventSystemClientRef client, dispatch_queue_t queue)
+input26_mag_start(IOHIDEventSystemClientRef client)
 {
 	atomic_store(&mag_report_interval_us, -1);
 	atomic_store(&mag_last_dispatch_us, 0);
 	mag_service = make_service_ext(client, "Annibale magnetometer",
 	    HID_PAGE_APPLE_VENDOR, HID_USAGE_APPLE_MAG, false, false);
-	dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
-	if (!timer) {
-		return;
-	}
-	dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC),
-	    50 * NSEC_PER_MSEC, 5 * NSEC_PER_MSEC);
-	dispatch_source_set_event_handler(timer, ^{
-		poll_mag();
-	});
-	dispatch_resume(timer);
 	say("input26: motion mag service=%p\n", (void *)mag_service);
 }

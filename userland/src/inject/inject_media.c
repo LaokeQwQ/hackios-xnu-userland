@@ -220,7 +220,6 @@ extern const void *_dyld_get_shared_cache_range(size_t *length);
 
 static uintptr_t slide;
 
-#include "inject_media_mg.inc"
 
 /* +[BWCoreImageFilterRenderer prewarmPortraitFilterVersion:semanticStyleFilters:] */
 static void
@@ -1077,7 +1076,6 @@ annibale_media_init(void)
 		(void)dlopen("/System/Library/PrivateFrameworks/CMCapture.framework/CMCapture", RTLD_LAZY | RTLD_GLOBAL);
 		align_cmcapture_compression_caps();
 	}
-	front_cam_rotation_watch_start();
 	{
 		Dl_info info;
 		char uuid_str[40] = "none", line[160];

@@ -127,6 +127,8 @@ extern void IOHIDEventSetFloatValue(IOHIDEventRef event, uint32_t field, double 
 
 #define ANNIBALE_SENSORS_DEVICE          "/dev/annibale-sensors"
 #define ANNIBALE_SENSORS_SET_SPU_ID      _IOW('S', 10, uint64_t)
+#define ANNIBALE_SENSORS_WAIT            _IOWR('S', 12, uint32_t)
+#define ANNIBALE_SENSORS_PROX_MODE       _IOW('S', 13, uint32_t)
 
 /* Sample source flags of the kernel driver (bsd/sys/annibale_sensors.h). The ALS service may be
  * registered only while one of these bits is set: the compile-time placeholder carries none of
@@ -262,7 +264,8 @@ static uint64_t last_orientation_dispatch_us;
 static IOHIDEventRef create_motion_event_from_sample(uint32_t type, const struct annibale_motion_snapshot_v2 *sample);
 static IOHIDEventRef create_orientation_event(int orientation, uint64_t ts);
 extern IOHIDEventRef input26_mag_copy_event(uint32_t type);
-extern void input26_mag_start(IOHIDEventSystemClientRef client, dispatch_queue_t queue);
+extern void input26_mag_start(IOHIDEventSystemClientRef client);
+extern void input26_mag_poll(void);
 extern void input26_mag_set_report_interval(int64_t interval);
 static int motion_index(uint32_t event_type) { return event_type == HID_EVENT_TYPE_ACCEL ? 0 : event_type == HID_EVENT_TYPE_GYRO ? 1 : -1; }
 static uint64_t motion_now_us(void) {
@@ -334,15 +337,24 @@ service_store_property(struct service *srv, CFStringRef key, CFTypeRef value)
 
 /*
  * What the window server last asked of the touch screen ("TouchDetectionMode"), in the low
- * byte: 1 = report touches; TOUCH_MODE_WAKE while the display is off and a tap is to wake it
- * -- which Apple's multitouch controller then does on its own; 0xff = nothing at
+ * byte: 1 = report touches; ANNIBALE_TOUCH_MODE_TAP while the display is off and a tap is to
+ * wake it -- which Apple's multitouch controller then does on its own; 0xff = nothing at
  * all. (Seen: 0xff and 0xfe during the boot, 0x1 with the display on, 0x1fe after the lock
  * button.)
  */
-#define TOUCH_MODE_WAKE         0xfe
 static _Atomic int touch_mode;
 static _Atomic int prox_detection_mode = -1;
 static _Atomic uint32_t prox_mode_generation;
+
+/* The kernel lets the touch controller and the proximity sensor rest while iOS does not want them. */
+static void
+tell_mode(int *fd, const char *device, unsigned long request, uint32_t mode)
+{
+    if (*fd < 0) *fd = open(device, O_RDONLY | O_NONBLOCK);
+    if (*fd < 0 || ioctl(*fd, request, &mode) != 0) {
+        say("input26: %s does not take the mode %#x: errno %d\n", device, mode, errno);
+    }
+}
 static pthread_mutex_t environment_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct annibale_environment_snapshot_v1 cached_environment;
 
@@ -482,15 +494,24 @@ service_set_property(__unused void *target, void *refcon, __unused IOHIDServiceC
     if (key && value && CFEqual(key, CFSTR("TouchDetectionMode")) && CFGetTypeID(value) == CFNumberGetTypeID()) {
         int mode = 0;
         CFNumberGetValue(value, kCFNumberIntType, &mode);
-        if (mode != touch_mode) say("input26: touch detection mode %#x\n", mode);
-        touch_mode = mode;
+        if (atomic_exchange(&touch_mode, mode) != mode) {
+            static int fd = -1;
+
+            say("input26: touch detection mode %#x\n", mode);
+            tell_mode(&fd, ANNIBALE_TOUCH_DEVICE, ANNIBALE_TOUCH_SET_MODE, (uint32_t)mode);
+        }
     }
     if (srv && srv->sensor_event_type == HID_EVENT_TYPE_PROXIMITY && key && value &&
         CFEqual(key, CFSTR("DetectionMode")) && CFGetTypeID(value) == CFNumberGetTypeID()) {
         int mode = 0;
         if (CFNumberGetValue(value, kCFNumberIntType, &mode)) {
             int previous = atomic_load(&prox_detection_mode);
-            if (mode != previous) say("input26: proximity detection mode %#x\n", mode);
+            if (mode != previous) {
+                static int fd = -1;
+
+                say("input26: proximity detection mode %#x\n", mode);
+                tell_mode(&fd, ANNIBALE_SENSORS_DEVICE, ANNIBALE_SENSORS_PROX_MODE, (uint32_t)mode);
+            }
             atomic_store(&prox_detection_mode, mode);
             atomic_fetch_add(&prox_mode_generation, 1);
         }
@@ -1099,9 +1120,9 @@ poll_environment(IOHIDEventSystemClientRef client, IOHIDServiceClientRef prox_se
 		}
 	}
 	if (mode == 0) {
-		/* DetectionMode 0 explicitly disables active proximity reports. Keep the service and
-		 * its SSC subscription, but invalidate the last delivered state so a later nonzero
-		 * mode republishes the current reading even when the sensor has not changed. */
+		/* DetectionMode 0 ends the proximity reports, and the kernel then stops the sensor. The
+		 * last delivered state is forgotten, so that the first reading under a later mode is
+		 * published even if it is the same. */
 		last_prox_near = UINT32_MAX;
 		last_prox_generation = mode_generation;
 		if (env2.edge_count) {
@@ -1144,20 +1165,6 @@ poll_environment(IOHIDEventSystemClientRef client, IOHIDServiceClientRef prox_se
 			last_prox_generation = mode_generation;
 		}
 	}
-}
-static void
-start_sensors_poller(dispatch_queue_t queue, IOHIDEventSystemClientRef client, IOHIDServiceClientRef prox_service)
-{
-	dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
-	if (!timer) {
-		return;
-	}
-	dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC),
-	    250 * NSEC_PER_MSEC, 25 * NSEC_PER_MSEC);
-	dispatch_source_set_event_handler(timer, ^{
-		poll_environment(client, prox_service);
-	});
-	dispatch_resume(timer);
 }
 static IOHIDServiceClientRef motion_accel_service;
 static IOHIDServiceClientRef motion_gyro_service;
@@ -1456,7 +1463,7 @@ poll_motion(void)
 }
 
 static void
-start_motion_poller(dispatch_queue_t queue, IOHIDEventSystemClientRef client, IOHIDServiceClientRef prox_service)
+start_motion_services(IOHIDEventSystemClientRef client, IOHIDServiceClientRef prox_service)
 {
 	atomic_store(&motion_report_interval_us[0], -1);
 	atomic_store(&motion_report_interval_us[1], -1);
@@ -1504,19 +1511,11 @@ start_motion_poller(dispatch_queue_t queue, IOHIDEventSystemClientRef client, IO
 	}
 	spu_registry_id(motion_aux_services[7], &spu6_registry_id);
 	say("input26: spu6 registry=%llu\n", (unsigned long long)spu6_registry_id);
-	dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
-	if (!timer) {
-		return;
-	}
-	dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC),
-	    50 * NSEC_PER_MSEC, 5 * NSEC_PER_MSEC);
-	dispatch_source_set_event_handler(timer, ^{
-		poll_motion();
-	});
-	dispatch_resume(timer);
 	say("input26: motion services accel=%p gyro=%p\n",
 	    (void *)motion_accel_service, (void *)motion_gyro_service);
 }
+
+#include "input26_sensor_reader.inc"
 
 static int
 input_run(void)
@@ -1553,10 +1552,7 @@ input_run(void)
     dispatch_queue_attr_t hid_attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
         QOS_CLASS_USER_INTERACTIVE, 0);
     dispatch_queue_t hid_queue = dispatch_queue_create("annibale.input.hid", hid_attr);
-    dispatch_queue_t sensor_queue = dispatch_queue_create("annibale.input.sensors", DISPATCH_QUEUE_SERIAL);
-    if (!hid_queue || !sensor_queue) {
-        if (hid_queue) dispatch_release(hid_queue);
-        if (sensor_queue) dispatch_release(sensor_queue);
+    if (!hid_queue) {
         return 1;
     }
     hid_callback_queue = hid_queue;
@@ -1584,18 +1580,16 @@ input_run(void)
     if (!client) {
         say("input26: cannot create HID client\n");
         hid_callback_queue = NULL;
-        dispatch_release(sensor_queue);
         dispatch_release(hid_queue);
         return 1;
     }
-    start_motion_poller(sensor_queue, client, prox_service);
-    if (mag_enabled) input26_mag_start(client, sensor_queue);
-    start_sensors_poller(sensor_queue, client, prox_service);
+    start_motion_services(client, prox_service);
+    if (mag_enabled) input26_mag_start(client);
+    start_sensor_reader(client, prox_service, mag_enabled);
     screen = make_service(client, "Annibale touch screen", HID_PAGE_DIGITIZER, HID_USAGE_TOUCH_SCREEN, true);
     if (!screen) {
         IOHIDEventSystemClientUnscheduleFromDispatchQueue(client, hid_queue);
         hid_callback_queue = NULL;
-        dispatch_release(sensor_queue);
         dispatch_release(hid_queue);
         CFRelease(client);
         return 1;
@@ -1604,7 +1598,6 @@ input_run(void)
     if (!buttons) {
         IOHIDEventSystemClientUnscheduleFromDispatchQueue(client, hid_queue);
         hid_callback_queue = NULL;
-        dispatch_release(sensor_queue);
         dispatch_release(hid_queue);
         CFRelease(client);
         return 1;
@@ -1637,13 +1630,13 @@ input_run(void)
 			continue;
 		}
 		int mode_low = touch_mode & 0xff;
-		if (mode_low == TOUCH_MODE_WAKE || mode_low == 0xff) {
+		if (mode_low == ANNIBALE_TOUCH_MODE_TAP || mode_low == ANNIBALE_TOUCH_MODE_NONE) {
 			for (unsigned i = 0; i < MAX_FINGERS; i++) {
 				if (fingers[i].state >= ANN_FINGER_ACTIVE_INNER) {
 					fingers[i].state = ANN_FINGER_IDLE;
 				}
 			}
-			if (mode_low == TOUCH_MODE_WAKE && t.type == ANNIBALE_TOUCH_DOWN) {
+			if (mode_low == ANNIBALE_TOUCH_MODE_TAP && t.type == ANNIBALE_TOUCH_DOWN) {
 				struct annibale_touch press = {
 					.time = t.time, .type = ANNIBALE_BUTTON_DOWN, .finger = ANNIBALE_BUTTON_LOCK
 				};
