@@ -412,6 +412,70 @@ test_memory_buffer_failure_paths(void)
    free(host_bytes);
 }
 
+/* Video frames observed by the compositor. Only the backing pages are real;
+ * the resource import and ioctl are the same test doubles as above. */
+static void
+test_video_frame_allocations(void)
+{
+   struct pipe_screen screen = { 0 };
+   struct pipe_context pipe = { 0 };
+   struct rwa_device dev = make_device(&screen, &pipe);
+   static const struct { unsigned rows; size_t allocation; } frames[] = {
+      { 3170, 0x116c000 }, { 3122, 0x1128000 }, { 3200, 0x1194000 }
+   };
+   const size_t row = 5760;
+   for (unsigned i = 0; i < sizeof(frames) / sizeof(frames[0]); ++i) {
+      const size_t length = frames[i].allocation;
+      const size_t span = row * frames[i].rows;
+      assert(length == ((span + 16383) & ~(size_t)16383));
+      void *storage = NULL;
+      assert(posix_memalign(&storage, 16384, length) == 0);
+      unsigned char *p = storage;
+      memset(p, 0x7a, span);
+      if (span < length)
+         memset(p + span, 0xa4, length - span);
+      char why[256] = { 0 };
+
+      /* Allocation failure after the handle is issued must close exactly
+       * one handle, leave caller storage alive and not poison the retry. */
+      reset_counters();
+      g_fail_import = true;
+      assert(!rwa_buffer_from_memory(&dev, storage, length, why, sizeof(why)));
+      assert(g_ioctl_0x7c_calls == 1 && g_ioctl_0x09_calls == 1);
+      assert(g_last_closed_handle == g_next_kms_handle && g_pipe_map_calls == 0);
+      assert(p[span - 1] == 0x7a);
+
+      reset_counters();
+      struct rwa_buffer *buf = rwa_buffer_from_memory(&dev, storage, length, why, sizeof(why));
+      assert(buf && buf->size == length && !buf->xfer);
+      assert(g_last_ioctl_size == length && g_last_ioctl_addr == (uintptr_t)storage);
+      assert(g_pipe_map_calls == 0 && rwa_buffer_map(buf) == storage);
+      struct pipe_resource res = { .height0 = frames[i].rows };
+      struct rwa_texture tex = { .res = &res };
+      struct rwa_buffer_texture backing = {
+         .source = buf, .texture = &tex, .offset = 0, .row_bytes = row
+      };
+      char *image = buffer_texture_bytes(&backing, why, sizeof(why));
+      assert(image == (char *)storage);
+      image[span - 1] = 0x42;
+      assert(p[span - 1] == 0x42);
+      if (length != span)
+         assert(p[span] == 0xa4 && p[length - 1] == 0xa4);
+
+      /* Spy on the last byte a view can use, not merely its first row. */
+      backing.offset = length - span;
+      assert(buffer_texture_bytes(&backing, why, sizeof(why)) == (char *)storage + backing.offset);
+      ++backing.offset;
+      assert(!buffer_texture_bytes(&backing, why, sizeof(why)));
+      backing.offset = SIZE_MAX;
+      assert(!buffer_texture_bytes(&backing, why, sizeof(why)));
+      rwa_buffer_destroy(buf);
+      assert(g_res_freed == 1 && g_pipe_unmap_calls == 0 && g_ioctl_0x09_calls == 0);
+      assert(p[span - 1] == 0x42);
+      free(storage);
+   }
+}
+
 static void
 test_surface_buffer_preserves_pipe_map(void)
 {
@@ -451,6 +515,7 @@ main(void)
 {
    test_memory_buffer_reuses_host_bytes();
    test_memory_buffer_failure_paths();
+   test_video_frame_allocations();
    test_surface_buffer_preserves_pipe_map();
    printf("test-air-memory-buffer: PASS\n");
    return 0;
