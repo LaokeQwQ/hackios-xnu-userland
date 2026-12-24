@@ -219,6 +219,10 @@ struct rwa_texture {
     */
    bool shader_read, shader_write;
 
+   /* Under rwa_lock, on the storage owner: a failed upload must retry even
+    * after the writer was drained. A peer write also invalidates the mirror. */
+   bool copy_retry, alias_pending;
+
    /* Set when the bytes came from a buffer the caller holds (rwa_texture_from_buffer). */
    struct rwa_buffer_texture *backing;
 

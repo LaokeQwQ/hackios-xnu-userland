@@ -271,21 +271,40 @@ buffer_texture_upload(struct rwa_buffer_texture *backing, char *why, size_t why_
    struct pipe_transfer *transfer = NULL;
    uint64_t h;
 
+   struct rwa_texture *t = backing->texture;
+   t->copy_retry = true;
    if (!bytes)
       return -1;
+   if (t->alias_pending && backing->source->mirror) {
+      struct rwa_buffer *src = backing->source;
+      if (!mirror_read(src->mirror, src->size, &src->mirror_hash, src->map)) {
+         say(why, why_size, "could not refresh the shared texture's mirror");
+         return -1;
+      }
+      src->mirror_hashed = true;
+   }
+   t->alias_pending = false;
    /* The rows are read through the buffer's persistent mapping, which does not wait for the
     * GPU, and a command buffer still running may be writing them as a buffer: in Metal the
     * texture and the buffer are one memory. A read mapping of the range waits for those
     * writes first. Deep Fusion's second photograph of kernel-12377-lens2-w29 came out dark
     * green from rows uploaded before its previous command buffer had written them. */
-   if (backing->source->res &&
-       pipe_buffer_map_range(pipe, backing->source->res, backing->offset, span, PIPE_MAP_READ, &transfer))
+   if (backing->source->res) {
+      if (!pipe_buffer_map_range(pipe, backing->source->res, backing->offset, span,
+                                 PIPE_MAP_READ, &transfer)) {
+         say(why, why_size, "could not wait for the buffer texture's %zu bytes", span);
+         return -1;  /* Never hash or cache the unsynchronized persistent mapping. */
+      }
       pipe_buffer_unmap(pipe, transfer);
+   }
    h = rows_hash(bytes, span);
    if (backing->hashed && backing->hash == h) {
       upload_count.unchanged++;
+      t->copy_retry = false;
       return 0;
    }
+   /* A failed write can have changed only part of the destination. */
+   backing->hashed = false;
    if (rwa_texture_write(backing->texture, 0, 0, NULL, NULL, bytes, backing->row_bytes, why,
                          why_size) != 0)
       return -1;
@@ -293,7 +312,28 @@ buffer_texture_upload(struct rwa_buffer_texture *backing, char *why, size_t why_
    buffer_texture_clear_written(backing->texture->device, backing);   /* the texture now holds the buffer's bytes */
    backing->hashed = true;
    backing->hash = h;
+   t->copy_retry = false;
    return 0;
+}
+
+static bool buffer_textures_alias(const struct rwa_buffer_texture *, const struct rwa_buffer_texture *);
+
+/* Clearing one writer must not make a second reader look current. Only
+ * overlapping copies need work, and none of them is uploaded until used.
+ * The list and borrowed source pointers remain stable under the list lock. */
+static void
+buffer_texture_invalidate_peers(struct rwa_buffer_texture *written)
+{
+   struct rwa_device *device = written->texture->device;
+   if (__atomic_load_n(&device->buffer_textures_count, __ATOMIC_ACQUIRE) < 2)
+      return;
+   RWA_BTEX_LOCKED;
+   for (struct rwa_buffer_texture *b = device->buffer_textures; b; b = b->next) {
+      if (!b->unlinked && b->texture && !b->written && buffer_textures_alias(written, b)) {
+         b->texture->copy_retry = true;
+         b->texture->alias_pending = b->source->mirror != NULL;
+      }
+   }
 }
 
 /* Copy the texture back into the caller's buffer. Mapping the texture for reading waits for
@@ -316,6 +356,9 @@ buffer_texture_download(struct rwa_buffer_texture *backing, char *why, size_t wh
    }
    backing->hashed = true;
    backing->hash = rows_hash(bytes, span);
+   backing->texture->copy_retry = false;
+   backing->texture->alias_pending = false;
+   buffer_texture_invalidate_peers(backing);
    /* ANNIBALE_THUMBS diagnostic: what the first writebacks carried, and where to */
    static unsigned said;
    if (said < 64 && getenv("ANNIBALE_THUMBS")) {
@@ -772,18 +815,34 @@ buffer_textures_alias(const struct rwa_buffer_texture *a, const struct rwa_buffe
 
 /* Flush any written copy-wrapper texture that aliases t's backing memory (same buffer or
  * overlapping IOSurface mirror) before the GPU reads or partially overwrites t within the
- * same command buffer. Read-only paths exit immediately on written_buffer_textures == 0. */
+ * same command buffer. A drained writer can still leave several invalidated readers. */
 static int
 buffer_texture_sync_aliases(struct rwa_texture *t, char *why, size_t why_size)
 {
-   if (!t || __atomic_load_n(&t->device->written_buffer_textures, __ATOMIC_ACQUIRE) == 0)
+   if (!t)
       return 0;
-   struct rwa_buffer_texture *target = __atomic_load_n(&t->backing, __ATOMIC_ACQUIRE);
-   if (!target || !target->source)
+   if (t->storage_owner)
+      t = t->storage_owner;  /* A view never owns the buffer writeback record. */
+   bool writers = __atomic_load_n(&t->device->written_buffer_textures, __ATOMIC_ACQUIRE) != 0;
+   if ((!writers && !t->copy_retry) || !__atomic_load_n(&t->backing, __ATOMIC_ACQUIRE))
       return 0;
+
+   /* The caller holds the texture, not the underlying borrowed buffer. */
+   struct rwa_buffer_texture *target;
+   struct rwa_buffer *source;
+   {
+      RWA_BTEX_LOCKED;
+      target = t->backing;
+      if (!target || target->unlinked || !target->source)
+         return 0;
+      source = target->source;
+      if (!rwa_try_retain_u(&source->references)) {
+         say(why, why_size, "the backing buffer is being released");
+         return -1;
+      }
+   }
    struct rwa_btex_pin stack[16], *pins = NULL;
-   unsigned n = buffer_textures_collect(t->device, NULL, true, stack, ARRAY_SIZE(stack), &pins);
-   bool synced = false;
+   unsigned n = writers ? buffer_textures_collect(t->device, NULL, true, stack, ARRAY_SIZE(stack), &pins) : 0;
    int rc = 0;
    for (unsigned i = 0; i < n; i++) {
       struct rwa_buffer_texture *b = pins[i].b;
@@ -792,20 +851,13 @@ buffer_texture_sync_aliases(struct rwa_texture *t, char *why, size_t why_size)
             rc = -1;
             break;
          }
-         synced = true;
       }
    }
-   if (rc == 0 && synced) {
-      struct rwa_buffer *src = target->source;
-      uint64_t h = 0;
-      if (src->mirror && src->map && mirror_read(src->mirror, src->size, &h, src->map)) {
-         src->mirror_hash = h;
-         src->mirror_hashed = true;
-      }
-      if (buffer_texture_upload(target, why, why_size) != 0)
-         rc = -1;
-   }
-   buffer_textures_release(pins, n, stack);
+   if (rc == 0 && t->copy_retry && !target->written)
+      rc = buffer_texture_upload(target, why, why_size);
+   if (writers)
+      buffer_textures_release(pins, n, stack);
+   rwa_buffer_destroy(source);
    return rc;
 }
 
@@ -827,7 +879,7 @@ rwa_buffer_textures_refresh(struct rwa_device *device)
    }
    /* Pass 2: pull updated mirrors and upload non-written wrappers. */
    for (unsigned i = 0; i < n; i++)
-      if (pins[i].b->source)
+      if (pins[i].b->source && !pins[i].b->texture->alias_pending)
          buffer_mirror_pull(pins[i].b->source);
    for (unsigned i = 0; i < n; i++) {
       char why[256] = { 0 };

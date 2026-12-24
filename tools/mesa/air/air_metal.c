@@ -24,6 +24,16 @@
  * reason in an NSError that an application will show a person.
  */
 
+/* Optional in CPU replay. The device builder emits this header in its
+ * private Mesa tree, then checks the linked dylib before packaging it. */
+#if defined(__APPLE__)
+#if __has_include("k90_air_build_id.h")
+#include "k90_air_build_id.h"
+__attribute__((used, section("__TEXT,__k90_air")))
+static const char k90_air_identity[] = K90_AIR_INPUT_ID;
+#endif
+#endif
+
 #include <errno.h>
 #include <stdarg.h>
 #include <stddef.h>

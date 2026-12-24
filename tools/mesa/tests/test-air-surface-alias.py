@@ -71,6 +71,7 @@ static int vm_read_overwrite(int task, vm_address_t src, vm_size_t size,
 struct pipe_context { int dummy; };
 struct pipe_transfer { int dummy; };
 struct pipe_resource { unsigned width0, height0, format; };
+static size_t pixel_size(const struct pipe_resource *r) { return r->format == 8 ? 8u : 4u; }
 /* The formats here are in texels: a row of blocks is a row of texels. */
 static unsigned util_format_get_nblocksy(unsigned format, unsigned height) { (void)format; return height; }
 struct rwa_buffer_texture;
@@ -93,6 +94,8 @@ struct rwa_texture {
     struct rwa_device *device;
     struct pipe_resource *res;
     struct rwa_buffer_texture *backing;
+    struct rwa_texture *storage_owner;
+    bool copy_retry, alias_pending;
     uint8_t *pixels;
     const char *format_name;
 };
@@ -119,21 +122,37 @@ static void rwa_buffer_destroy(struct rwa_buffer *b) {
 }
 
 static unsigned g_uploads, g_downloads;
+static bool refuse_map, refuse_write;
+static size_t last_offset, last_span;
+static unsigned mapped, unmapped;
+static struct pipe_transfer token;
 static struct { unsigned refreshes, uploads, unchanged; } upload_count;
 static void say(char *why, size_t n, const char *fmt, ...) {
     va_list ap; va_start(ap, fmt); vsnprintf(why, n, fmt, ap); va_end(ap);
 }
 static void *pipe_buffer_map_range(struct pipe_context *p, struct pipe_resource *r,
                                    size_t off, size_t len, unsigned fl, struct pipe_transfer **t) {
-    (void)p; (void)r; (void)off; (void)len; (void)fl; *t = NULL; return NULL;
+    (void)p;
+    assert(r && fl == PIPE_MAP_READ && *t == NULL);
+    last_offset = off;
+    last_span = len;
+    if (refuse_map) return NULL;
+    ++mapped;
+    *t = &token;
+    return &token;
 }
-static void pipe_buffer_unmap(struct pipe_context *p, struct pipe_transfer *t) { (void)p; (void)t; }
+static void pipe_buffer_unmap(struct pipe_context *p, struct pipe_transfer *t) {
+    (void)p;
+    assert(t == &token && unmapped < mapped);
+    ++unmapped;
+}
 static int rwa_texture_write(struct rwa_texture *t, unsigned a, unsigned b, const void *c, const void *d,
                              const void *src, unsigned row, char *why, size_t n) {
     (void)a; (void)b; (void)c; (void)d; (void)why; (void)n;
+    if (refuse_write) return -1;
     g_uploads++;
     for (unsigned y = 0; y < t->res->height0; y++)
-        memcpy(t->pixels + y * t->res->width0 * 4u, (const uint8_t *)src + y * row, t->res->width0 * 4u);
+        memcpy(t->pixels + y * t->res->width0 * pixel_size(t->res), (const uint8_t *)src + y * row, t->res->width0 * pixel_size(t->res));
     return 0;
 }
 static int rwa_texture_read(struct rwa_texture *t, unsigned a, unsigned b, const void *c, const void *d,
@@ -141,7 +160,7 @@ static int rwa_texture_read(struct rwa_texture *t, unsigned a, unsigned b, const
     (void)a; (void)b; (void)c; (void)d; (void)why; (void)n;
     g_downloads++;
     for (unsigned y = 0; y < t->res->height0; y++)
-        memcpy((uint8_t *)dst + y * row, t->pixels + y * t->res->width0 * 4u, t->res->width0 * 4u);
+        memcpy((uint8_t *)dst + y * row, t->pixels + y * t->res->width0 * pixel_size(t->res), t->res->width0 * pixel_size(t->res));
     return 0;
 }
 static inline void buffer_texture_clear_written(struct rwa_device *d, struct rwa_buffer_texture *b) {
@@ -183,7 +202,14 @@ static struct rwa_buffer_texture *make_wrapper(struct rwa_device *dev, struct rw
     return bt;
 }
 
+__ROWS__
+
 int main(void) {
+    check_view_alias();
+    check_map_retry();
+    check_three_wrappers();
+    check_padded_rows();
+
     struct rwa_device dev = { 0 };
 #ifndef __linux__
     uint8_t surface_a[256], surface_b[256];
@@ -256,9 +282,10 @@ def main() -> None:
         "static char *\nbuffer_texture_bytes(",
         "static uint64_t\nrows_hash(",
         "static int\nbuffer_texture_upload(",
-        "static int\nbuffer_texture_download(",
         "static size_t\nbuffer_texture_span(",
         "static bool\nbuffer_textures_alias(",
+        "static void\nbuffer_texture_invalidate_peers(",
+        "static int\nbuffer_texture_download(",
         "static bool\nrwa_try_retain_u(",
         "static unsigned\nbuffer_textures_collect(",
         "static void\nbuffer_textures_release(",
@@ -266,7 +293,8 @@ def main() -> None:
         "void\nrwa_buffer_textures_refresh(",
         "void\nrwa_buffer_textures_writeback(",
     ))
-    code = HARNESS.replace("__AIR_FUNCS__", funcs)
+    rows = Path(__file__).with_name("air-surface-rows.inc").read_text()
+    code = HARNESS.replace("__AIR_FUNCS__", funcs).replace("__ROWS__", rows)
     with tempfile.TemporaryDirectory(prefix="air-surface-alias-") as d:
         src = Path(d) / "test.c"
         exe = Path(d) / "test"
