@@ -91,10 +91,22 @@ static int fake_sysctlbyname(const char *name, void *old, size_t *oldlen, void *
     if (!strcmp(name, "kern.annibale.darwin_var_bytes")) {
         assert(*oldlen == sizeof(var_bytes)); memcpy(old, &var_bytes, sizeof(var_bytes)); return 0;
     }
+    if (!strcmp(name, "kern.annibale.bootargs")) {
+        size_t n = strlen(kernel_bootargs);
+        if (n + 1 > *oldlen) { errno = ENOMEM; return -1; }
+        memcpy(old, kernel_bootargs, n + 1); *oldlen = n + 1; return 0;
+    }
     assert(!strcmp(name, "kern.bootargs"));
     size_t n = strlen(kernel_bootargs);
+    if (n >= 1024) {
+        n = 1023;
+        if (kernel_bootargs[n] != ' ' && kernel_bootargs[n] != '\t') {
+            while (n > 0 && kernel_bootargs[n - 1] != ' ' && kernel_bootargs[n - 1] != '\t') n--;
+        }
+        while (n > 0 && (kernel_bootargs[n - 1] == ' ' || kernel_bootargs[n - 1] == '\t')) n--;
+    }
     if (n + 1 > *oldlen) { errno = ENOMEM; return -1; }
-    memcpy(old, kernel_bootargs, n); *oldlen = n; return 0;
+    memcpy(old, kernel_bootargs, n); ((char *)old)[n] = '\0'; *oldlen = n + 1; return 0;
 }
 #define sysctlbyname fake_sysctlbyname
 #define mount fake_mount

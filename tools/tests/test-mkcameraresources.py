@@ -16,6 +16,7 @@ H18_ANE_KEYS = (
     "geometricDistortionCorrection",
     "geometricDistortionCorrectionForSmartCropEnabled",
     "IntelligentDistortionCorrectionSupported",
+    "cinematicAudioCaptureSupported",
 )
 V57_DIR = ROOT / "ios26/rootfs/System/Library/PrivateFrameworks/CMCapture.framework/V57"
 
@@ -37,6 +38,7 @@ class MkCameraResourcesTest(unittest.TestCase):
             "AVCaptureDeviceCommonSettings": {
                 "smartCameraSupported": True,
                 "LensSmudgeDetectionSupported": True,
+                "cinematicAudioCaptureSupported": True,
                 "keepMe": 42,
             },
             "nested": [
