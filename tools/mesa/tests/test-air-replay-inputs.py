@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from air_replay_inputs import replay_dirs, stamp
+from air_replay_inputs import brew_file, replay_dirs, stamp
 
 
 class ReplayInputs(unittest.TestCase):
@@ -34,6 +34,23 @@ class ReplayInputs(unittest.TestCase):
         (self.build / "build.ninja").touch()
         self.lib = self.build / "src/compiler/air/libair.a"
         self.lib.touch()
+
+    def test_cellar_is_runner_specific(self):
+        for name in ("Intel Mac", "ARM"):
+            prefix = self.root / name / "opt/zstd"
+            lib = prefix / "lib/libzstd.dylib"
+            lib.parent.mkdir(parents=True)
+            lib.touch()
+            with patch("air_replay_inputs.subprocess.check_output", return_value=str(prefix) + "\n") as cmd:
+                self.assertEqual(brew_file("zstd", "lib/libzstd.dylib"), str(lib))
+                cmd.assert_called_once_with(["brew", "--prefix", "zstd"], text=True)
+                with self.assertRaises(FileNotFoundError):
+                    brew_file("zstd", "lib/not-installed")
+
+    def test_empty_prefix_never_uses_a_relative_file(self):
+        with patch("air_replay_inputs.subprocess.check_output", return_value=""):
+            with self.assertRaises(FileNotFoundError):
+                brew_file("llvm", Path(__file__).name)
 
     def test_no_cross_stamp_or_archive_fallback(self):
         (self.directory / "mesa-26.2.5.tar.xz").touch()

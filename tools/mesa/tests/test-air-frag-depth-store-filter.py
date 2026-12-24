@@ -14,7 +14,7 @@ import pathlib
 import subprocess
 import tempfile
 
-from air_replay_inputs import replay_dirs
+from air_replay_inputs import brew_file, replay_dirs
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 AIR_DIR = ROOT / "tools" / "mesa" / "air"
@@ -122,13 +122,13 @@ def build_air_metal_test(build_dir: pathlib.Path, src_dir: pathlib.Path, tmp: pa
         build_dir / "src/c11/impl/libmesa_util_c11.a",
     ]
     llvm_libdir = subprocess.check_output(
-        ["/opt/homebrew/opt/llvm/bin/llvm-config", "--libdir"], text=True
+        [brew_file("llvm", "bin/llvm-config"), "--libdir"], text=True
     ).strip()
     subprocess.run(
         [
             "clang++", "-O2", str(air_metal_o), str(air_test_o), str(drm_stub_o),
             *[str(lib) for lib in libs],
-            "-L/opt/homebrew/opt/zstd/lib", "-lzstd",
+            brew_file("zstd", "lib/libzstd.dylib"),
             f"-L{llvm_libdir}", "-lLLVM",
             "-lz", "-lm", "-lpthread",
             "-o", str(bin_path),

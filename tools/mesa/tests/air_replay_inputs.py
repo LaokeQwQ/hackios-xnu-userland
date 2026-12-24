@@ -3,6 +3,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import subprocess
 
 USERLAND = Path(__file__).resolve().parents[3]
 
@@ -34,3 +35,13 @@ def replay_dirs(root=USERLAND):
         raise FileNotFoundError(f"missing matching Mesa replay pair {version}-{key}; "
                                 "run tools/air/mk-replay.sh in this checkout")
     return src, build
+
+
+def brew_file(formula, name):
+    """Resolve a dependency from this runner's Homebrew, on Intel or Apple silicon."""
+    prefix = subprocess.check_output(["brew", "--prefix", formula], text=True).strip()
+    root = Path(prefix)
+    result = root / name
+    if not root.is_absolute() or not result.is_file():
+        raise FileNotFoundError(f"missing Homebrew {formula} file {result}")
+    return str(result)

@@ -21,7 +21,7 @@ import pathlib
 import subprocess
 import tempfile
 
-from air_replay_inputs import replay_dirs
+from air_replay_inputs import brew_file, replay_dirs
 
 USERLAND = pathlib.Path(__file__).resolve().parents[3]
 AIR_DIR = USERLAND / "tools/mesa/air"
@@ -511,7 +511,7 @@ def main():
             str(mesa_bld / "src/util/libmesa_util_simd.a"),
             str(mesa_bld / "src/util/blake3/libblake3.a"),
             str(mesa_bld / "src/c11/impl/libmesa_util_c11.a"),
-            "-lm", "-lz", "/opt/homebrew/opt/zstd/lib/libzstd.dylib",
+            "-lm", "-lz", brew_file("zstd", "lib/libzstd.dylib"),
             "-o", str(exe_file),
         ], check=True)
         subprocess.run([str(exe_file), str(lib_file), str(cache_dir)], check=True)
