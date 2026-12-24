@@ -14,9 +14,10 @@ import pathlib
 import subprocess
 import tempfile
 
+from air_replay_inputs import replay_dirs
+
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 AIR_DIR = ROOT / "tools" / "mesa" / "air"
-REPLAY_DIR = ROOT / "build" / "mesa-host-replay"
 
 METAL_SOURCE = r"""
 #include <metal_stdlib>
@@ -52,10 +53,8 @@ fragment DepthOut fs_depth_store() {
 
 
 def find_replay_build() -> tuple[pathlib.Path, pathlib.Path]:
-    builds = sorted(REPLAY_DIR.glob("build-*"))
-    srcs = sorted(REPLAY_DIR.glob("mesa-26.2.5-*"))
-    assert builds and srcs, f"missing host replay build in {REPLAY_DIR}; run tools/air/mk-replay.sh"
-    return builds[-1], srcs[-1]
+    src, build = replay_dirs()
+    return build, src
 
 
 def build_air_metal_test(build_dir: pathlib.Path, src_dir: pathlib.Path, tmp: pathlib.Path) -> pathlib.Path:
@@ -141,7 +140,7 @@ def build_air_metal_test(build_dir: pathlib.Path, src_dir: pathlib.Path, tmp: pa
 
 def main() -> int:
     build_dir, src_dir = find_replay_build()
-    air2nir = REPLAY_DIR / "air2nir"
+    air2nir = build_dir / "src/compiler/air/air2nir"
     assert air2nir.is_file(), f"missing {air2nir}"
 
     with tempfile.TemporaryDirectory(prefix="air-depth-filter-") as td:

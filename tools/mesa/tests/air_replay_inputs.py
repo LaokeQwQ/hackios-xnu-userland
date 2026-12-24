@@ -1,0 +1,36 @@
+"""Resolve exactly the source/build pair prepared by tools/air/mk-replay.sh."""
+import hashlib
+import os
+from pathlib import Path
+import re
+
+USERLAND = Path(__file__).resolve().parents[3]
+
+
+def stamp(root):
+    script = root / "tools/air/mk-replay.sh"
+    mesa = root / "tools/mesa"
+    patches = sorted((mesa / "rebase-26").glob("*-nir-*.patch"))
+    version = re.search(r"^VERSION=([0-9.]+)$", script.read_text(encoding="utf-8"), re.M)
+    if not version or not patches:
+        raise ValueError("incomplete host Mesa replay inputs")
+    digest = hashlib.sha256()
+    for source in [script, mesa / "air-frontend.patch", *patches,
+                   mesa / "rebase-26/0036-window-space-position.patch"]:
+        digest.update(source.read_bytes())
+    return version[1], digest.hexdigest()[:16]
+
+
+def replay_dirs(root=USERLAND):
+    """Do not glob archive names, mix two stamps, or use a different checkout."""
+    directory = Path(os.environ.get("AIR_HOST_DIR") or root / "build/mesa-host-replay").resolve()
+    version, key = stamp(root)
+    src = directory / f"mesa-{version}-{key}"
+    build = directory / f"build-{key}"
+    if not ((src / "meson.build").is_file() and (build / "build.ninja").is_file()
+            and (src / "src/compiler/air").resolve() == (root / "tools/mesa/air").resolve()
+            and (root / "tools/mesa/air").is_dir()
+            and (build / "src/compiler/air/libair.a").is_file()):
+        raise FileNotFoundError(f"missing matching Mesa replay pair {version}-{key}; "
+                                "run tools/air/mk-replay.sh in this checkout")
+    return src, build

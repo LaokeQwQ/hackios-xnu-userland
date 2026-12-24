@@ -6,8 +6,9 @@ import pathlib
 import subprocess
 import tempfile
 
+from air_replay_inputs import replay_dirs
+
 USERLAND = pathlib.Path(__file__).resolve().parents[3]
-REPLAY = USERLAND / "build/mesa-host-replay"
 AIR_DIR = USERLAND / "tools/mesa/air"
 
 METAL_SYNTH = r"""
@@ -742,9 +743,7 @@ main(void)
 
 
 def find_replay_dirs() -> tuple[pathlib.Path, pathlib.Path]:
-    src = next(REPLAY.glob("mesa-*"))
-    bld = next(REPLAY.glob("build-*"))
-    return src, bld
+    return replay_dirs()
 
 
 def cut_between(path: pathlib.Path, start: str, end: str) -> str:

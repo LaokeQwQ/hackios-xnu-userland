@@ -21,8 +21,9 @@ import pathlib
 import subprocess
 import tempfile
 
+from air_replay_inputs import replay_dirs
+
 USERLAND = pathlib.Path(__file__).resolve().parents[3]
-REPLAY = USERLAND / "build/mesa-host-replay"
 AIR_DIR = USERLAND / "tools/mesa/air"
 
 METAL_SRC = r"""
@@ -464,13 +465,7 @@ main(int argc, char **argv)
 
 
 def find_replay_dirs():
-    src_dirs = sorted(REPLAY.glob("mesa-26.2.5-*"))
-    bld_dirs = sorted(REPLAY.glob("build-*"))
-    if not src_dirs or not bld_dirs:
-        raise SystemExit(
-            f"missing host replay tree in {REPLAY}; run hackios-xnu-userland/tools/air/mk-replay.sh first"
-        )
-    return src_dirs[-1], bld_dirs[-1]
+    return replay_dirs()
 
 
 def main():

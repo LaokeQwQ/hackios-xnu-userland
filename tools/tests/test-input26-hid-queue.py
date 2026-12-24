@@ -47,9 +47,11 @@ input26_mag_start(IOHIDEventSystemClientRef client)
     (void)client;
 }
 
-void
+bool
 input26_mag_poll(void)
 {
+    /* No magnetometer attached. Match the reader's disable-on-unsupported contract. */
+    return false;
 }
 
 void
