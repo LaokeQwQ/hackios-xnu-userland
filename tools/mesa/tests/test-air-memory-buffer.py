@@ -18,9 +18,11 @@ TEXTURE_INC = AIR_DIR / "air_metal_texture.inc"
 AIR_METAL_C = AIR_DIR / "air_metal.c"
 
 HARNESS_HEAD = r"""
+#ifdef __linux__
+#define _GNU_SOURCE
+#endif
 #include <assert.h>
 #include <errno.h>
-#include <mach/mach.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -28,7 +30,32 @@ HARNESS_HEAD = r"""
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__linux__)
+#include <sys/ioctl.h>
+#define PTHREAD_RECURSIVE_MUTEX_INITIALIZER PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP
+/* The only Mach call in this slice adds diagnostic fields to a failed
+ * import. Model a failed region lookup, not a successful mapping. */
+typedef uintptr_t vm_address_t;
+typedef size_t vm_size_t;
+typedef unsigned natural_t, mach_msg_type_number_t;
+typedef struct {
+   int protection, max_protection;
+   unsigned user_tag, share_mode, object_id;
+} vm_region_submap_info_data_64_t;
+typedef void *vm_region_recurse_info_t;
+#define VM_REGION_SUBMAP_INFO_COUNT_64 0
+#define mach_task_self() 0
+static int vm_region_recurse_64(int task, vm_address_t *addr, vm_size_t *length,
+                               natural_t *depth, vm_region_recurse_info_t info,
+                               mach_msg_type_number_t *count) {
+   (void)task; (void)addr; (void)length; (void)depth; (void)info; (void)count;
+   return -1;
+}
+#else
+#include <mach/mach.h>
 #include <sys/ioccom.h>
+#endif
+#define rwa_drm_ioctl drmIoctl
 
 #define RWA_LOCKED ((void)0)
 

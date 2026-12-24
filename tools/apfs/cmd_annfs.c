@@ -342,7 +342,7 @@ finish(struct conv *c, struct node *nd)
 	const struct annfs_inode *r = nd->rec;
 	struct apfs_wattr a = {
 		.set = APFS_WA_MODE | APFS_WA_UID | APFS_WA_GID | APFS_WA_FLAGS | APFS_WA_ATIME | APFS_WA_MTIME |
-		    APFS_WA_CTIME | APFS_WA_CRTIME,
+		    APFS_WA_CTIME | APFS_WA_CRTIME | APFS_WA_NODOCID,
 		.mode = (uint16_t)(r->mode & 07777), .uid = r->uid, .gid = r->gid, .flags = r->bsdflags,
 		.atime = ns(&r->times[0]), .mtime = ns(&r->times[2]), .ctime = ns(&r->times[4]), .crtime = ns(&r->times[6]),
 	};

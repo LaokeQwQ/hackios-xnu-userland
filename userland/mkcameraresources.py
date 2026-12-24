@@ -25,6 +25,10 @@ frames only, and the capture graph or photo coordinator fails when the resources
   SmartCamera, SmudgeNet, and PhotonicEngine IDC (0->15) load H18-only E5 bundles
   (smartcam_5_2_0, smudgenet-v1, personsemantics-preview-lowfps) through BWE5InferenceProvider,
   failing at m:263 (-31710) and cascading to -16808 without an Apple H18 ANE.
+- cinematicAudioCaptureSupported: Spatial Audio / Audio Mix capture requires an iPhone 4-mic
+  studio array and Apple ANE/E5RT for SoundAnalysis AudioRemix; K90 has a single main mic and
+  no Apple ANE, so SoundAnalysis errors out and triggers AudioRemixSubscriber's re-entrant
+  dispatch_sync trap in cameracaptured when switching to Video mode.
 """
 
 import argparse
@@ -50,6 +54,7 @@ ISP_FEATURES = (
     "smartCameraSupported", "LensSmudgeDetectionSupported",
     "geometricDistortionCorrection", "geometricDistortionCorrectionForSmartCropEnabled",
     "IntelligentDistortionCorrectionSupported",
+    "cinematicAudioCaptureSupported",
 )
 OMITTED_KEYS = (
     "stillImageDepthDataType", "SupportedDepthDataFormats",

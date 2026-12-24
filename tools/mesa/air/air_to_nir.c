@@ -137,6 +137,13 @@ choosable_texture(const struct air_val *v)
           !v->ptr.is_image && !v->ptr.is_null;
 }
 
+static bool
+choosable_sampler(const struct air_val *v)
+{
+   return v && v->kind == AIR_VAL_PTR && v->ptr.class == AIR_PTR_SAMPLER &&
+          !v->ptr.is_null;
+}
+
 /* The slot of one candidate of a run-time choice, which the application may leave unbound
  * when the choice does not pick it. */
 static nir_def *
@@ -147,6 +154,16 @@ texture_slot(struct air_ctx *c, const struct air_ptr *p)
    if (p->is_null)
       return nir_imm_int(&c->b, 0);
    air_texture_may_be_unbound(c, p->binding);
+   return nir_imm_int(&c->b, p->binding);
+}
+
+static nir_def *
+sampler_slot(struct air_ctx *c, const struct air_ptr *p)
+{
+   if (p->offset)
+      return nir_iadd_imm(&c->b, p->offset, p->binding);
+   if (p->is_null)
+      return nir_imm_int(&c->b, 0);
    return nir_imm_int(&c->b, p->binding);
 }
 

@@ -15,9 +15,12 @@
 #define PIPE_CLEAR_STENCIL 2u
 #define PIPE_BIND_RENDER_TARGET 1u
 #define PIPE_BIND_DEPTH_STENCIL 2u
+#define PIPE_BIND_SAMPLER_VIEW 4u
+#define PIPE_TEXTURE_2D 2u
+#define PIPE_USAGE_DEFAULT 0u
 #define MIN2(a,b) ((a) < (b) ? (a) : (b))
 union pipe_color_union { float f[4]; unsigned ui[4]; };
-struct pipe_resource { unsigned nr_samples, bind, format, refs, width0, height0; float pixel[4]; double depth; unsigned stencil; };
+struct pipe_resource { unsigned nr_samples, bind, format, refs, width0, height0, target, depth0, array_size, usage; float pixel[4]; double depth; unsigned stencil; };
 struct pipe_surface { struct pipe_resource *texture; unsigned format, level, layer; };
 struct pipe_framebuffer_state {
  unsigned nr_cbufs, width, height, samples;
@@ -39,7 +42,10 @@ struct pipe_context {
  struct pipe_framebuffer_state fb;
  unsigned calls;
 };
-struct rwa_device { struct pipe_context *pipe; };
+struct pipe_screen {
+ struct pipe_resource *(*resource_create)(struct pipe_screen *, const struct pipe_resource *);
+};
+struct rwa_device { struct pipe_context *pipe; struct pipe_screen *screen; };
 struct rwa_texture {
  struct rwa_device *device;
  struct pipe_resource *res;
@@ -101,6 +107,47 @@ static void record_clear(struct pipe_context *p, unsigned mask, unsigned channel
  }
 }
 #include "air_metal_clear.inc"
+
+static struct pipe_resource scratch;
+static bool fail_scratch;
+static struct pipe_resource *create_scratch(struct pipe_screen *screen, const struct pipe_resource *t) {
+ assert(screen && !scratch.refs && t->target == PIPE_TEXTURE_2D);
+ assert(t->format == 80 && t->width0 == 3 && t->height0 == 5 && t->depth0 == 1 && t->array_size == 1);
+ assert(t->bind == (PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW) && t->usage == PIPE_USAGE_DEFAULT);
+ if (fail_scratch) return NULL;
+ scratch = *t;
+ scratch.refs = 1;
+ return &scratch;
+}
+static void record_flip(struct pipe_context *p, const struct pipe_blit_info *info) {
+ assert(info->src.resource != info->dst.resource && info->mask == PIPE_MASK_RGBA);
+ assert(info->dst.box.height == 5 && info->src.box.width == 3 && info->dst.box.width == 3);
+ if (!p->calls++) {
+  assert(info->dst.resource == &scratch && info->src.box.y == 0 && info->src.box.height == 5);
+ } else {
+  assert(p->calls == 2 && info->src.resource == &scratch);
+  assert(info->src.box.y == 5 && info->src.box.height == -5);
+ }
+}
+static void test_in_place_y_invert(void) {
+ struct pipe_context pipe = { .blit = record_flip };
+ struct pipe_screen screen = { .resource_create = create_scratch };
+ struct rwa_device device = { .pipe = &pipe, .screen = &screen };
+ struct pipe_resource original = { .nr_samples = 1, .refs = 1, .format = 80 };
+ struct rwa_texture image = { .device = &device, .res = &original,
+  .shape = { .pixel_format = 80, .type = 2, .width = 3, .height = 5 } };
+ struct rwa_texture *colors[] = { &image };
+ struct rwa_draw pass = { .color = colors, .resolve = colors, .color_count = 1, .resolve_yinvert_mask = 1 };
+ char why[160] = {0};
+ fail_scratch = true;
+ assert(resolve_color_attachments(&pipe, &pass, 0, why, sizeof(why)) == -1);
+ assert(!pipe.calls && !image.written && !scratch.refs);
+ fail_scratch = false;
+ assert(!resolve_color_attachments(&pipe, &pass, 0, why, sizeof(why)));
+ assert(pipe.calls == 2 && image.written == 1 && original.refs == 1 && !scratch.refs);
+ assert(!resolve_color_attachments(&pipe, &pass, 1, why, sizeof(why)));
+ assert(pipe.calls == 2 && image.written == 2 && !scratch.refs);
+}
 
 static void test_pass_without_draw(void) {
  struct pipe_context pipe = { .clear = record_clear };
@@ -173,6 +220,7 @@ check(int condition, const char *name)
 int
 main(void)
 {
+	test_in_place_y_invert();
 	test_pass_without_draw();
 	test_depth_view_and_references();
 	const float colors[8][4] = {

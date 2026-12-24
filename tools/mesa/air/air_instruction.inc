@@ -104,15 +104,12 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
             return false;
          if (pc->num_components != 1)
             return air_error(c, "instruction: a vector select between pointers");
-         if (pa->kind == AIR_VAL_PTR && pb->kind == AIR_VAL_PTR &&
-             pa->ptr.class == AIR_PTR_SAMPLER && pb->ptr.class == AIR_PTR_SAMPLER) {
+         if (choosable_sampler(pa) && choosable_sampler(pb)) {
             struct air_ptr p = pa->ptr;
             if (!same_ptr(&pa->ptr, &pb->ptr)) {
-               nir_def *a = pa->ptr.offset ? pa->ptr.offset : nir_imm_int(&c->b, 0);
-               nir_def *b = pb->ptr.offset ? pb->ptr.offset : nir_imm_int(&c->b, 0);
                p.binding = 0;
-               p.offset = nir_bcsel(&c->b, pc, nir_iadd_imm(&c->b, a, pa->ptr.binding),
-                                    nir_iadd_imm(&c->b, b, pb->ptr.binding));
+               p.offset = nir_bcsel(&c->b, pc, sampler_slot(c, &pa->ptr),
+                                    sampler_slot(c, &pb->ptr));
             }
             air_set(c, &in->base, air_val_ptr(c, p));
             return true;

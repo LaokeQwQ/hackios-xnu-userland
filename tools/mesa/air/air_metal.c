@@ -160,9 +160,11 @@ rwa_drm_ioctl(int fd, unsigned long request, void *arg)
 #include "air_metal_resource_private.h"
 #include "air_metal_state.inc"
 
-/* freedreno_resource.c (tools/mesa/rebase-26/0009): the resource's contents stop mattering to the
- * next batch that draws into it, which then does not read it back into GMEM. */
-void fd_resource_contents_undefined(struct pipe_context *pctx, struct pipe_resource *prsc);
+/* freedreno_draw.c (tools/mesa/rebase-26/0040): the next draw needs nothing of what these color buffers
+ * (bit i for cbufs[i]) hold, and its batch does not read them back into GMEM. */
+void fd_cbufs_undefined(struct pipe_context *pctx, unsigned mask);
+/* ... and nothing after the last draw needs these, which its batch then does not write out of GMEM. */
+void fd_cbufs_discard(struct pipe_context *pctx, unsigned mask, bool zs);
 
 /* A sampler is a Gallium state object and nothing more. The state it was built from is
  * not kept: a refusal about a sampler happens while it is being created, where the

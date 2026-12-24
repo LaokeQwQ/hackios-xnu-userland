@@ -22,7 +22,7 @@ read_environment(struct annibale_environment_snapshot_v1 *env,
 			*env = env2->front;
 			return true;
 		}
-		if (errno == ENXIO || errno == EBADF) {
+		if (errno == ENXIO || errno == ENODEV || errno == EBADF) {
 			close(fd);
 			fd = -1;
 			memset(env, 0, sizeof(*env));
@@ -39,7 +39,7 @@ read_environment(struct annibale_environment_snapshot_v1 *env,
 			env2->front = *env;
 			return true;
 		}
-		if (errno == ENXIO || errno == EBADF) {
+		if (errno == ENXIO || errno == ENODEV || errno == EBADF) {
 			close(fd);
 			fd = -1;
 			memset(env, 0, sizeof(*env));
@@ -196,20 +196,6 @@ poll_environment(IOHIDEventSystemClientRef client, IOHIDServiceClientRef prox_se
 			last_prox_generation = mode_generation;
 		}
 	}
-}
-static void
-start_sensors_poller(dispatch_queue_t queue, IOHIDEventSystemClientRef client, IOHIDServiceClientRef prox_service)
-{
-	dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
-	if (!timer) {
-		return;
-	}
-	dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC),
-	    250 * NSEC_PER_MSEC, 25 * NSEC_PER_MSEC);
-	dispatch_source_set_event_handler(timer, ^{
-		poll_environment(client, prox_service);
-	});
-	dispatch_resume(timer);
 }
 static IOHIDServiceClientRef motion_accel_service;
 static IOHIDServiceClientRef motion_gyro_service;
@@ -479,7 +465,7 @@ poll_motion(void)
 		unsigned long cmd = i ? ANNIBALE_SENSORS_GET_GYRO_V2 : ANNIBALE_SENSORS_GET_ACCEL_V2;
 		if (ioctl(fd, cmd, &sample[i]) == 0) continue;
 		int error = errno;
-		if (error == EBADF || error == ENXIO) {
+		if (error == EBADF || error == ENXIO || error == ENODEV) {
 			pthread_mutex_lock(&motion_lock);
 			cached_accel_valid = cached_gyro_valid = cached_orientation_valid = false;
 			pthread_mutex_unlock(&motion_lock);
@@ -550,7 +536,7 @@ poll_motion(void)
 }
 
 static void
-start_motion_poller(dispatch_queue_t queue, IOHIDEventSystemClientRef client, IOHIDServiceClientRef prox_service)
+start_motion_services(IOHIDEventSystemClientRef client, IOHIDServiceClientRef prox_service)
 {
 	reset_motion_fusion();
 	uint64_t prox_registry_id = 0;
@@ -595,19 +581,6 @@ start_motion_poller(dispatch_queue_t queue, IOHIDEventSystemClientRef client, IO
 	}
 	spu_registry_id(motion_aux_services[7], &spu6_registry_id);
 	say("input26: spu6 registry=%llu\n", (unsigned long long)spu6_registry_id);
-	dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
-	if (!timer) {
-		return;
-	}
-	dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC),
-	    50 * NSEC_PER_MSEC, 5 * NSEC_PER_MSEC);
-	dispatch_source_set_event_handler(timer, ^{
-		if (!poll_motion()) {
-			dispatch_source_cancel(timer);
-			dispatch_release(timer);
-		}
-	});
-	dispatch_resume(timer);
 	say("input26: motion services accel=%p gyro=%p\n",
 	    (void *)motion_accel_service, (void *)motion_gyro_service);
 }

@@ -235,26 +235,26 @@ int main(int argc, char **argv) {
         wire[2].sample.received_at = 199;
         input26_mag_set_report_interval(1000000);
         fail_delivery = true;
-        assert(poll_mag() && !sends);
+        assert(input26_mag_poll() && !sends);
         fail_delivery = false;
         wire[2].sample.received_at++;
-        assert(poll_mag() && sends == 1 && copy(HID_EVENT_TYPE_MAG)->ts == 200);
-        assert(poll_mag() && sends == 1);
+        assert(input26_mag_poll() && sends == 1 && copy(HID_EVENT_TYPE_MAG)->ts == 200);
+        assert(input26_mag_poll() && sends == 1);
         wire[2].sample.received_at++;
-        assert(poll_mag() && sends == 1 && copy(HID_EVENT_TYPE_MAG)->ts == 201);
+        assert(input26_mag_poll() && sends == 1 && copy(HID_EVENT_TYPE_MAG)->ts == 201);
         errors[2] = EINTR;
-        assert(poll_mag() && copy(HID_EVENT_TYPE_MAG)->ts == 201);
+        assert(input26_mag_poll() && copy(HID_EVENT_TYPE_MAG)->ts == 201);
         errors[2] = EAGAIN;
-        assert(poll_mag() && !copy(HID_EVENT_TYPE_MAG));
+        assert(input26_mag_poll() && !copy(HID_EVENT_TYPE_MAG));
         errors[2] = 0;
-        assert(poll_mag() && sends == 2);
+        assert(input26_mag_poll() && sends == 2);
         errors[2] = ENXIO;
-        assert(poll_mag() && !copy(HID_EVENT_TYPE_MAG) && closes == 1);
+        assert(input26_mag_poll() && !copy(HID_EVENT_TYPE_MAG) && closes == 1);
         errors[2] = 0;
         input26_mag_set_report_interval(0);
-        assert(poll_mag() && sends == 2 && copy(HID_EVENT_TYPE_MAG) && opens == 2);
+        assert(input26_mag_poll() && sends == 2 && copy(HID_EVENT_TYPE_MAG) && opens == 2);
         errors[2] = ENOTTY;
-        assert(!poll_mag() && !copy(HID_EVENT_TYPE_MAG) && closes == 2);
+        assert(!input26_mag_poll() && !copy(HID_EVENT_TYPE_MAG) && closes == 2);
     } else if (!strcmp(argv[1], "orientation")) {
         orientation_service = &orientation_token;
         wire[0].sample.xyz_milli[0] = 9807;
@@ -392,14 +392,15 @@ code = "\n".join((
     PREAMBLE,
     block("#define HID_EVENT_TYPE_ALS", "#define MAX_FINGERS"),
     block("static _Atomic int64_t motion_report_interval_us", "static CFTypeRef\nservice_copy_property"),
-    block("static _Atomic int prox_detection_mode", "static IOHIDEventRef\ncreate_als_event"),
+    block("static _Atomic int prox_detection_mode", "/* The kernel lets"),
+    block("static pthread_mutex_t environment_lock", "static IOHIDEventRef\ncreate_als_event"),
     FIXTURE,
     block("static IOHIDServiceClientRef mag_service", "static void\nsay", mag),
     block("static IOHIDEventRef\ncreate_mag_event", "void\ninput26_mag_start", mag),
     block("static IOHIDEventRef\nservice_copy_event", "static Boolean\nservice_set_property"),
-    block("static bool\nsequence_after", "static void\nstart_sensors_poller"),
+    block("static bool\nsequence_after", "static IOHIDServiceClientRef motion_accel_service"),
     block("static IOHIDServiceClientRef motion_accel_service", "static void\nspu_registry_id"),
-    block("static IOHIDEventRef\ncreate_motion_event(", "static void\nstart_motion_poller"),
+    block("static IOHIDEventRef\ncreate_motion_event(", "static void\nstart_motion_services"),
     TESTS,
 ))
 with tempfile.TemporaryDirectory(prefix="input26-poll-") as tmp:

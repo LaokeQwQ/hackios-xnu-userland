@@ -168,6 +168,8 @@ def convert(serial, dev, size, tail_bytes, backup_dir, empty_volume):
     empty = os.path.join(work, 'empty')
     image = os.path.join(work, 'apfs.img')
     os.makedirs(empty)
+    # Keep the Data volume root traversable under restrictive host umasks.
+    os.chmod(empty, 0o755)
     blocks = (size - tail_bytes) // 4096
     subprocess.run([sys.executable, os.path.join(HERE, 'mkapfs.py'), '-o', image, '--blocks', str(blocks),
                     'Data=%s,role=data' % empty], check=True)

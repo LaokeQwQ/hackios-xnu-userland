@@ -14,6 +14,7 @@
 #define _SYS_ANNIBALE_INPUT_H_
 
 #include <stdint.h>
+#include <sys/ioccom.h>
 
 #define ANNIBALE_TOUCH_DEVICE    "/dev/annibale-touch"
 
@@ -27,6 +28,15 @@
 #define ANNIBALE_BUTTON_VOLUME_UP 2
 #define ANNIBALE_BUTTON_VOLUME_DOWN 3
 #define ANNIBALE_BUTTON_HOME     4
+
+/*
+ * What iOS asks of the touch controller: the low byte of its "TouchDetectionMode". Any other value than the last two
+ * is a display that is on. When the last one to have the device open closes it, that is assumed again.
+ */
+#define ANNIBALE_TOUCH_SET_MODE  _IOW('T', 1, uint32_t)
+#define ANNIBALE_TOUCH_MODE_ON   0x01
+#define ANNIBALE_TOUCH_MODE_TAP  0xfe    /* the display is off, and a tap shall wake it */
+#define ANNIBALE_TOUCH_MODE_NONE 0xff
 
 struct annibale_touch {
 	uint64_t time;                  /* mach_absolute_time() when the sample was posted */

@@ -131,7 +131,8 @@ class Node:
 def read_tree(path, name=''):
     st = os.lstat(path)
     if stat.S_ISDIR(st.st_mode):
-        node = Node(name, st.st_mode)
+        # Keep the volume root (name == '') traversable regardless of host umask; leave children as staged.
+        node = Node(name, (st.st_mode | 0o755) if name == '' else st.st_mode)
         for entry in sorted(os.listdir(path)):
             child = read_tree(os.path.join(path, entry), entry)
             if child is not None:

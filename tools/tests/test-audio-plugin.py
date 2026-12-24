@@ -29,7 +29,7 @@ HARNESS = r'''
 
 static uint64_t fake_ticks = 1000000;
 static bool device_available = true;
-static int write_mode, device_writes;
+static int write_mode, device_writes, device_closes;
 static unsigned ioctl_vol_calls;
 static uint32_t last_vol_below, last_vol_muted;
 static size_t last_bytes;
@@ -40,7 +40,7 @@ static int fake_open(const char *path, int flags, ...) {
     if (!device_available) { errno = ENOENT; return -1; }
     return 10;
 }
-static int fake_close(int fd) { (void)fd; return 0; }
+static int fake_close(int fd) { (void)fd; device_closes++; return 0; }
 static int fake_ioctl(int fd, unsigned long request, ...) {
     (void)fd;
     if (request == ANNIBALE_AUDIO_SET_VOLUME) {
@@ -146,6 +146,14 @@ int main(int argc, char **argv) {
         write_mode = 1;
         assert(output() != 0);
         assert(written == 6 && refused == 6 && device_writes == 1);
+        start(OBJECT_SPEAKER);
+        stop(OBJECT_SPEAKER);
+        assert(device_closes == 0 && ioctl_vol_calls == 1);
+        stop(OBJECT_SPEAKER);
+        start(OBJECT_SPEAKER);
+        assert(device_closes == 1 && ioctl_vol_calls == 2);
+        write_mode = 0;
+        assert(output() == 0 && device_writes == 2);
     } else if (!strcmp(argv[1], "short_write") || !strcmp(argv[1], "unaligned_short_write")) {
         write_mode = !strcmp(argv[1], "short_write") ? 2 : 3;
         assert(output() != 0);
@@ -153,6 +161,10 @@ int main(int argc, char **argv) {
     } else if (!strcmp(argv[1], "missing_device")) {
         assert(output() != 0);
         assert(written == 6 && refused == 6 && device_writes == 0);
+        device_available = true;
+        stop(OBJECT_SPEAKER);
+        start(OBJECT_SPEAKER);
+        assert(ioctl_vol_calls == 1 && output() == 0 && device_writes == 1);
     } else if (!strcmp(argv[1], "clock_restart")) {
         Float64 sample; UInt64 host_ticks;
         UInt64 first = timestamp(&sample, &host_ticks);
@@ -203,6 +215,10 @@ int main(int argc, char **argv) {
         assert((*plugin)->HasProperty(plugin, OBJECT_SPEAKER, 1, &vol_out));
         assert((*plugin)->IsPropertySettable(plugin, OBJECT_SPEAKER, 1, &vol_out, &settable) == 0 && settable);
         /* Set 0.50 scalar on Output scope -> -24.0 dB (below=192, muted=0) + notifies both volume control and speaker */
+        Float32 invalid = NAN;
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_SPEAKER, 1, &vol_out, 0, NULL,
+            sizeof(invalid), &invalid) == kAudioHardwareIllegalOperationError);
+        assert(ioctl_vol_calls == 1);
         Float32 half = 0.50f;
         prop_note_count = 0;
         assert((*plugin)->SetPropertyData(plugin, OBJECT_SPEAKER, 1, &vol_out, 0, NULL, sizeof(half), &half) == 0);

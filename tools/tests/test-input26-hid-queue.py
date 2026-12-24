@@ -42,10 +42,14 @@ CFTypeRef IOHIDServiceClientGetRegistryID(IOHIDServiceClientRef service) {
 }
 
 void
-input26_mag_start(IOHIDEventSystemClientRef client, dispatch_queue_t queue)
+input26_mag_start(IOHIDEventSystemClientRef client)
 {
     (void)client;
-    (void)queue;
+}
+
+void
+input26_mag_poll(void)
+{
 }
 
 void
@@ -122,6 +126,13 @@ fixture_ioctl(int fd, unsigned long op, ...)
     if (op == ANNIBALE_SENSORS_GET_ACCEL_V2 || op == ANNIBALE_SENSORS_GET_GYRO_V2) {
         errno = EAGAIN;
         return -1;
+    }
+    if (op == ANNIBALE_SENSORS_WAIT) {
+        va_list args;
+        va_start(args, op);
+        ++*va_arg(args, uint32_t *);            /* a sensor has reported at once */
+        va_end(args);
+        return 0;
     }
     if (op == ANNIBALE_SENSORS_SET_SPU_ID || op == ANNIBALE_SENSORS_SPU_EVENT) {
         return 0;

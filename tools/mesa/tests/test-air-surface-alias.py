@@ -29,13 +29,37 @@ def cut_func(text: str, marker: str) -> str:
 
 HARNESS = r"""
 #include <assert.h>
-#include <mach/mach.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __linux__
+/* This harness has exactly two fixed test surfaces. Restrict emulated
+ * mirror reads to them; leave validation of Mach VM to the Darwin run. */
+typedef uintptr_t vm_address_t;
+typedef size_t vm_size_t;
+#define mach_task_self() 0
+#define KERN_SUCCESS 0
+static uint8_t surface_a[256], surface_b[256];
+static int vm_read_overwrite(int task, vm_address_t src, vm_size_t size,
+                             vm_address_t dst, vm_size_t *done) {
+    assert(task == 0);
+    const vm_address_t bases[] = { (uintptr_t)surface_a, (uintptr_t)surface_b };
+    *done = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        if (size <= sizeof(surface_a) && src >= bases[i] && src - bases[i] <= sizeof(surface_a) - size) {
+            memcpy((void *)dst, (const void *)src, size);
+            *done = size;
+            return KERN_SUCCESS;
+        }
+    }
+    return -1;
+}
+#else
+#include <mach/mach.h>
+#endif
 
 #define MIN2(a, b) ((a) < (b) ? (a) : (b))
 #define DIV_ROUND_UP(a, b) (((a) + (b) - 1) / (b))
@@ -161,7 +185,9 @@ static struct rwa_buffer_texture *make_wrapper(struct rwa_device *dev, struct rw
 
 int main(void) {
     struct rwa_device dev = { 0 };
+#ifndef __linux__
     uint8_t surface_a[256], surface_b[256];
+#endif
     memset(surface_a, 0x11, sizeof(surface_a));
     memset(surface_b, 0x22, sizeof(surface_b));
 

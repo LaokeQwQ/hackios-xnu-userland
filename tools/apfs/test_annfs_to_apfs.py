@@ -12,6 +12,7 @@ usage: test_annfs_to_apfs.py [-k]
 import os
 import random
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -20,6 +21,7 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import test_annfs                                               # noqa: E402
+import apfs                                                     # noqa: E402
 
 SCRIPT = os.path.join(HERE, 'annfs-to-apfs.py')
 MIB = 1 << 20
@@ -94,10 +96,20 @@ def convert(work, nvram):
 def new_install(work):
     d = phone(work, True)
     part = os.path.join(d, 'by-name', 'darwin_var')
-    res = run(work, d, '--format')
+    bin_dir = os.path.join(work, 'bin')
+    env = dict(os.environ, FAKE_PHONE=d, PATH=bin_dir + os.pathsep + os.environ['PATH'])
+    res = subprocess.run([sys.executable, SCRIPT, '--serial', 'fake', '--backup-dir', os.path.join(work, 'backup'),
+                          '--format'], env=env, preexec_fn=lambda: os.umask(0o077), capture_output=True, text=True)
     if res.returncode != 0:
         return ['annfs-to-apfs --format: ' + (res.stderr or res.stdout).strip()[-800:]]
     problems = [] if container_blocks(part) == PART // 4096 else ['container of %s blocks' % container_blocks(part)]
+    c = apfs.Container(part)
+    try:
+        mode = stat.S_IMODE(c.volumes()[0].inode(apfs.ROOT_DIR_INO_NUM).mode)
+    finally:
+        c.close()
+    if mode != 0o755:
+        problems.append('root inode mode 0%o, want 0755 under umask 077' % mode)
     again = run(work, d)
     if again.returncode != 0 or 'APFS already' not in again.stdout:
         problems.append('a second run does not leave the APFS partition alone: ' + again.stdout + again.stderr)

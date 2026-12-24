@@ -560,8 +560,14 @@ translate_body(struct air_ctx *c)
                   (phi && phi->kind == AIR_VAL_PTR && phi->ptr.class == AIR_PTR_TEXTURE);
                bool from_is_tex = choosable_texture(from) ||
                   (from && from->kind == AIR_VAL_PTR && from->ptr.class == AIR_PTR_TEXTURE && from->ptr.is_null);
+               bool phi_is_samp = choosable_sampler(phi) ||
+                  (phi && phi->kind == AIR_VAL_PTR && phi->ptr.class == AIR_PTR_SAMPLER);
+               bool from_is_samp = choosable_sampler(from) ||
+                  (from && from->kind == AIR_VAL_PTR && from->ptr.class == AIR_PTR_SAMPLER && from->ptr.is_null);
                if (phi_is_tex && from_is_tex) {
                   val = texture_slot(c, &from->ptr);   /* resolve_texture_phi */
+               } else if (phi_is_samp && from_is_samp) {
+                  val = sampler_slot(c, &from->ptr);   /* resolve_sampler_phi */
                } else {
                   if (!phi || !from || from->kind != AIR_VAL_PTR ||
                       !same_resource(&phi->ptr, &from->ptr))

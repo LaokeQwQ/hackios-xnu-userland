@@ -243,6 +243,9 @@ static struct device devices[] = {
 static AudioServerPlugInHostRef host;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static int sink = -1;                   /* /dev/annibale-audio */
+/* Only change sink between sessions. The RT callback can request a reopen,
+ * but never closes a descriptor or replays an uncertain audio write. */
+static unsigned int speaker_fault, speaker_unconfigured;
 static Float64 ticks_per_frame;
 static UInt64 written, refused;         /* frames since the speaker's I/O started */
 static Boolean inactive[OBJECT_LAST + 1];       /* streams the HAL has switched off */
@@ -281,6 +284,20 @@ db_to_scalar(Float32 db)
 	return scalar < 0 ? 0 : scalar > 1 ? 1 : scalar;
 }
 
+static void
+speaker_failure(int error)
+{
+	switch (error) {
+	case EBADF:
+	case EIO:
+	case ENXIO:
+	case ENODEV:
+	case EPIPE:
+		__atomic_store_n(&speaker_fault, 1u, __ATOMIC_RELEASE);
+		break;
+	}
+}
+
 /* The volume, to the kernel. With the lock held. */
 static void
 volume_to_kernel(void)
@@ -290,12 +307,61 @@ volume_to_kernel(void)
 		(speaker_muted != 0 || volume <= 0) ? 1u : 0u
 	};
 
-	if (sink < 0 || ioctl(sink, ANNIBALE_AUDIO_SET_VOLUME, &v) < 0) {
+	if (sink < 0) {
+		return; /* Keep the requested volume until the next start. */
+	}
+	int rc;
+	do {
+		rc = ioctl(sink, ANNIBALE_AUDIO_SET_VOLUME, &v);
+	} while (rc < 0 && errno == EINTR);
+	__atomic_store_n(&speaker_unconfigured, rc < 0, __ATOMIC_RELEASE);
+	if (rc < 0) {
+		speaker_failure(errno);
 		say("annibale: audio: the volume %.3f could not be given to the kernel (%s)\n", volume, strerror(errno));
 		return;
 	}
 	say("annibale: audio: the volume is %.3f: %s%.1f dB under the loudest\n", volume, v.muted ? "silence, " : "",
 	    v.below / 8.0);
+}
+
+/* Only at initialization or the first StartIO after the last StopIO, with
+ * lock held. A late devfs node must not require restarting the HAL. */
+static void
+speaker_prepare(void)
+{
+	if (__atomic_exchange_n(&speaker_fault, 0u, __ATOMIC_ACQ_REL) && sink >= 0) {
+		close(sink);
+		sink = -1;
+	}
+	if (sink < 0) {
+		sink = open(ANNIBALE_AUDIO_DEVICE, O_RDWR);
+		if (sink < 0) {
+			sink = open(ANNIBALE_AUDIO_DEVICE, O_WRONLY);
+		}
+		if (sink < 0) {
+			say("annibale: audio: cannot open %s (%s)\n", ANNIBALE_AUDIO_DEVICE, strerror(errno));
+			return;
+		}
+		say("annibale: audio: speaker open\n");
+		volume_to_kernel();
+	} else if (__atomic_load_n(&speaker_unconfigured, __ATOMIC_ACQUIRE)) {
+		volume_to_kernel();
+	}
+}
+
+/* Do not send unattenuated samples if the requested gain or mute wasn't
+ * applied. A failed write may already have consumed part of this block. */
+static ssize_t
+speaker_write(const void *buffer, size_t wanted)
+{
+	if (sink < 0 || __atomic_load_n(&speaker_unconfigured, __ATOMIC_ACQUIRE)) {
+		return -1;
+	}
+	ssize_t bytes = write(sink, buffer, wanted);
+	if (bytes < 0) {
+		speaker_failure(errno);
+	}
+	return bytes;
 }
 
 /* The device with this object number, or the one this stream belongs to; NULL = neither. */
@@ -362,16 +428,9 @@ initialize(__unused AudioServerPlugInDriverRef driver, AudioServerPlugInHostRef 
 	host = the_host;
 	mach_timebase_info(&timebase);
 	ticks_per_frame = 1e9 * timebase.denom / timebase.numer / ANNIBALE_AUDIO_RATE;
-	sink = open(ANNIBALE_AUDIO_DEVICE, O_RDWR);
-	if (sink < 0) {
-		sink = open(ANNIBALE_AUDIO_DEVICE, O_WRONLY);
-	}
-	say("annibale: audio: the speaker is with the HAL (%s: %s)\n", ANNIBALE_AUDIO_DEVICE, sink < 0 ? strerror(errno) : "open");
-	if (sink >= 0) {
-		pthread_mutex_lock(&lock);
-		volume_to_kernel();
-		pthread_mutex_unlock(&lock);
-	}
+	pthread_mutex_lock(&lock);
+	speaker_prepare();
+	pthread_mutex_unlock(&lock);
 	actuator_initialize();
 	codec_initialize();
 	return 0;
@@ -835,6 +894,9 @@ set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 			return kAudioHardwareBadPropertySizeError;
 		}
 		wanted = *(const Float32 *)data;
+		if (!isfinite(wanted)) {
+			return kAudioHardwareIllegalOperationError;
+		}
 		wanted = (address->mSelector == kAudioLevelControlPropertyDecibelValue ||
 		    address->mSelector == kAudioDevicePropertyVolumeDecibels) ? db_to_scalar(wanted) :
 		    wanted < 0 ? 0 : wanted > 1 ? 1 : wanted;
@@ -912,6 +974,7 @@ start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unu
 		d->periods = 0;
 		d->seed++;
 		if (d->object == OBJECT_SPEAKER) {
+			speaker_prepare();
 			written = refused = 0;
 			say("annibale: audio: playing\n");
 		}
@@ -1009,7 +1072,7 @@ do_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObject
 	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == d->output) {
 		/* Report incomplete writes to the HAL without retrying on its real-time thread. */
 		size_t wanted = (size_t)frames * ANNIBALE_AUDIO_FRAME;
-		ssize_t bytes = sink < 0 ? -1 : write(sink, buffer, wanted);
+		ssize_t bytes = speaker_write(buffer, wanted);
 
 		written += frames;
 		if (bytes < 0 || (size_t)bytes != wanted) {

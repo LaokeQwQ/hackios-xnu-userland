@@ -551,6 +551,35 @@ texture_make(struct rwa_device *device, const struct rwa_texture_shape *shape,
       bind |= PIPE_BIND_RENDER_TARGET;
    }
 
+   /* MTLTextureUsageUnknown (usage == 0) asks for whatever capabilities the format
+    * supports rather than requiring image stores or render-target writes. Probe and
+    * drop unsupported optional bindings so formats such as A8Unorm and 16-bit
+    * >2-channel colour formats (which freedreno declines for PIPE_BIND_SHADER_IMAGE)
+    * still allocate and render or sample cleanly. */
+   if (shape->usage == 0 && !depth_stencil && !compressed &&
+       !device->screen->is_format_supported(device->screen, storage_format, target,
+                                            query_samples, query_samples, bind)) {
+      unsigned base = bind & PIPE_BIND_SAMPLER_VIEW;
+      unsigned try_rt = base | (bind & PIPE_BIND_RENDER_TARGET);
+      unsigned try_img = base | (bind & PIPE_BIND_SHADER_IMAGE);
+
+      if ((bind & PIPE_BIND_RENDER_TARGET) &&
+          device->screen->is_format_supported(device->screen, storage_format, target,
+                                              query_samples, query_samples, try_rt)) {
+         bind = try_rt;
+         write = false;
+      } else if ((bind & PIPE_BIND_SHADER_IMAGE) &&
+                 device->screen->is_format_supported(device->screen, storage_format, target,
+                                                     query_samples, query_samples, try_img)) {
+         bind = try_img;
+      } else if (base &&
+                 device->screen->is_format_supported(device->screen, storage_format, target,
+                                                     query_samples, query_samples, base)) {
+         bind = base;
+         write = false;
+      }
+   }
+
    /* Metal creates a depth/stencil texture whatever its usage says (the same usage matrix:
     * Stencil8 with 0x15 is a texture on an Apple GPU, on the release driver and under the
     * validation layer alike). This GPU cannot always back the whole combination -- the

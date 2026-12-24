@@ -43,15 +43,17 @@ _Static_assert(sizeof(struct wire_state) == 48, "environment ioctl ABI");
 static struct wire_state wire;
 static struct annibale_environment_snapshot_v2 wire2;
 static int ioctl_error, legacy_read, sys_lux = -1, sys_prox = -1;
-static unsigned preads, sysctls;
+static unsigned preads, sysctls, prox_modes, touch_modes;
+static uint32_t told_prox_mode, told_touch_mode;
 
 static int fixture_open(const char *path, int flags, ...) {
-    assert(strcmp(path, ANNIBALE_SENSORS_DEVICE) == 0);
     assert((flags & O_ACCMODE) == O_RDONLY);
+    if (strcmp(path, ANNIBALE_TOUCH_DEVICE) == 0) return 9;
+    assert(strcmp(path, ANNIBALE_SENSORS_DEVICE) == 0);
     return 8;
 }
 static int fixture_ioctl(int fd, unsigned long op, ...) {
-    assert(fd == 8);
+    assert(fd == (op == ANNIBALE_TOUCH_SET_MODE ? 9 : 8));
     if (ioctl_error) {
         errno = ioctl_error;
         return -1;
@@ -61,6 +63,12 @@ static int fixture_ioctl(int fd, unsigned long op, ...) {
     if (op == ANNIBALE_SENSORS_GET_ENVIRONMENT_V2) {
         memcpy(&wire2.front, &wire, sizeof(wire));
         memcpy(va_arg(args, void *), &wire2, sizeof(wire2));
+    } else if (op == ANNIBALE_SENSORS_PROX_MODE) {
+        told_prox_mode = *va_arg(args, uint32_t *);
+        prox_modes++;
+    } else if (op == ANNIBALE_TOUCH_SET_MODE) {
+        told_touch_mode = *va_arg(args, uint32_t *);
+        touch_modes++;
     } else {
         assert(op == ANNIBALE_SENSORS_GET_ENVIRONMENT_V1);
         memcpy(va_arg(args, void *), &wire, sizeof(wire));
@@ -254,6 +262,24 @@ static void set_prox_mode(int mode) {
     CFRelease(number);
 }
 
+static void set_touch_mode(int mode) {
+    CFNumberRef number = CFNumberCreate(NULL, kCFNumberIntType, &mode);
+    assert(number && proximity.callbacks->setProperty(proximity.target, proximity.refcon, proximity.service,
+        CFSTR("TouchDetectionMode"), number));
+    CFRelease(number);
+}
+
+/* The kernel hears each change once, and the reader judges a touch by the same number. */
+static void test_touch_mode(void) {
+    set_touch_mode(0x1);
+    assert(touch_modes == 1 && told_touch_mode == 0x1);
+    set_touch_mode(0x1fe);
+    set_touch_mode(0x1fe);
+    assert(touch_modes == 2 && told_touch_mode == 0x1fe && (touch_mode & 0xff) == ANNIBALE_TOUCH_MODE_TAP);
+    set_touch_mode(0xff);
+    assert(touch_modes == 3 && told_touch_mode == 0xff);
+}
+
 static void test_mode(void) {
     wire.prox_time = 301;
     wire.sample.prox_near = 0;
@@ -266,13 +292,16 @@ static void test_mode(void) {
     assert(proximity.deliveries == 2 && proximity.last.value == PROXIMITY_MASK_NEAR);
 
     set_prox_mode(0);
+    assert(prox_modes == 1 && told_prox_mode == 0);     /* the kernel lets the sensor rest */
     wire.prox_time = 303;
     wire.sample.prox_near = 0;
     poll();
     assert(proximity.deliveries == 2);
     assert(!copy(&proximity, HID_EVENT_TYPE_PROXIMITY));
 
+    set_prox_mode(0);
     set_prox_mode(2);
+    assert(prox_modes == 2 && told_prox_mode == 2);
     poll();
     assert(proximity.deliveries == 3 && proximity.last.at == 303 && proximity.last.value == 0);
     check_value(&proximity, HID_EVENT_TYPE_PROXIMITY, 303, 0);
@@ -320,6 +349,8 @@ int main(int argc, char **argv) {
         test_snapshot();
     } else if (strcmp(argv[1], "mode") == 0) {
         test_mode();
+    } else if (strcmp(argv[1], "touch") == 0) {
+        test_touch_mode();
     } else if (strcmp(argv[1], "edges") == 0) {
         test_edges();
     } else {
@@ -340,6 +371,6 @@ with tempfile.TemporaryDirectory(prefix="input26-environment-") as tmp:
                     "-Wl,-undefined,dynamic_lookup", "-framework", "CoreFoundation", "-framework",
                     "IOKit", str(SOURCE / "input26_motion_fusion.c"), str(source),
                     "-o", str(binary)], check=True)
-    for scenario in ("snapshot", "legacy", "mode", "edges"):
+    for scenario in ("snapshot", "legacy", "mode", "touch", "edges"):
         subprocess.run([str(binary), scenario], check=True, timeout=15)
 print("PASS: per-service environment dispatch, timestamps, invalidation and legacy input")
