@@ -49,6 +49,52 @@ resolve_texture_phi(struct air_ctx *c, const struct air_inst *in, const bool *re
    return true;
 }
 
+/* A phi of samplers (choosable_sampler): carry the dynamic sampler slot in a
+ * register so tex_handle receives an AIR_VAL_PTR and emits nir_tex_src_sampler_offset. */
+static bool
+resolve_sampler_phi(struct air_ctx *c, const struct air_inst *in, const bool *reachable)
+{
+   struct air_val *first = NULL;
+   struct air_val *null_samp = NULL;
+   bool differ = false, loop_carried = false;
+   for (unsigned k = 0; k < in->num_operands; k++) {
+      if (!in->targets[k] || !reachable[in->targets[k]->index])
+         continue;
+      struct hash_entry *e = _mesa_hash_table_search(c->values, in->operands[k]);
+      if (!e) {
+         loop_carried = true;
+         continue;
+      }
+      struct air_val *v = e->data;
+      if (v && v->kind == AIR_VAL_PTR && v->ptr.class == AIR_PTR_SAMPLER && v->ptr.is_null) {
+         null_samp = v;
+         continue;
+      }
+      if (!choosable_sampler(v))
+         return false;
+      if (!first)
+         first = v;
+      else
+         differ |= !same_ptr(&first->ptr, &v->ptr);
+   }
+   if (!first)
+      first = null_samp;
+   if (!first)
+      return false;
+   if (!differ && !loop_carried) {
+      air_set(c, &in->base, first);
+      return true;
+   }
+   nir_builder entry = nir_builder_at(nir_before_impl(c->b.impl));
+   nir_def *reg = nir_decl_reg(&entry, 1, 32, 0);
+   struct air_ptr p = first->ptr;
+   p.binding = 0;
+   p.offset = nir_load_reg(&c->b, reg);
+   _mesa_hash_table_insert(c->phi_regs, in, reg);
+   air_set(c, &in->base, air_val_ptr(c, p));
+   return true;
+}
+
 struct air_ptr_phi_reg {
    nir_def *reg;
    nir_def *idx_reg;
@@ -275,7 +321,8 @@ resolve_guarded_shared_phi(struct air_ctx *c, const struct air_inst *phi)
 static bool
 resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *reachable)
 {
-   if (resolve_guarded_shared_phi(c, in) || resolve_texture_phi(c, in, reachable))
+   if (resolve_guarded_shared_phi(c, in) || resolve_texture_phi(c, in, reachable) ||
+       resolve_sampler_phi(c, in, reachable))
       return true;
 
    struct air_val *first = NULL;

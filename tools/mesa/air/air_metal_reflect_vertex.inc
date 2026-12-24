@@ -81,7 +81,8 @@ quad_vertex_shader(const struct nir_shader_compiler_options *options, unsigned n
    return b.shader;
 }
 
-/* MTLPrimitiveType in Gallium's terms. The names are Metal's own enumeration. */
+/* MTLPrimitiveType in Gallium's terms: public 0..4 plus the two private GL SPI
+ * values emitted by AppleMetalGLRenderer (5 = GL_LINE_LOOP, 6 = GL_TRIANGLE_FAN). */
 static bool
 mesa_prim_from_metal(unsigned p, enum mesa_prim *out, char *why, size_t why_size)
 {
@@ -91,8 +92,10 @@ mesa_prim_from_metal(unsigned p, enum mesa_prim *out, char *why, size_t why_size
    case 2: *out = MESA_PRIM_LINE_STRIP;     return true;
    case 3: *out = MESA_PRIM_TRIANGLES;      return true;
    case 4: *out = MESA_PRIM_TRIANGLE_STRIP; return true;
+   case 5: *out = MESA_PRIM_LINE_LOOP;      return true;
+   case 6: *out = MESA_PRIM_TRIANGLE_FAN;   return true;
    default:
-      say(why, why_size, "primitive type %u is not one of MTLPrimitiveType's five", p);
+      say(why, why_size, "primitive type %u is not a supported MTLPrimitiveType (0..6)", p);
       return false;
    }
 }
