@@ -302,6 +302,28 @@ USAGE_NOTIFICATIONS = {
 }
 
 
+# Keep only notifications declared by this particular daemon in 23G90.
+# These are subscriptions, never synthetic events or forced job launches.
+FIRST_UNLOCK = 'com.apple.mobile.keybagd.first_unlock'
+SCREEN_NOTIFICATIONS = {
+    'com.apple.ScreenTimeAgent': {FIRST_UNLOCK},
+    'com.apple.UsageTrackingAgent': USAGE_NOTIFICATIONS,
+    'com.apple.dmd': {FIRST_UNLOCK, 'SignificantTimeChangeNotification',
+                      'com.apple.dmd.budget.didChange'},
+}
+SCREEN_DISTRIBUTED = {
+    'com.apple.UsageTrackingAgent': {
+        'com.apple.UsageTrackingAgent.distributed-notification.duet-sync-coordinator-did-idle':
+            {'Name': '_DKSync2CoordinatorDidIdleNotification'},
+    },
+    'com.apple.dmd': {
+        'com.apple.LaunchServices.applicationRegistered': {'Name': 'com.apple.LaunchServices.applicationRegistered'},
+        'com.apple.framework.ctcategories.categoriesdidchange':
+            {'Name': 'com.apple.framework.ctcategories.categoriesdidchange'},
+    },
+}
+
+
 def usb_host_event(job):
     # Fail closed on a different build's resource match. Never invent a USBHost resource.
     topic = 'com.apple.iokit.matching'
@@ -322,12 +344,12 @@ def screen_time_triggers(label, events):
         topic = 'com.apple.bg.system.task'
         tasks = events.get(topic)
         if not isinstance(tasks, dict):
-            return {}
+            tasks = {}
         selected = {name: task for name, task in tasks.items()
                     if name in SCREEN_TIME_MIGRATIONS[label] and isinstance(task, dict)
                     and task.get('PostInstall') is True and task.get('RequiresBuddyComplete') is True}
         if selected:
-            return {topic: selected}
+            retained[topic] = selected
     elif label in SCREEN_TIME_SUBSCRIPTIONS:
         topic = 'com.apple.ManagedSettings.effective-settings.changed'
         name, group = SCREEN_TIME_SUBSCRIPTIONS[label]
@@ -337,12 +359,15 @@ def screen_time_triggers(label, events):
         if isinstance(groups, list) and group in groups:
             # dmd handles account, screenTime and shield in the same native subscription.
             retained[topic] = {name: declaration}
-    if label == 'com.apple.UsageTrackingAgent':
-        topic = 'com.apple.notifyd.matching'
+    for topic, allowed in (
+        ('com.apple.notifyd.matching',
+         {name: {'Notification': name} for name in SCREEN_NOTIFICATIONS.get(label, ())}),
+        ('com.apple.distnoted.matching', SCREEN_DISTRIBUTED.get(label, {})),
+    ):
         notifications = events.get(topic)
         if isinstance(notifications, dict):
             selected = {name: item for name, item in notifications.items()
-                        if name in USAGE_NOTIFICATIONS and item == {'Notification': name}}
+                        if name in allowed and item == allowed[name]}
             if selected:
                 retained[topic] = selected
     return retained

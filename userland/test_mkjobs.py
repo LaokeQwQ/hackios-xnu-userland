@@ -383,6 +383,18 @@ class JobGenerationTest(unittest.TestCase):
                                  for name in (app, 'SignificantTimeChangeNotification',
                                               usage + '.registration.now-playing',
                                               usage + '.registration.video', usage + '.registration.web-domain')}
+        # The stock agent sees the first unlock, while dmd additionally
+        # listens for installed applications and policy budget changes.
+        first_unlock = 'com.apple.mobile.keybagd.first_unlock'
+        distributed = 'com.apple.distnoted.matching'
+        registered = 'com.apple.LaunchServices.applicationRegistered'
+        category = 'com.apple.framework.ctcategories.categoriesdidchange'
+        idle = usage + '.distributed-notification.duet-sync-coordinator-did-idle'
+        native[screen][notify] = {first_unlock: {'Notification': first_unlock}}
+        native[dmd][notify] = {n: {'Notification': n} for n in
+                               (first_unlock, 'SignificantTimeChangeNotification', dmd + '.budget.didChange')}
+        native[dmd][distributed] = {n: {'Name': n} for n in (registered, category)}
+        native[usage][distributed] = {idle: {'Name': '_DKSync2CoordinatorDidIdleNotification'}}
         # Give every job all the entries. Neither a familiar topic nor the right event
         # name on the wrong job should opt in other tasks, listeners or wake-ups.
         common = {'com.apple.xpc.activity': {'com.example.activity': {'Interval': 3600}}}
@@ -390,7 +402,10 @@ class JobGenerationTest(unittest.TestCase):
         events[tasks] = {**native[screen][tasks], **native[managed][tasks], 'unrelated': install}
         events[changes] = {**native[usage][changes], **native[dmd][changes],
                            'unrelated': {'SettingsGroups': ['screenTime']}}
-        events[notify] = {**native[usage][notify], 'unrelated': {'Notification': 'unrelated'}}
+        events[notify] = {**native[usage][notify], **native[dmd][notify],
+                          'unrelated': {'Notification': 'unrelated'}}
+        events[distributed] = {**native[dmd][distributed], **native[usage][distributed],
+                               'unrelated': {'Name': 'unrelated'}}
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / 'ios'
@@ -430,8 +445,28 @@ class JobGenerationTest(unittest.TestCase):
             events[tasks][system_migration] = dict(install, PostInstall=False)
             events[changes][activity_change] = {'SettingsGroups': ['unrelated']}
             events[changes][policy_change] = {'SettingsGroups': ['account']}
-            events[notify] = {app: {'Notification': 'unrelated'}, 'unrelated': {'Notification': app}}
+            events[notify] = {app: {'Notification': 'unrelated'}, 'unrelated': {'Notification': app},
+                              first_unlock: {'Notification': first_unlock, 'Unexpected': True}}
+            events[distributed] = {registered: {'Name': 'unrelated'}, category: {},
+                                   idle: {'Name': '_DKSync2CoordinatorDidIdleNotification', 'Object': '*'}}
             for job in generate('changed', '1').values():
+                self.assertEqual(job['LaunchEvents'], common)
+            # A subscription alone must not create a missing migration.
+            events[notify] = {first_unlock: {'Notification': first_unlock}}
+            events[distributed] = {registered: {'Name': registered}}
+            minimal = generate('minimal', '1')
+            self.assertEqual(minimal[screen]['LaunchEvents'], {**common, notify: events[notify]})
+            self.assertEqual(minimal[dmd]['LaunchEvents'],
+                             {**common, notify: events[notify], distributed: events[distributed]})
+            self.assertEqual(minimal[usage]['LaunchEvents'], common)
+            # Independent notifications must not rely on a migration dictionary.
+            events.pop(tasks)
+            no_tasks = generate('no-tasks', '1')
+            self.assertEqual(no_tasks[screen]['LaunchEvents'], minimal[screen]['LaunchEvents'])
+            self.assertEqual(no_tasks[managed]['LaunchEvents'], common)
+            events[notify] = [first_unlock]
+            events[distributed] = registered
+            for job in generate('wrong-types', '1').values():
                 self.assertEqual(job['LaunchEvents'], common)
             self.assertNotIn(dmd, generate('denied', '1', allow=''))
 
