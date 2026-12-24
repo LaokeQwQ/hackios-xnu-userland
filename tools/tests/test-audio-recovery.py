@@ -38,7 +38,7 @@ static unsigned speaker_muted, receiver_muted;
 static float receiver_volume = 0.25f;
 static unsigned route_controls;
 static uint32_t chosen_route;
-static int route_error;
+static int route_error, forever_interrupted;
 static int sink = -1;
 static int present, opens, closes, writes, controls, gain_error, write_error;
 static struct annibale_audio_volume saved;
@@ -56,6 +56,11 @@ static int fake_close(int fd) {
 }
 static int fake_ioctl(int fd, int op, const void *data) {
     assert(fd == 20 + opens);
+    if (forever_interrupted) {
+        assert(++forever_interrupted <= 3);
+        errno = EINTR;
+        return -1;
+    }
     if (op == ANNIBALE_AUDIO_SET_ROUTE) {
         const struct annibale_audio_route *r = data;
         route_controls++;
@@ -143,6 +148,27 @@ int main(void) {
     assert(speaker_write(RCV, pcm, 4) == 4 && !saved.muted && saved.below == 288);
     before = writes;
     assert(speaker_write(47, pcm, 4) == -1 && writes == before);
+    /* A transient gain error must not leave a running stream permanently silent. */
+    gain_error = EBUSY;
+    receiver_muted = 1;
+    volume_to_kernel();
+    assert(speaker_write(RCV, pcm, 4) == -1 && writes == before);
+    assert(speaker_write(RCV, pcm, 4) == 4 && writes == before + 1 && saved.muted);
+    ++before;
+    /* Permanent errors cannot be "repaired" by writing the unconfigured PCM. */
+    gain_error = EINVAL;
+    volume_to_kernel();
+    int n = controls;
+    for (unsigned i = 0; i < 16; i++) {
+        assert(speaker_write(RCV, pcm, 4) == -1 && writes == before && controls == n);
+    }
+    forever_interrupted = 1;
+    volume_to_kernel();
+    assert(forever_interrupted == 3 && speaker_unconfigured);
+    forever_interrupted = 1;
+    assert(speaker_write(SPK, pcm, 4) == -1 && writes == before && forever_interrupted == 3);
+    forever_interrupted = 0;
+    assert(speaker_write(SPK, pcm, 4) == 4 && writes == before + 1 && saved.muted);
     return 0;
 }
 """

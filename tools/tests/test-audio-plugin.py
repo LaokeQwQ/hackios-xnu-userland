@@ -444,7 +444,14 @@ int main(int argc, char **argv) {
         u = 0;
         assert((*plugin)->SetPropertyData(plugin, OBJECT_RECEIVER, 1, &mute_out, 0, NULL, sizeof(u), &u) == 0);
         assert(receiver_muted == 0);
-        assert(output() == 0);
+        /* An inactive property must neither reconfigure nor break a live call. */
+        unsigned active_controls = ioctl_vol_calls;
+        volume_error = EIO;
+        u = 1;
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_SPEAKER, 1, &mute_out, 0, NULL, sizeof(u), &u) == 0);
+        assert(ioctl_vol_calls == active_controls && !last_vol_muted && !speaker_unconfigured);
+        volume_error = 0;
+        assert(output() == 0 && last_vol_muted);
         assert(ioctl_route_calls == 2 && last_route == ANNIBALE_AUDIO_ROUTE_SPEAKER);
         stop(OBJECT_RECEIVER);
     } else return 2;

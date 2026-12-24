@@ -859,7 +859,9 @@ set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 		} else {
 			volume = wanted;
 		}
-		volume_to_kernel();
+		if (output_route == (receiver_volume_set ? ANNIBALE_AUDIO_ROUTE_RECEIVER : ANNIBALE_AUDIO_ROUTE_SPEAKER)) {
+			volume_to_kernel();
+		}
 		pthread_mutex_unlock(&output_lock);
 		pthread_mutex_unlock(&lock);
 		if (host != NULL) {
@@ -888,7 +890,9 @@ set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 		} else {
 			speaker_muted = *(const UInt32 *)data != 0 ? 1u : 0u;
 		}
-		volume_to_kernel();
+		if (output_route == (object == OBJECT_RECEIVER ? ANNIBALE_AUDIO_ROUTE_RECEIVER : ANNIBALE_AUDIO_ROUTE_SPEAKER)) {
+			volume_to_kernel();
+		}
 		pthread_mutex_unlock(&output_lock);
 		pthread_mutex_unlock(&lock);
 		if (host != NULL) {

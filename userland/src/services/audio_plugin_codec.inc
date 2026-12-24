@@ -199,7 +199,9 @@ codec_open(void)
 {
 	const char *dev_path = "/dev/annibale-mic";
 	mic = open(dev_path, O_RDONLY | O_NONBLOCK);
-	if (mic < 0) {
+	/* Only a missing legacy device may use the compatibility node. Never
+	 * reinterpret an access denial or DSP error as a different input. */
+	if (mic < 0 && errno == ENOENT) {
 		dev_path = ANNIBALE_AUDIO_DEVICE;
 		mic = open(dev_path, O_RDONLY | O_NONBLOCK);
 	}
@@ -230,10 +232,20 @@ codec_read(int16_t *samples, UInt32 frames)
 	ssize_t got;
 	UInt32 have;
 
-	pthread_mutex_lock(&lock);
+	if (!frames) {
+		return;
+	}
+	/* A control callback may be opening or closing a device. Do not wait
+	 * for it, and keep descriptor use and counters in the same session. */
+	if (pthread_mutex_trylock(&lock) != 0) {
+		memset(samples, 0, (size_t)frames * CODEC_CHANNELS * sizeof(*samples));
+		return;
+	}
 	fd = mic;
-	got = fd >= 0 ? read(fd, samples, (size_t)frames * 2) : -1;
-	pthread_mutex_unlock(&lock);
+	got = fd >= 0 ? read(fd, samples, (size_t)frames * sizeof(*samples)) : -1;
+	if (fd >= 0 && got < 0 && errno == EINTR) {
+		got = read(fd, samples, (size_t)frames * sizeof(*samples));
+	}
 	have = got > 0 ? (UInt32)got / 2 : 0;
 
 	if (have > 0 && mic_heard == 0) {
@@ -249,6 +261,9 @@ codec_read(int16_t *samples, UInt32 frames)
 		memset(samples + have, 0, (size_t)(frames - have) * 2);
 		mic_short += mic_heard > 0;
 	}
+	mic_frames += frames;
+	mic_heard += have;
+	pthread_mutex_unlock(&lock);
 	for (UInt32 i = frames; i-- > 0;) {
 		int16_t sample = samples[i];
 
@@ -256,6 +271,4 @@ codec_read(int16_t *samples, UInt32 frames)
 			samples[(size_t)i * CODEC_CHANNELS + c] = sample;
 		}
 	}
-	mic_frames += frames;
-	mic_heard += have;
 }

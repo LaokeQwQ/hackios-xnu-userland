@@ -3,6 +3,8 @@
  * operations below hold output_lock, including the final PCM submission. */
 static unsigned int speaker_fault, speaker_unconfigured;
 static uint32_t output_route = UINT32_MAX;
+static unsigned gain_wait;
+static bool gain_retry;
 
 static void
 speaker_failure(int error)
@@ -30,14 +32,20 @@ volume_to_kernel(void)
 		(uint32_t)lround(-scalar_to_db(wanted) * 8),
 		((receiver ? receiver_muted : speaker_muted) || wanted <= 0) ? 1u : 0u
 	};
-	int rc;
-	do {
+	int rc = ioctl(sink, ANNIBALE_AUDIO_SET_VOLUME, &v);
+	if (rc < 0 && errno == EINTR) {
 		rc = ioctl(sink, ANNIBALE_AUDIO_SET_VOLUME, &v);
-	} while (rc < 0 && errno == EINTR);
+	}
+	int error = rc < 0 ? errno : 0;
 	speaker_unconfigured = rc < 0;
+	bool retrying = gain_retry;
+	gain_retry = error == EAGAIN || error == EBUSY || error == EINTR;
+	gain_wait = gain_retry ? (retrying ? 7u : 1u) : 0;
 	if (rc < 0) {
-		speaker_failure(errno);
-		say("annibale: audio: could not set output gain (%s)\n", strerror(errno));
+		speaker_failure(error);
+		if (!retrying || !gain_retry) {
+			say("annibale: audio: could not set output gain (%s)\n", strerror(error));
+		}
 	}
 }
 
@@ -51,10 +59,11 @@ output_route_to_kernel(uint32_t route)
 	}
 	if (route != output_route) {
 		struct annibale_audio_route r = { route };
-		int rc;
-		do {
+		gain_retry = false;
+		int rc = ioctl(sink, ANNIBALE_AUDIO_SET_ROUTE, &r);
+		if (rc < 0 && errno == EINTR) {
 			rc = ioctl(sink, ANNIBALE_AUDIO_SET_ROUTE, &r);
-		} while (rc < 0 && errno == EINTR);
+		}
 		if (rc < 0) {
 			speaker_failure(errno);
 			output_route = UINT32_MAX;
@@ -63,6 +72,15 @@ output_route_to_kernel(uint32_t route)
 		}
 		output_route = route;
 		volume_to_kernel();
+	} else if (speaker_unconfigured && gain_retry) {
+		/* A transient gain failure used to mute a live stream until StopIO.
+		 * Leave a gap and back off to one attempt per eight new blocks.
+		 * Retry control only, never the old samples or an unmuted default. */
+		if (gain_wait) {
+			--gain_wait;
+		} else {
+			volume_to_kernel();
+		}
 	}
 	return !speaker_unconfigured;
 }
