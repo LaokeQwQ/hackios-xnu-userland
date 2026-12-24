@@ -23,8 +23,9 @@ command -v llvm-config >/dev/null || { echo "Add LLVM's bin directory to PATH" >
 actual=$(shasum -a 256 "$archive")
 [ "${actual%% *}" = "$SHA" ] || { echo "Incorrect Mesa source archive: $archive" >&2; exit 1; }
 
+export LC_ALL=C
 patches=("$ROOT/tools/mesa/air-frontend.patch" "$ROOT/tools/mesa/rebase-26/"*"-nir-"*.patch "$ROOT/tools/mesa/rebase-26/0036-window-space-position.patch")
-stamp=$(cat "$0" "${patches[@]}" | shasum -a 256 | cut -c1-16)
+stamp=$(python3 "$ROOT/tools/mesa/tests/air_replay_inputs.py")
 src="$B/mesa-$VERSION-$stamp"
 if [ ! -d "$src" ]; then
     staging=$(mktemp -d "$B/prepare.XXXXXX")
@@ -56,6 +57,12 @@ executable('air_metal_test', '../compiler/air/air_metal_test.c',
   link_with : [libannibaleair], build_by_default : false)
 MESON
     mv "$tree" "$src"
+fi
+# Two identical checkouts have identical keys but their source links differ.
+if ! [ "$src/src/compiler/air" -ef "$ROOT/tools/mesa/air" ] ||
+   ! [ "$src/src/gallium/air_vertex.c" -ef "$ROOT/tools/air/air_vertex.c" ]; then
+    echo "Host source links refer to another checkout; use a separate AIR_HOST_DIR" >&2
+    exit 1
 fi
 build="$B/build-$stamp"
 if [ ! -f "$build/build.ninja" ]; then

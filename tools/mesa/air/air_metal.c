@@ -170,11 +170,14 @@ rwa_drm_ioctl(int fd, unsigned long request, void *arg)
 #include "air_metal_resource_private.h"
 #include "air_metal_state.inc"
 
+/* The softpipe replay has neither a freedreno link dependency nor GMEM. */
+#ifdef GALLIUM_FREEDRENO
 /* freedreno_draw.c (tools/mesa/rebase-26/0040): the next draw needs nothing of what these color buffers
  * (bit i for cbufs[i]) hold, and its batch does not read them back into GMEM. */
 void fd_cbufs_undefined(struct pipe_context *pctx, unsigned mask);
 /* ... and nothing after the last draw needs these, which its batch then does not write out of GMEM. */
 void fd_cbufs_discard(struct pipe_context *pctx, unsigned mask, bool zs);
+#endif
 
 /* A sampler is a Gallium state object and nothing more. The state it was built from is
  * not kept: a refusal about a sampler happens while it is being created, where the

@@ -25,10 +25,16 @@ class ReplayInputs(unittest.TestCase):
             f.write_bytes(b"VERSION=26.2.5\n")
         self.air = self.root / "tools/mesa/air"
         self.air.mkdir()
+        self.vertex = self.root / "tools/air/air_vertex.c"
+        self.vertex.write_bytes(b"vertex")
+        (self.air / "air_metal.c").write_bytes(b"units")
+        self.draw = self.air / "air_metal_render_draw.inc"
+        self.draw.write_bytes(b"draw")
         version, key = stamp(self.root)
         self.src = self.directory / f"mesa-{version}-{key}"
         self.build = self.directory / f"build-{key}"
         (self.src / "src/compiler").mkdir(parents=True)
+        (self.src / "src/gallium").mkdir(parents=True)
         (self.build / "src/compiler/air").mkdir(parents=True)
         (self.src / "meson.build").touch()
         (self.build / "build.ninja").touch()
@@ -68,6 +74,22 @@ class ReplayInputs(unittest.TestCase):
         self.patch.write_bytes(b"changed")
         self.assertNotEqual(stamp(self.root), before)
 
+    def test_key_covers_linked_inputs_and_paths(self):
+        before = stamp(self.root)
+        for path in (self.draw, self.vertex, self.air / "air_metal.c"):
+            with self.subTest(path=path):
+                data = path.read_bytes()
+                path.write_bytes(data + b"v2")
+                self.assertNotEqual(stamp(self.root), before)
+                path.write_bytes(data)
+                self.assertEqual(stamp(self.root), before)
+        self.draw.rename(self.air / "other.inc")
+        self.assertNotEqual(stamp(self.root), before)
+
+    def test_incomplete_source_inventory_fails(self):
+        (self.air / "air_metal.c").unlink()
+        self.assertRaises(ValueError, stamp, self.root)
+
     def test_symlinked_source_tree(self):
         try:
             (self.src / "src/compiler/air").symlink_to(self.air, target_is_directory=True)
@@ -75,7 +97,16 @@ class ReplayInputs(unittest.TestCase):
             if os.name == "nt":
                 self.skipTest("no directory symlink permission")
             raise
+        self.assertRaises(FileNotFoundError, replay_dirs, self.root)
+        linked = self.src / "src/gallium/air_vertex.c"
+        linked.write_bytes(self.vertex.read_bytes())
+        self.assertRaises(FileNotFoundError, replay_dirs, self.root)
+        linked.unlink()
+        linked.symlink_to(self.vertex)
         self.assertEqual(replay_dirs(self.root), (self.src.resolve(), self.build.resolve()))
+        self.draw.write_bytes(b"new source")
+        self.assertRaises(FileNotFoundError, replay_dirs, self.root)
+        self.draw.write_bytes(b"draw")
         self.lib.unlink()
         self.assertRaises(FileNotFoundError, replay_dirs, self.root)
         self.lib.touch()

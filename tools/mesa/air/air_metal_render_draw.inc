@@ -897,17 +897,21 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
        * time sits in fd_draw_vbo outside that function. The address decides which. */
       {
          uint64_t call_began = draw_mark(), call_took;
+#ifdef GALLIUM_FREEDRENO
          /* The pass's first draw: what MTLLoadActionDontCare attachments held is not wanted.
           * CoreAnimation's full-screen pass has an RGBA16Float one, 25 MB that every frame read back
           * into GMEM. (Not a redirected one: its scratch target was filled for this draw.) */
          unsigned undefined = device->software ? 0 : draw->discard & 0xffu & ~redirect_mask;
          if (undefined)
             fd_cbufs_undefined(pipe, undefined);
+#endif
          pipe->draw_vbo(pipe, &info, 0, NULL, &sc, 1);
+#ifdef GALLIUM_FREEDRENO
          if (undefined)
             fd_cbufs_undefined(pipe, 0);
          if ((draw->discard >> 16) != 0 && !device->software)
             fd_cbufs_discard(pipe, draw->discard >> 16 & 0xffu & ~redirect_mask, draw->discard >> 24 & 1u);
+#endif
          call_took = draw_mark() - call_began;
          if (call_took > 20000) {
             Dl_info where = { 0 };
