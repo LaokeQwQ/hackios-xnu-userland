@@ -65,6 +65,7 @@
 #include <mach/mach_time.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -180,7 +181,7 @@ enum {
 	kAudioStreamPropertyVirtualFormat = 'sfmt', kAudioStreamPropertyAvailableVirtualFormats = 'sfma',
 	kAudioStreamPropertyPhysicalFormat = 'pft ', kAudioStreamPropertyAvailablePhysicalFormats = 'pfta',
 
-	kAudioStreamTerminalTypeSpeaker = 'spkr', kAudioStreamTerminalTypeMicrophone = 'micr',
+	kAudioStreamTerminalTypeSpeaker = 'spkr', kAudioStreamTerminalTypeReceiver = 'rcvr', kAudioStreamTerminalTypeMicrophone = 'micr',
 
 	kAudioServerPlugInIOOperationReadInput = 'read', kAudioServerPlugInIOOperationWriteMix = 'rite',
 
@@ -205,7 +206,8 @@ enum {
 	OBJECT_CODEC, OBJECT_CODEC_INPUT,
 	OBJECT_SPEAKER_VOLUME,          /* the speaker output's volume control */
 	OBJECT_CODEC_SOURCE,            /* the codec input's data source control: its microphones */
-	OBJECT_LAST = OBJECT_CODEC_SOURCE
+	OBJECT_RECEIVER, OBJECT_RECEIVER_OUTPUT, OBJECT_RECEIVER_VOLUME,
+	OBJECT_LAST = OBJECT_RECEIVER_VOLUME
 };
 
 #define VOLUME_RANGE_DB         48.0    /* from the loudest the kernel allows down to the quietest step above 0 */
@@ -228,6 +230,8 @@ struct device {
 static struct device devices[] = {
 	{ .object = OBJECT_SPEAKER, .uid = CFSTR("Speaker"), .output = OBJECT_SPEAKER_OUTPUT, .input = OBJECT_SPEAKER_INPUT,
 	  .output_channels = ANNIBALE_AUDIO_CHANNELS, .input_channels = 2 },
+	{ .object = OBJECT_RECEIVER, .uid = CFSTR("Receiver"), .output = OBJECT_RECEIVER_OUTPUT,
+	  .output_channels = ANNIBALE_AUDIO_CHANNELS },
 	{ .object = OBJECT_HAWKING, .uid = CFSTR("Hawking"), .input = OBJECT_HAWKING_INPUT, .input_channels = 1 },
 	{ .object = OBJECT_ACTUATOR, .uid = CFSTR("Actuator"), .output = OBJECT_ACTUATOR_OUTPUT, .output_channels = 2 },
 	{ .object = OBJECT_CODEC, .uid = CFSTR("Codec"), .input = OBJECT_CODEC_INPUT, .input_channels = CODEC_CHANNELS },
@@ -248,6 +252,9 @@ static UInt64 written, refused;         /* frames since the speaker's I/O starte
 static Boolean inactive[OBJECT_LAST + 1];       /* streams the HAL has switched off */
 static Float32 volume = 1.0f;           /* the speaker's volume control, 0 to 1 (iOS sets it once it routes there) */
 static UInt32 speaker_muted = 0;        /* explicit mute state on OBJECT_SPEAKER */
+static Float32 receiver_volume = 1.0f;  /* the receiver output's volume control, 0 to 1 */
+static UInt32 receiver_muted = 0;       /* explicit mute state on OBJECT_RECEIVER */
+static _Atomic uint32_t output_route = 0xffffffffu; /* the route last given to the kernel, in ANNIBALE_AUDIO_ROUTE_* */
 
 static void
 say(const char *format, ...)
@@ -281,21 +288,48 @@ db_to_scalar(Float32 db)
 	return scalar < 0 ? 0 : scalar > 1 ? 1 : scalar;
 }
 
-/* The volume, to the kernel. With the lock held. */
+/* One output's volume, to the kernel. With the lock held. */
 static void
-volume_to_kernel(void)
+output_volume_to_kernel(Float32 wanted, UInt32 muted)
 {
 	struct annibale_audio_volume v = {
-		(uint32_t)lround(-scalar_to_db(volume) * 8),
-		(speaker_muted != 0 || volume <= 0) ? 1u : 0u
+		(uint32_t)lround(-scalar_to_db(wanted) * 8),
+		(muted != 0 || wanted <= 0) ? 1u : 0u
 	};
 
 	if (sink < 0 || ioctl(sink, ANNIBALE_AUDIO_SET_VOLUME, &v) < 0) {
-		say("annibale: audio: the volume %.3f could not be given to the kernel (%s)\n", volume, strerror(errno));
+		say("annibale: audio: the volume %.3f could not be given to the kernel (%s)\n", wanted, strerror(errno));
 		return;
 	}
-	say("annibale: audio: the volume is %.3f: %s%.1f dB under the loudest\n", volume, v.muted ? "silence, " : "",
+	say("annibale: audio: the volume is %.3f: %s%.1f dB under the loudest\n", wanted, v.muted ? "silence, " : "",
 	    v.below / 8.0);
+}
+
+/* The volume of the route the kernel is on. With the lock held. */
+static void
+volume_to_kernel(void)
+{
+	bool receiver = atomic_load_explicit(&output_route, memory_order_relaxed) == ANNIBALE_AUDIO_ROUTE_RECEIVER;
+
+	output_volume_to_kernel(receiver ? receiver_volume : volume, receiver ? receiver_muted : speaker_muted);
+}
+
+/* Tell the kernel which transducer the stream being written plays through, then its volume. With the lock held. */
+static void
+output_route_to_kernel(uint32_t route)
+{
+	struct annibale_audio_route r = { route };
+
+	if (route == atomic_load_explicit(&output_route, memory_order_relaxed)) {
+		return;
+	}
+	if (sink < 0 || ioctl(sink, ANNIBALE_AUDIO_SET_ROUTE, &r) < 0) {
+		say("annibale: audio: the route %u could not be given to the kernel (%s)\n", route, strerror(errno));
+		return;
+	}
+	atomic_store_explicit(&output_route, route, memory_order_release);
+	volume_to_kernel();
+	say("annibale: audio: the output route is %s\n", route == ANNIBALE_AUDIO_ROUTE_RECEIVER ? "the receiver" : "the speaker");
 }
 
 /* The device with this object number, or the one this stream belongs to; NULL = neither. */
@@ -369,7 +403,7 @@ initialize(__unused AudioServerPlugInDriverRef driver, AudioServerPlugInHostRef 
 	say("annibale: audio: the speaker is with the HAL (%s: %s)\n", ANNIBALE_AUDIO_DEVICE, sink < 0 ? strerror(errno) : "open");
 	if (sink >= 0) {
 		pthread_mutex_lock(&lock);
-		volume_to_kernel();
+		output_route_to_kernel(ANNIBALE_AUDIO_ROUTE_SPEAKER);
 		pthread_mutex_unlock(&lock);
 	}
 	actuator_initialize();
@@ -441,7 +475,10 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 #define LIST(x)         (v.u.words[v.size / sizeof(UInt32)] = (x), v.size += sizeof(UInt32))
 #define STRING(x)       (v.u.cf = (x), v.cf = true, v.size = sizeof(CFStringRef))
 #define FLOAT(x)        (v.u.decimal = (x), v.size = sizeof(Float32))
-	if (object == OBJECT_SPEAKER_VOLUME) {
+	if (object == OBJECT_SPEAKER_VOLUME || object == OBJECT_RECEIVER_VOLUME) {
+		bool receiver = object == OBJECT_RECEIVER_VOLUME;
+		Float32 level = receiver ? receiver_volume : volume;
+
 		switch (selector) {
 		case kAudioObjectPropertyBaseClass:
 			WORD(kAudioLevelControlClassID);
@@ -450,7 +487,7 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 			WORD(kAudioVolumeControlClassID);
 			break;
 		case kAudioObjectPropertyOwner:
-			WORD(OBJECT_SPEAKER);
+			WORD(receiver ? OBJECT_RECEIVER : OBJECT_SPEAKER);
 			break;
 		case kAudioObjectPropertyOwnedObjects:
 			v.empty = true;
@@ -462,10 +499,10 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 			WORD(0);
 			break;
 		case kAudioLevelControlPropertyScalarValue:
-			FLOAT(volume);
+			FLOAT(level);
 			break;
 		case kAudioLevelControlPropertyDecibelValue:
-			FLOAT(scalar_to_db(volume));
+			FLOAT(scalar_to_db(level));
 			break;
 		case kAudioLevelControlPropertyDecibelRange:
 			v.u.range.mMinimum = -VOLUME_RANGE_DB;
@@ -560,15 +597,19 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 		case PROP_VIRTUAL_MASTER_VOL:
 			if (d->object == OBJECT_SPEAKER && speaker_output_scope(scope)) {
 				FLOAT(volume);
+			} else if (d->object == OBJECT_RECEIVER && speaker_output_scope(scope)) {
+				FLOAT(receiver_volume);
 			}
 			break;
 		case kAudioDevicePropertyVolumeDecibels:
 			if (d->object == OBJECT_SPEAKER && speaker_output_scope(scope)) {
 				FLOAT(scalar_to_db(volume));
+			} else if (d->object == OBJECT_RECEIVER && speaker_output_scope(scope)) {
+				FLOAT(scalar_to_db(receiver_volume));
 			}
 			break;
 		case kAudioDevicePropertyVolumeRangeDecibels:
-			if (d->object == OBJECT_SPEAKER && speaker_output_scope(scope)) {
+			if ((d->object == OBJECT_SPEAKER || d->object == OBJECT_RECEIVER) && speaker_output_scope(scope)) {
 				v.u.range.mMinimum = -VOLUME_RANGE_DB;
 				v.u.range.mMaximum = 0;
 				v.size = sizeof(AudioValueRange);
@@ -577,6 +618,8 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 		case kAudioDevicePropertyMute:
 			if (d->object == OBJECT_SPEAKER && speaker_output_scope(scope)) {
 				WORD(speaker_muted);
+			} else if (d->object == OBJECT_RECEIVER && speaker_output_scope(scope)) {
+				WORD(receiver_muted);
 			}
 			break;
 		case kAudioDevicePropertyDeviceIsRunning:
@@ -594,6 +637,9 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 			if (selector == kAudioObjectPropertyOwnedObjects && d->object == OBJECT_SPEAKER) {
 				LIST(OBJECT_SPEAKER_VOLUME);
 			}
+			if (selector == kAudioObjectPropertyOwnedObjects && d->object == OBJECT_RECEIVER) {
+				LIST(OBJECT_RECEIVER_VOLUME);
+			}
 			if (selector == kAudioObjectPropertyOwnedObjects && d->object == OBJECT_CODEC && scope != kAudioObjectPropertyScopeOutput) {
 				LIST(OBJECT_CODEC_SOURCE);
 			}
@@ -602,6 +648,9 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 		case kAudioObjectPropertyControlList:
 			if (d->object == OBJECT_SPEAKER) {
 				LIST(OBJECT_SPEAKER_VOLUME);
+			}
+			if (d->object == OBJECT_RECEIVER) {
+				LIST(OBJECT_RECEIVER_VOLUME);
 			}
 			if (d->object == OBJECT_CODEC) {
 				LIST(OBJECT_CODEC_SOURCE);
@@ -640,7 +689,8 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 			WORD(object == d->input);
 			break;
 		case kAudioStreamPropertyTerminalType:
-			WORD(object == d->input ? kAudioStreamTerminalTypeMicrophone : kAudioStreamTerminalTypeSpeaker);
+			WORD(object == d->input ? kAudioStreamTerminalTypeMicrophone :
+			    object == OBJECT_RECEIVER_OUTPUT ? kAudioStreamTerminalTypeReceiver : kAudioStreamTerminalTypeSpeaker);
 			break;
 		case kAudioStreamPropertyStartingChannel:
 			WORD(1);
@@ -725,21 +775,22 @@ is_property_settable(AudioServerPlugInDriverRef driver, AudioObjectID object, pi
 		return kAudioHardwareUnknownPropertyError;
 	}
 	/* the rate and the formats can be "set", to the ones there are; the volume can be set */
-	if (object == OBJECT_SPEAKER_VOLUME) {
+	if (object == OBJECT_SPEAKER_VOLUME || object == OBJECT_RECEIVER_VOLUME) {
 		*settable = address->mSelector == kAudioLevelControlPropertyScalarValue ||
 		    address->mSelector == kAudioLevelControlPropertyDecibelValue;
 	} else if (object == OBJECT_CODEC_SOURCE) {
 		*settable = address->mSelector == kAudioSelectorControlPropertyCurrentItem;
-	} else if (object == OBJECT_PLUGIN) {
+	} else if (object == OBJECT_PLUGIN || d == NULL) {
 		*settable = false;
 	} else if (object == d->object) {
 		if (!actuator_is_property_settable(object, address, settable)) {
 			*settable = address->mSelector == kAudioDevicePropertyNominalSampleRate ||
-			    (d->object == OBJECT_SPEAKER && speaker_output_scope(address->mScope) &&
+			    (((d->object == OBJECT_SPEAKER || d->object == OBJECT_RECEIVER) &&
+			    speaker_output_scope(address->mScope) &&
 			    (address->mSelector == kAudioDevicePropertyVolumeScalar ||
 			    address->mSelector == PROP_VIRTUAL_MASTER_VOL ||
 			    address->mSelector == kAudioDevicePropertyVolumeDecibels ||
-			    address->mSelector == kAudioDevicePropertyMute)) ||
+			    address->mSelector == kAudioDevicePropertyMute))) ||
 			    (d->object == OBJECT_CODEC && address->mSelector == kAudioDevicePropertyDataSource);
 		}
 	} else {
@@ -770,7 +821,8 @@ get_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 	if (address == NULL || size == NULL || data == NULL || !has_property(driver, object, client, address)) {
 		return object < OBJECT_PLUGIN || object > OBJECT_LAST ? kAudioHardwareBadObjectError : kAudioHardwareUnknownPropertyError;
 	}
-	if (object == OBJECT_SPEAKER_VOLUME && (address->mSelector == kAudioLevelControlPropertyConvertScalarToDecibels ||
+	if ((object == OBJECT_SPEAKER_VOLUME || object == OBJECT_RECEIVER_VOLUME) &&
+	    (address->mSelector == kAudioLevelControlPropertyConvertScalarToDecibels ||
 	    address->mSelector == kAudioLevelControlPropertyConvertDecibelsToScalar)) {
 		/* what is in the buffer, converted where it is */
 		if (room < sizeof(Float32)) {
@@ -821,10 +873,15 @@ set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 			return actuator_status;
 		}
 	}
-	if (object == OBJECT_SPEAKER_VOLUME ||
-	    (object == OBJECT_SPEAKER && (address->mSelector == kAudioDevicePropertyVolumeScalar ||
+	const struct device *d = device_of(object);
+	bool volume_selector = address->mSelector == kAudioDevicePropertyVolumeScalar ||
 	    address->mSelector == PROP_VIRTUAL_MASTER_VOL ||
-	    address->mSelector == kAudioDevicePropertyVolumeDecibels))) {
+	    address->mSelector == kAudioDevicePropertyVolumeDecibels;
+	bool receiver_volume_set = object == OBJECT_RECEIVER_VOLUME ||
+	    (d != NULL && d->object == OBJECT_RECEIVER && speaker_output_scope(address->mScope) && volume_selector);
+	bool speaker_volume_set = object == OBJECT_SPEAKER_VOLUME ||
+	    (d != NULL && d->object == OBJECT_SPEAKER && speaker_output_scope(address->mScope) && volume_selector);
+	if (receiver_volume_set || speaker_volume_set) {
 		AudioObjectPropertyAddress changed[2] = {
 			{ kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyScopeGlobal, 0 },
 			{ kAudioLevelControlPropertyDecibelValue, kAudioObjectPropertyScopeGlobal, 0 },
@@ -839,7 +896,11 @@ set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 		    address->mSelector == kAudioDevicePropertyVolumeDecibels) ? db_to_scalar(wanted) :
 		    wanted < 0 ? 0 : wanted > 1 ? 1 : wanted;
 		pthread_mutex_lock(&lock);
-		volume = wanted;
+		if (receiver_volume_set) {
+			receiver_volume = wanted;
+		} else {
+			volume = wanted;
+		}
 		volume_to_kernel();
 		pthread_mutex_unlock(&lock);
 		if (host != NULL) {
@@ -848,12 +909,12 @@ set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 				{ PROP_VIRTUAL_MASTER_VOL, kAudioObjectPropertyScopeOutput, 0 },
 				{ kAudioDevicePropertyVolumeDecibels, kAudioObjectPropertyScopeOutput, 0 },
 			};
-			host->PropertiesChanged(host, OBJECT_SPEAKER_VOLUME, 2, changed);
-			host->PropertiesChanged(host, OBJECT_SPEAKER, 3, dev_changed);
+			host->PropertiesChanged(host, receiver_volume_set ? OBJECT_RECEIVER_VOLUME : OBJECT_SPEAKER_VOLUME, 2, changed);
+			host->PropertiesChanged(host, receiver_volume_set ? OBJECT_RECEIVER : OBJECT_SPEAKER, 3, dev_changed);
 		}
 		return 0;
 	}
-	if (object == OBJECT_SPEAKER && address->mSelector == kAudioDevicePropertyMute) {
+	if ((object == OBJECT_SPEAKER || object == OBJECT_RECEIVER) && address->mSelector == kAudioDevicePropertyMute) {
 		AudioObjectPropertyAddress mute_changed = {
 			kAudioDevicePropertyMute, kAudioObjectPropertyScopeOutput, 0
 		};
@@ -862,11 +923,15 @@ set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 			return kAudioHardwareBadPropertySizeError;
 		}
 		pthread_mutex_lock(&lock);
-		speaker_muted = *(const UInt32 *)data != 0 ? 1u : 0u;
+		if (object == OBJECT_RECEIVER) {
+			receiver_muted = *(const UInt32 *)data != 0 ? 1u : 0u;
+		} else {
+			speaker_muted = *(const UInt32 *)data != 0 ? 1u : 0u;
+		}
 		volume_to_kernel();
 		pthread_mutex_unlock(&lock);
 		if (host != NULL) {
-			host->PropertiesChanged(host, OBJECT_SPEAKER, 1, &mute_changed);
+			host->PropertiesChanged(host, object, 1, &mute_changed);
 		}
 		return 0;
 	}
@@ -1009,6 +1074,20 @@ do_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObject
 	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == d->output) {
 		/* Report incomplete writes to the HAL without retrying on its real-time thread. */
 		size_t wanted = (size_t)frames * ANNIBALE_AUDIO_FRAME;
+
+		/* The stream being written says which transducer plays: Speaker or Receiver. */
+		if (d->object == OBJECT_SPEAKER || d->object == OBJECT_RECEIVER) {
+			uint32_t route = d->object == OBJECT_RECEIVER ? ANNIBALE_AUDIO_ROUTE_RECEIVER : ANNIBALE_AUDIO_ROUTE_SPEAKER;
+
+			if (atomic_load_explicit(&output_route, memory_order_acquire) != route) {
+				pthread_mutex_lock(&lock);
+				/* Another thread may have switched it while this one waited for the lock. */
+				if (atomic_load_explicit(&output_route, memory_order_relaxed) != route) {
+					output_route_to_kernel(route);
+				}
+				pthread_mutex_unlock(&lock);
+			}
+		}
 		ssize_t bytes = sink < 0 ? -1 : write(sink, buffer, wanted);
 
 		written += frames;

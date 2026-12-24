@@ -37,6 +37,19 @@ struct annibale_audio_volume {
 };
 #define ANNIBALE_AUDIO_SET_VOLUME _IOW('r', 1, struct annibale_audio_volume)
 
+/*
+ * ioctl(ANNIBALE_AUDIO_SET_ROUTE): where the sound is to be heard -- the loudspeaker
+ * (the two amplifiers, the speaker path) or the receiver (the top amplifier through the top
+ * transducer, the bottom one off). It belongs to the route iOS selects: its HAL plug-in sends
+ * the route of the output stream it is writing before the samples.
+ */
+#define ANNIBALE_AUDIO_ROUTE_SPEAKER    0u
+#define ANNIBALE_AUDIO_ROUTE_RECEIVER   1u
+struct annibale_audio_route {
+	uint32_t route;
+};
+#define ANNIBALE_AUDIO_SET_ROUTE _IOW('r', 2, struct annibale_audio_route)
+
 #ifdef KERNEL
 #include <stdbool.h>
 

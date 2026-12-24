@@ -30,8 +30,8 @@ HARNESS = r'''
 static uint64_t fake_ticks = 1000000;
 static bool device_available = true;
 static int write_mode, device_writes;
-static unsigned ioctl_vol_calls;
-static uint32_t last_vol_below, last_vol_muted;
+static unsigned ioctl_vol_calls, ioctl_route_calls;
+static uint32_t last_vol_below, last_vol_muted, last_route;
 static size_t last_bytes;
 static unsigned char last_samples[64];
 
@@ -51,6 +51,14 @@ static int fake_ioctl(int fd, unsigned long request, ...) {
         ioctl_vol_calls++;
         last_vol_below = v->below;
         last_vol_muted = v->muted;
+    }
+    if (request == ANNIBALE_AUDIO_SET_ROUTE) {
+        va_list ap;
+        va_start(ap, request);
+        const struct annibale_audio_route *r = va_arg(ap, const struct annibale_audio_route *);
+        va_end(ap);
+        ioctl_route_calls++;
+        last_route = r->route;
     }
     return 0;
 }
@@ -366,6 +374,33 @@ int main(int argc, char **argv) {
             for (int c = 0; c < 4; c++)
                 assert(frames[f * 4 + c] == (f < 3 ? mic_pcm[f] : 0));
         stop(OBJECT_CODEC);
+    } else if (!strcmp(argv[1], "receiver_route")) {
+        AudioObjectPropertyAddress term = { kAudioStreamPropertyTerminalType, kAudioObjectPropertyScopeGlobal, 0 };
+        AudioObjectPropertyAddress mute_out = { kAudioDevicePropertyMute, kAudioObjectPropertyScopeOutput, 0 };
+        AudioObjectPropertyAddress vol_out = { kAudioDevicePropertyVolumeDecibels, kAudioObjectPropertyScopeOutput, 0 };
+        UInt32 u = 0, size = sizeof(u);
+        Float32 db = -1.0f;
+        assert((*plugin)->GetPropertyData(plugin, OBJECT_RECEIVER_OUTPUT, 1, &term, 0, NULL, sizeof(u), &size, &u) == 0);
+        assert(size == sizeof(u) && u == 'rcvr');
+        size = sizeof(db);
+        assert((*plugin)->GetPropertyData(plugin, OBJECT_RECEIVER, 1, &vol_out, 0, NULL, sizeof(db), &size, &db) == 0);
+        assert(size == sizeof(db) && db == 0.0f);
+        start(OBJECT_RECEIVER);
+        ioctl_route_calls = 0;
+        device_writes = 0;
+        assert((*plugin)->DoIOOperation(plugin, OBJECT_RECEIVER, OBJECT_RECEIVER_OUTPUT, 1,
+            kAudioServerPlugInIOOperationWriteMix, 6, NULL, (void *)pcm, NULL) == 0);
+        assert(ioctl_route_calls == 1 && last_route == ANNIBALE_AUDIO_ROUTE_RECEIVER);
+        assert(device_writes == 1 && last_bytes == sizeof(pcm));
+        u = 1;
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_RECEIVER, 1, &mute_out, 0, NULL, sizeof(u), &u) == 0);
+        assert(receiver_muted == 1 && last_vol_muted == 1);
+        u = 0;
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_RECEIVER, 1, &mute_out, 0, NULL, sizeof(u), &u) == 0);
+        assert(receiver_muted == 0);
+        assert(output() == 0);
+        assert(ioctl_route_calls == 2 && last_route == ANNIBALE_AUDIO_ROUTE_SPEAKER);
+        stop(OBJECT_RECEIVER);
     } else return 2;
     stop(OBJECT_SPEAKER);
     puts("audio plugin case passed");
@@ -390,7 +425,8 @@ class AudioPluginTest(unittest.TestCase):
     def test_production_interface(self):
         cases = ('pcm_format', 'write_full', 'write_error', 'short_write', 'unaligned_short_write',
                  'missing_device', 'clock_restart', 'shared_clock', 'speaker_statistics',
-                 'volume_scope_and_notify', 'actuator_physical_device', 'actuator_one_channel', 'codec_four_mics')
+                 'volume_scope_and_notify', 'actuator_physical_device', 'actuator_one_channel', 'codec_four_mics',
+                 'receiver_route')
         for case in cases:
             with self.subTest(case=case):
                 result = subprocess.run([str(self.binary), case], capture_output=True, text=True, timeout=5)
