@@ -45,7 +45,7 @@ static void
 test_decode_23g90_avgestalt_opcodes(void)
 {
 	/* Exact 23G90 AVFCapture _AVGestaltGetIntegerAnswer (0x1aaf81c70) 14-word prologue. */
-	static const uint32_t k23G90[14] = {
+	static const uint32_t k23G90Int[14] = {
 		0xd503237fu, /* pacibsp */
 		0xa9be4ff4u, /* stp x20, x19, [sp, #-0x20]! */
 		0xa9017bfdu, /* stp x29, x30, [sp, #0x10] */
@@ -61,35 +61,54 @@ test_decode_23g90_avgestalt_opcodes(void)
 		0x94065ff8u, /* bl objectForKey: */
 		0xb4000100u, /* cbz x0, ... */
 	};
-	const uintptr_t base = 0x1aaf81c70ull;
-	uintptr_t slot = annibale_avf_decode_int_dict_slot(k23G90, 14u, base);
-	assert(slot == 0x1ed0b34d0ull);
+	const uintptr_t int_base = 0x1aaf81c70ull;
+	assert(annibale_avf_decode_dict_slot(k23G90Int, 14u, int_base) == 0x1ed0b34d0ull);
+
+	/* Exact 23G90 AVFCapture _AVGestaltGetBoolAnswer (0x1aaf7b5a0) 14-word prologue. */
+	static const uint32_t k23G90Bool[14] = {
+		0xd503237fu, /* pacibsp */
+		0xa9be4ff4u, /* stp x20, x19, [sp, #-0x20]! */
+		0xa9017bfdu, /* stp x29, x30, [sp, #0x10] */
+		0x910043fdu, /* add x29, sp, #0x10 */
+		0xaa0003f3u, /* mov x19, x0 */
+		0x902109c8u, /* adrp x8, #0x1ed0b3000 */
+		0xf9427108u, /* ldr x8, [x8, #0x4e0] */
+		0xb100051fu, /* cmn x8, #1 */
+		0x54000181u, /* b.ne #0x1aaf7b5f0 */
+		0x902109c8u, /* adrp x8, #0x1ed0b3000 */
+		0xf9426d00u, /* ldr x0, [x8, #0x4d8] */
+		0xaa1303e2u, /* mov x2, x19 */
+		0x940679acu, /* bl objectForKey: */
+		0xa9417bfdu, /* ldp x29, x30, [sp, #0x10] */
+	};
+	const uintptr_t bool_base = 0x1aaf7b5a0ull;
+	assert(annibale_avf_decode_dict_slot(k23G90Bool, 14u, bool_base) == 0x1ed0b34d8ull);
 
 	/* Fail closed on NULL, short slice, or any mutated opcode. */
-	assert(annibale_avf_decode_int_dict_slot(NULL, 14u, base) == 0u);
-	assert(annibale_avf_decode_int_dict_slot(k23G90, 3u, base) == 0u);
-	assert(annibale_avf_decode_int_dict_slot(k23G90, 10u, base) == 0u);
+	assert(annibale_avf_decode_dict_slot(NULL, 14u, int_base) == 0u);
+	assert(annibale_avf_decode_dict_slot(k23G90Int, 3u, int_base) == 0u);
+	assert(annibale_avf_decode_dict_slot(k23G90Int, 10u, int_base) == 0u);
 
 	uint32_t mutated[14];
 	/* 1. Mutate cmn x8, #1 */
-	memcpy(mutated, k23G90, sizeof(mutated));
+	memcpy(mutated, k23G90Int, sizeof(mutated));
 	mutated[7] = 0xb100091fu;
-	assert(annibale_avf_decode_int_dict_slot(mutated, 14u, base) == 0u);
+	assert(annibale_avf_decode_dict_slot(mutated, 14u, int_base) == 0u);
 
 	/* 2. Mutate b.ne -> b.eq */
-	memcpy(mutated, k23G90, sizeof(mutated));
+	memcpy(mutated, k23G90Int, sizeof(mutated));
 	mutated[8] = 0x54000220u;
-	assert(annibale_avf_decode_int_dict_slot(mutated, 14u, base) == 0u);
+	assert(annibale_avf_decode_dict_slot(mutated, 14u, int_base) == 0u);
 
 	/* 3. Mutate adrp x8 -> adrp x9 */
-	memcpy(mutated, k23G90, sizeof(mutated));
-	mutated[9] = 0xd0210989u;
-	assert(annibale_avf_decode_int_dict_slot(mutated, 14u, base) == 0u);
+	memcpy(mutated, k23G90Bool, sizeof(mutated));
+	mutated[9] = 0x902109c9u;
+	assert(annibale_avf_decode_dict_slot(mutated, 14u, bool_base) == 0u);
 
 	/* 4. Mutate ldr x0, [x8, #off] -> ldr x1, [x8, #off] */
-	memcpy(mutated, k23G90, sizeof(mutated));
-	mutated[10] = 0xf9426901u;
-	assert(annibale_avf_decode_int_dict_slot(mutated, 14u, base) == 0u);
+	memcpy(mutated, k23G90Bool, sizeof(mutated));
+	mutated[10] = 0xf9426d01u;
+	assert(annibale_avf_decode_dict_slot(mutated, 14u, bool_base) == 0u);
 
 	/* 5. Negative PC-relative adrp offset works cleanly too. */
 	uint32_t neg_seq[4] = {
@@ -98,7 +117,7 @@ test_decode_23g90_avgestalt_opcodes(void)
 		0xf0ffffe8u, /* adrp x8, #-0x1000 (immlo=3, immhi=0x7ffff -> imm21=-1 -> -4096) */
 		0xf9401100u, /* ldr x0, [x8, #0x20] */
 	};
-	assert(annibale_avf_decode_int_dict_slot(neg_seq, 4u, 0x200004000ull) == 0x200003020ull);
+	assert(annibale_avf_decode_dict_slot(neg_seq, 4u, 0x200004000ull) == 0x200003020ull);
 }
 
 static void
@@ -116,6 +135,9 @@ test_avgestalt_align_dict(void)
 	put_i64(d, CFSTR("AVGQRearFacingCameraVideoCapture4kMaxFPS"), 60);
 	put_i64(d, CFSTR("AVGQFrontFacingCameraVideoCapture4kMaxFPS"), 60);
 	put_i64(d, CFSTR("AVGQWideBravoCameraVideoCapture4kMaxFPS"), 60);
+	put_i64(d, CFSTR("AVGQBravoCameraVideoCapture4kMaxFPS"), 60);
+	put_i64(d, CFSTR("AVGQSuperBravoCameraVideoCapture4kMaxFPS"), 60);
+	put_i64(d, CFSTR("AVGQRearFacingCameraHFRVideoCapture4kMaxFPS"), 120);
 	put_i64(d, CFSTR("AVGQRearFacingCameraVideoCapture1080pMaxFPS"), 60);
 	put_i64(d, CFSTR("AVGQRearFacingCameraVideoCapture720pMaxFPS"), 60);
 
@@ -140,16 +162,45 @@ test_avgestalt_align_dict(void)
 	assert(get_i64(d, CFSTR("AVGQRearFacingCameraVideoCapture4kMaxFPS")) == 60);
 	assert(get_i64(d, CFSTR("AVGQRearFacingCameraVideoCapture1080pMaxFPS")) == 60);
 
-	/* With Iris 1080p-only AVC cap, HDR10Bit + all 3 4K keys are zeroed; 1080p/720p preserved. */
+	/* With Iris 1080p-only AVC cap, HDR10Bit + all 6 4K keys are zeroed; 1080p/720p preserved. */
 	put_i64(d, CFSTR("AVGQCameraHDR10BitVideoCaptureMaxFPS"), 60);
-	assert(annibale_avf_align_int_dict(d, true, false, true) == 4);
+	assert(annibale_avf_align_int_dict(d, true, false, true) == 7);
 	assert(get_i64(d, CFSTR("AVGQCameraHDR10BitVideoCaptureMaxFPS")) == 0);
 	assert(get_i64(d, CFSTR("AVGQRearFacingCameraVideoCapture4kMaxFPS")) == 0);
 	assert(get_i64(d, CFSTR("AVGQFrontFacingCameraVideoCapture4kMaxFPS")) == 0);
 	assert(get_i64(d, CFSTR("AVGQWideBravoCameraVideoCapture4kMaxFPS")) == 0);
+	assert(get_i64(d, CFSTR("AVGQBravoCameraVideoCapture4kMaxFPS")) == 0);
+	assert(get_i64(d, CFSTR("AVGQSuperBravoCameraVideoCapture4kMaxFPS")) == 0);
+	assert(get_i64(d, CFSTR("AVGQRearFacingCameraHFRVideoCapture4kMaxFPS")) == 0);
 	assert(get_i64(d, CFSTR("AVGQRearFacingCameraVideoCapture1080pMaxFPS")) == 60);
 	assert(get_i64(d, CFSTR("AVGQRearFacingCameraVideoCapture720pMaxFPS")) == 60);
 	CFRelease(d);
+
+	/* Boolean dictionary alignment: clear MultiCam / FRSV, preserve unrelated bool caps. */
+	CFMutableDictionaryRef bd = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
+	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	CFDictionarySetValue(bd, CFSTR("AVGQ6HD7ZNZD33DG7SG4DOHIPW4SUQ"), kCFBooleanTrue);
+	CFDictionarySetValue(bd, CFSTR("AVGQCaptureSessionSupportsMultiCamCapture"), kCFBooleanTrue);
+	CFDictionarySetValue(bd, CFSTR("AVGQHEVCEncodingCapability"), kCFBooleanTrue);
+	CFDictionarySetValue(bd, CFSTR("AVGQCameraCapability"), kCFBooleanTrue);
+
+	assert(annibale_avf_align_bool_dict(bd, true, true) == 0);
+	assert(CFDictionaryGetValue(bd, CFSTR("AVGQ6HD7ZNZD33DG7SG4DOHIPW4SUQ")) == kCFBooleanTrue);
+	assert(annibale_avf_align_bool_dict(bd, false, false) == -1);
+	assert(annibale_avf_align_bool_dict(NULL, true, false) == -1);
+	assert(annibale_avf_align_bool_dict(CFSTR("not-a-dict"), true, false) == -1);
+
+	CFMutableDictionaryRef bempty = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
+	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	assert(annibale_avf_align_bool_dict(bempty, true, false) == -1);
+	CFRelease(bempty);
+
+	assert(annibale_avf_align_bool_dict(bd, true, false) == 2);
+	assert(CFDictionaryGetValue(bd, CFSTR("AVGQ6HD7ZNZD33DG7SG4DOHIPW4SUQ")) == kCFBooleanFalse);
+	assert(CFDictionaryGetValue(bd, CFSTR("AVGQCaptureSessionSupportsMultiCamCapture")) == kCFBooleanFalse);
+	assert(CFDictionaryGetValue(bd, CFSTR("AVGQHEVCEncodingCapability")) == kCFBooleanTrue);
+	assert(CFDictionaryGetValue(bd, CFSTR("AVGQCameraCapability")) == kCFBooleanTrue);
+	CFRelease(bd);
 }
 
 static void
