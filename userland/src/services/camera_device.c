@@ -389,12 +389,12 @@ struct output {
 
 static void let_go(struct output *out);
 
-#define OUTPUTS 6
+#define OUTPUTS 7
 static const char *const output_names[OUTPUTS] = {
-	"PrimaryScaler", "SecondaryScaler", "StillImage",
+	"PrimaryScaler", "SecondaryScaler", "IntermediateTap", "StillImage",
 	"StillImageQuadra", "StillImageRaw", "Depth"
 };
-#define PICTURE_OUTPUTS 4               /* the first four: YCbCr pictures, of colour_attachments() */
+#define PICTURE_OUTPUTS 5               /* the first five: YCbCr pictures, of colour_attachments() */
 
 /* sRGB as CMCapture tags it (AVCaptureColorSpace_sRGB): BT.709 primaries and transfer, BT.601 matrix */
 static CFDictionaryRef

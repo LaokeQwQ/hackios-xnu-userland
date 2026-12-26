@@ -399,7 +399,9 @@ int main(void) {
 
         assert(set(obj, CFSTR("Priority"), (__bridge CFTypeRef)@80) == noErr);
         assert(get_int_prop(obj, CFSTR("Priority")) == 80);
-        assert(set(obj, CFSTR("Priority"), (__bridge CFTypeRef)@(-1)) == kVTParameterErr);
+        assert(set(obj, CFSTR("Priority"), (__bridge CFTypeRef)@(-100)) == noErr);
+        assert(get_int_prop(obj, CFSTR("Priority")) == -100);
+        assert(set(obj, CFSTR("Priority"), (__bridge CFTypeRef)@(-101)) == kVTParameterErr);
         assert(set(obj, CFSTR("QuantizationScalingMatrixPreset"), (__bridge CFTypeRef)@3) == noErr);
         assert(get_int_prop(obj, CFSTR("QuantizationScalingMatrixPreset")) == 3);
         assert(set(obj, CFSTR("QuantizationScalingMatrixPreset"), (__bridge CFTypeRef)@1001) == kVTParameterErr);
@@ -412,15 +414,57 @@ int main(void) {
         assert(set(obj, CFSTR("BaseLayerFrameRate"), (__bridge CFTypeRef)@(30.0)) == noErr);
         assert(fabs(get_double_prop(obj, CFSTR("BaseLayerFrameRate")) - 30.0) < 1e-6);
         assert(set(obj, CFSTR("BaseLayerFrameRate"), (__bridge CFTypeRef)@(-1.0)) == kVTParameterErr);
+        assert(set(obj, CFSTR("MinAllowedFrameQP"), (__bridge CFTypeRef)@(-12)) == noErr);
+        assert(get_int_prop(obj, CFSTR("MinAllowedFrameQP")) == -12);
         assert(set(obj, CFSTR("MinAllowedFrameQP"), (__bridge CFTypeRef)@12) == noErr);
         assert(get_int_prop(obj, CFSTR("MinAllowedFrameQP")) == 12);
-        assert(set(obj, CFSTR("MinAllowedFrameQP"), (__bridge CFTypeRef)@(-1)) == kVTParameterErr);
+        assert(set(obj, CFSTR("MinAllowedFrameQP"), (__bridge CFTypeRef)@(-13)) == kVTParameterErr);
+        assert(set(obj, CFSTR("MaxAllowedFrameQP"), (__bridge CFTypeRef)@(-12)) == noErr);
+        assert(get_int_prop(obj, CFSTR("MaxAllowedFrameQP")) == -12);
         assert(set(obj, CFSTR("MaxAllowedFrameQP"), (__bridge CFTypeRef)@42) == noErr);
         assert(get_int_prop(obj, CFSTR("MaxAllowedFrameQP")) == 42);
+        assert(set(obj, CFSTR("MaxAllowedFrameQP"), (__bridge CFTypeRef)@(-13)) == kVTParameterErr);
         assert(set(obj, CFSTR("MaxAllowedFrameQP"), (__bridge CFTypeRef)@101) == kVTParameterErr);
         assert(set(obj, CFSTR("FigThreadPriority"), (__bridge CFTypeRef)@14) == noErr);
         assert(get_int_prop(obj, CFSTR("FigThreadPriority")) == 14);
         assert(set(obj, CFSTR("FigThreadPriority"), (__bridge CFTypeRef)@(-1)) == kVTParameterErr);
+
+        /* ColorPrimaries / TransferFunction / YCbCrMatrix / PixelTransferProperties set+get symmetry */
+        CFStringRef colorKeys[] = {
+            CFSTR("ColorPrimaries"),
+            CFSTR("TransferFunction"),
+            CFSTR("YCbCrMatrix"),
+        };
+        CFStringRef colorVals[] = {
+            CFSTR("ITU_R_709_2"),
+            CFSTR("ITU_R_709_2"),
+            CFSTR("ITU_R_601_4"),
+        };
+        for (size_t i = 0; i < 3; i++) {
+            CFTypeRef cv = (CFTypeRef)0x1;
+            assert(get(obj, colorKeys[i], kCFAllocatorDefault, &cv) == noErr && cv == nullptr);
+            assert(set(obj, colorKeys[i], (__bridge CFTypeRef)@123) == kVTParameterErr);
+            assert(set(obj, colorKeys[i], colorVals[i]) == noErr);
+            assert(get(obj, colorKeys[i], kCFAllocatorDefault, &cv) == noErr && cv != nullptr &&
+                   CFEqual(cv, colorVals[i]));
+            CFRelease(cv);
+            assert(set(obj, colorKeys[i], nullptr) == noErr);
+            cv = (CFTypeRef)0x1;
+            assert(get(obj, colorKeys[i], kCFAllocatorDefault, &cv) == noErr && cv == nullptr);
+            assert(set(obj, colorKeys[i], colorVals[i]) == noErr);
+        }
+        CFTypeRef ptp = (CFTypeRef)0x1;
+        assert(get(obj, CFSTR("PixelTransferProperties"), kCFAllocatorDefault, &ptp) == noErr && ptp == nullptr);
+        assert(set(obj, CFSTR("PixelTransferProperties"), CFSTR("bad")) == kVTParameterErr);
+        NSDictionary *ptpDict = @{@"ScalingMode": @"Normal"};
+        assert(set(obj, CFSTR("PixelTransferProperties"), (__bridge CFTypeRef)ptpDict) == noErr);
+        assert(get(obj, CFSTR("PixelTransferProperties"), kCFAllocatorDefault, &ptp) == noErr && ptp != nullptr &&
+               [(__bridge NSDictionary *)ptp isEqualToDictionary:ptpDict]);
+        CFRelease(ptp);
+        assert(set(obj, CFSTR("PixelTransferProperties"), nullptr) == noErr);
+        ptp = (CFTypeRef)0x1;
+        assert(get(obj, CFSTR("PixelTransferProperties"), kCFAllocatorDefault, &ptp) == noErr && ptp == nullptr);
+        assert(set(obj, CFSTR("PixelTransferProperties"), (__bridge CFTypeRef)ptpDict) == noErr);
 
         /* DataRateLimits: valid even-length positive pair, reject odd/zero/non-number, NULL reset */
         NSArray *drl = @[@1500000, @1];
@@ -449,6 +493,23 @@ int main(void) {
         int dummy_session = 1;
         CMVideoDimensions dims = {128, 96};
         assert(start(obj, &dummy_session, dims, nullptr) == noErr);
+        assert(g_pb_attrs != nullptr);
+        NSDictionary *avcAttrs = (__bridge NSDictionary *)g_pb_attrs;
+        NSArray *avcPfs = avcAttrs[(id)kCVPixelBufferPixelFormatTypeKey];
+        assert([avcPfs isKindOfClass:[NSArray class]] && avcPfs.count == 2);
+        assert([avcPfs[0] isEqual:@(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)]);
+        assert([avcPfs[1] isEqual:@(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)]);
+        assert(avcAttrs[(id)kCVPixelBufferBytesPerRowAlignmentKey] == nil);
+        assert(avcAttrs[(id)kCVPixelBufferPlaneAlignmentKey] == nil);
+        assert(avcAttrs[(id)kCVPixelBufferIOSurfacePropertiesKey] != nil);
+        /* Verify CVPixelBufferPool created from avc1 attributes yields 420v by default (video_encode_test contract). */
+        CVPixelBufferPoolRef avcPool = nullptr;
+        assert(CVPixelBufferPoolCreate(kCFAllocatorDefault, nullptr, g_pb_attrs, &avcPool) == kCVReturnSuccess && avcPool != nullptr);
+        CVPixelBufferRef poolPb = nullptr;
+        assert(CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, avcPool, &poolPb) == kCVReturnSuccess && poolPb != nullptr);
+        assert(CVPixelBufferGetPixelFormatType(poolPb) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+        CVPixelBufferRelease(poolPb);
+        CVPixelBufferPoolRelease(avcPool);
 
         CVPixelBufferRef pb_v = make_nv12(128, 96, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
         CVPixelBufferRef pb_f = make_nv12(128, 96, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
@@ -458,14 +519,33 @@ int main(void) {
         assert(encode(obj, (void *)1, pb_bgra, CMTimeMake(0, 30), CMTimeMake(1, 30), nullptr) == kVTParameterErr);
         assert(g_open_enc_calls == 0);
 
+        CVPixelBufferLockBaseAddress(pb_v, 0);
+        uint8_t *vy = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb_v, 0);
+        uint8_t *vuv = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb_v, 1);
+        vy[0] = 20; vy[1] = 220;
+        vuv[0] = 30; vuv[1] = 210;
+        CVPixelBufferUnlockBaseAddress(pb_v, 0);
+
         assert(encode(obj, (void *)2, pb_v, CMTimeMake(0, 30), CMTimeMake(1, 30), nullptr) == noErr);
         assert(g_open_enc_calls == 1 && g_encode_calls == 1 && g_emit_count == 1 && g_emit_status == noErr);
+        assert(g_last_input_y0 == 20 && g_last_input_y1 == 220);
+        assert(g_last_input_u0 == 30 && g_last_input_v0 == 210);
         assert(!g_last_emitted_not_sync && g_last_depends_on_others == kCFBooleanFalse);
         assert(g_last_params.session.width == 128 && g_last_params.session.height == 96);
         assert(g_last_params.bitrate == 12000000 && g_last_params.fps == 30 && g_last_params.key_interval == 60);
 
+        /* Direct '420f' input on 'avc1' must convert full-range [0,255] -> video-range [16,235]/[16,240]. */
+        CVPixelBufferLockBaseAddress(pb_f, 0);
+        uint8_t *afy = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb_f, 0);
+        uint8_t *afuv = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb_f, 1);
+        afy[0] = 0; afy[1] = 255;
+        afuv[0] = 0; afuv[1] = 255;
+        CVPixelBufferUnlockBaseAddress(pb_f, 0);
+
         assert(encode(obj, (void *)3, pb_f, CMTimeMake(1, 30), CMTimeMake(1, 30), nullptr) == noErr);
         assert(g_open_enc_calls == 1 && g_encode_calls == 2 && g_emit_count == 2 && g_emit_status == noErr);
+        assert(g_last_input_y0 == 16 && g_last_input_y1 == 235);
+        assert(g_last_input_u0 == 16 && g_last_input_v0 == 240);
         assert(g_last_emitted_not_sync && g_last_depends_on_others == kCFBooleanTrue);
 
         /* 8b. AirPlay / AVConference contracts: EncoderFirstMbInRecvSlices, UserFrameType=3, SetDPB, NegotiationDetails */

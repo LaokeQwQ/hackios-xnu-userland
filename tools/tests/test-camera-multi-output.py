@@ -147,6 +147,18 @@ int main(void) {
     struct annibale_camera_frame frame = { .width = 128, .height = 96, .time = 1000 };
     uint8_t raw[64] = { 0 };
 
+    /* 0. Verify IntermediateTap is a first-class registered YCbCr output in camera_device.c */
+    assert(OUTPUTS == 7);
+    assert(PICTURE_OUTPUTS == 5);
+    assert(output_index(CFSTR("PrimaryScaler")) == 0);
+    assert(output_index(CFSTR("SecondaryScaler")) == 1);
+    assert(output_index(CFSTR("IntermediateTap")) == 2);
+    assert(output_index(CFSTR("StillImage")) == 3);
+    assert(output_index(CFSTR("StillImageQuadra")) == 4);
+    assert(output_index(CFSTR("StillImageRaw")) == 5);
+    assert(output_index(CFSTR("Depth")) == 6);
+    assert(output_index(CFSTR("UnknownTap")) == -1);
+
     /* 1. Three moving outputs with identical (PF_420V, 128x96): only 1 demosaic pass runs */
     CVPixelBufferPoolRef p0 = make_pool(PF_420V, 128, 96);
     CVPixelBufferPoolRef p1 = make_pool(PF_420V, 128, 96);
