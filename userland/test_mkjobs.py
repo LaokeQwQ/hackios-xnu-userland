@@ -351,6 +351,49 @@ class JobGenerationTest(unittest.TestCase):
                 self.assertEqual(job['LaunchEvents'], expected)
                 self.assertNotIn('RunAtLoad', job)
 
+    def test_rest_allows_mobileassetd_and_unblocks_spaceattributiond_narrowly(self):
+        script = Path(__file__).with_name('mkjobs.py')
+        mobileassetd = 'com.apple.mobileassetd'
+        spaceattributiond = 'com.apple.spaceattributiond'
+        unaffected = 'com.example.other'
+        denied = 'com.apple.audio'
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'ios'
+            daemons = root / 'System/Library/LaunchDaemons'
+            daemons.mkdir(parents=True)
+            output = Path(directory) / 'jobs'
+            labels = (mobileassetd, spaceattributiond, unaffected, denied)
+            for index, label in enumerate(labels):
+                program = f'/usr/libexec/worker-{index}'
+                binary = root / program.lstrip('/')
+                binary.parent.mkdir(parents=True, exist_ok=True)
+                binary.touch()
+                job = {
+                    'Label': label,
+                    'Program': program,
+                    'MachServices': {label: True},
+                    '_LimitLoadToDeviceTree': {'filesystems': 'e-apfs'},
+                    'RunAtLoad': True,
+                    'KeepAlive': True,
+                }
+                (daemons / f'{label}.plist').write_bytes(plistlib.dumps(job))
+
+            env = dict(os.environ)
+            env.pop('ALLOW', None)
+            subprocess.run([sys.executable, str(script), '--rest', str(root), str(output)],
+                           env=env, check=True, stdout=subprocess.DEVNULL)
+
+            generated = {path.stem: plistlib.loads(path.read_bytes()) for path in output.iterdir()}
+            self.assertEqual(set(generated), {mobileassetd, spaceattributiond, unaffected})
+            self.assertNotIn('_LimitLoadToDeviceTree', generated[spaceattributiond])
+            for label in (mobileassetd, unaffected):
+                self.assertEqual(generated[label]['_LimitLoadToDeviceTree'],
+                                 {'filesystems': 'e-apfs'})
+            for job in generated.values():
+                self.assertNotIn('RunAtLoad', job)
+                self.assertNotIn('KeepAlive', job)
+
     def test_screen_time_events_are_opt_in_and_job_specific(self):
         script = Path(__file__).with_name('mkjobs.py')
         tasks = 'com.apple.bg.system.task'
