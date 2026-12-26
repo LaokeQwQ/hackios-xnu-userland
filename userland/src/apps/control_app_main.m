@@ -556,7 +556,7 @@ FormatIntSettingValue(const struct ann_setting_desc *d, int32_t val)
 
 #pragma mark - Home Screen
 
-@interface AnnibaleHomeViewController : UITableViewController
+@interface AnnibaleHomeViewController : UITableViewController <UISearchResultsUpdating>
 @end
 
 @implementation AnnibaleHomeViewController {
@@ -566,6 +566,8 @@ FormatIntSettingValue(const struct ann_setting_desc *d, int32_t val)
 	UILabel *_badgeLabel;
 	UILabel *_metricsLabel;
 	UILabel *_daemonLabel;
+	UISearchController *_searchController;
+	NSArray<NSNumber *> *_filteredIDs;
 }
 
 - (instancetype)init
@@ -580,9 +582,46 @@ FormatIntSettingValue(const struct ann_setting_desc *d, int32_t val)
 	self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeAutomatic;
 	self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
 	    initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh target:self action:@selector(manualRefresh)];
+	_filteredIDs = @[];
+	_searchController = [[UISearchController alloc] initWithSearchResultsController:nil];
+	_searchController.searchResultsUpdater = self;
+	_searchController.obscuresBackgroundDuringPresentation = NO;
+	_searchController.searchBar.placeholder = @"搜索 40 项系统与硬件设置";
+	self.navigationItem.searchController = _searchController;
+	self.definesPresentationContext = YES;
 	[self buildHeaderCard];
 	_telemetry = [[AnnibaleSettingsClient sharedClient] readLiveTelemetry];
 	[self updateHeaderCard];
+}
+
+- (BOOL)isSearching
+{
+	NSString *q = [_searchController.searchBar.text stringByTrimmingCharactersInSet:
+	    [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+	return _searchController.active && q.length > 0;
+}
+
+- (void)updateSearchResultsForSearchController:(UISearchController *)searchController
+{
+	NSString *q = [searchController.searchBar.text stringByTrimmingCharactersInSet:
+	    [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+	NSMutableArray<NSNumber *> *hits = [NSMutableArray array];
+	if (q.length > 0) {
+		for (size_t i = 0; i < ann_settings_count(); i++) {
+			const struct ann_setting_desc *d = ann_settings_desc((enum ann_setting_id)i);
+			if (d == NULL) continue;
+			NSString *title = [NSString stringWithUTF8String:d->title] ?: @"";
+			NSString *sub = [NSString stringWithUTF8String:d->subtitle] ?: @"";
+			NSString *key = [NSString stringWithUTF8String:d->key] ?: @"";
+			if ([title localizedCaseInsensitiveContainsString:q] ||
+			    [sub localizedCaseInsensitiveContainsString:q] ||
+			    [key localizedCaseInsensitiveContainsString:q]) {
+				[hits addObject:@(d->id)];
+			}
+		}
+	}
+	_filteredIDs = hits;
+	[self.tableView reloadData];
 }
 
 - (void)viewWillAppear:(BOOL)animated
@@ -686,10 +725,77 @@ FormatIntSettingValue(const struct ann_setting_desc *d, int32_t val)
 - (void)manualRefresh
 {
 	_telemetry = [[AnnibaleSettingsClient sharedClient] readLiveTelemetry];
-	[[AnnibaleSettingsClient sharedClient] refreshAllWithCompletion:^(__unused BOOL connected) {
-		[self updateHeaderCard];
-		[self.tableView reloadData];
+	AnnibaleSettingsClient *client = [AnnibaleSettingsClient sharedClient];
+	[client refreshAllWithCompletion:^(__unused BOOL connected) {
+		[client refreshExtendedStateWithCompletion:^(__unused BOOL extOk) {
+			[self updateHeaderCard];
+			[self.tableView reloadData];
+		}];
 	}];
+}
+
+- (void)promptSafeModeReboot
+{
+	UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"以安全模式重启"
+	    message:@"单次安全模式将跳过 NVRAM 自定义启动参数、无根环境与全部插件，启动进入系统后自动清除标记；下次正常重启恢复原设置。"
+	    preferredStyle:UIAlertControllerStyleActionSheet];
+	[ac addAction:[UIAlertAction actionWithTitle:@"标准安全模式（仅本次）" style:UIAlertActionStyleDefault
+	    handler:^(__unused UIAlertAction *a) {
+		[[AnnibaleSettingsClient sharedClient] setSafeModeLevel:1 completion:^(BOOL ok, __unused BOOL ap, __unused BOOL rb, NSString *msg) {
+			UIAlertController *r = [UIAlertController alertControllerWithTitle:(ok ? @"已设置单次安全模式" : @"设置失败")
+			    message:(ok ? @"已写入安全模式标记，请重启设备生效。" : (msg ?: @""))
+			    preferredStyle:UIAlertControllerStyleAlert];
+			[r addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+			[self presentViewController:r animated:YES completion:nil];
+		}];
+	}]];
+	[ac addAction:[UIAlertAction actionWithTitle:@"安全模式 + 保守图形基线（仅本次）" style:UIAlertActionStyleDestructive
+	    handler:^(__unused UIAlertAction *a) {
+		[[AnnibaleSettingsClient sharedClient] setSafeModeLevel:2 completion:^(BOOL ok, __unused BOOL ap, __unused BOOL rb, NSString *msg) {
+			UIAlertController *r = [UIAlertController alertControllerWithTitle:(ok ? @"已设置保守图形安全模式" : @"设置失败")
+			    message:(ok ? @"已写入安全模式 + 保守图形标记，请重启设备生效。" : (msg ?: @""))
+			    preferredStyle:UIAlertControllerStyleAlert];
+			[r addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+			[self presentViewController:r animated:YES completion:nil];
+		}];
+	}]];
+	[ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+	[self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)presentSafeModeRecoveryActions
+{
+	AnnibaleSettingsClient *client = [AnnibaleSettingsClient sharedClient];
+	AnnibaleSafeModeState *sm = client.safeModeState;
+	NSString *msg = sm.crashSafeMode
+	    ? (sm.culprit.length > 0
+	        ? [NSString stringWithFormat:@"检测到 SpringBoard 连续异常退出（%u 次），嫌疑插件：%@。", sm.crashCount, sm.culprit]
+	        : [NSString stringWithFormat:@"检测到 SpringBoard 连续异常退出（%u 次），已暂停全部用户插件。", sm.crashCount])
+	    : @"当前处于单次安全模式启动，重启标记已自动清除，下次正常重启将恢复原有设置。";
+	UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"安全模式恢复"
+	    message:msg preferredStyle:UIAlertControllerStyleActionSheet];
+	[ac addAction:[UIAlertAction actionWithTitle:@"打开无根环境与插件管理" style:UIAlertActionStyleDefault
+	    handler:^(__unused UIAlertAction *a) {
+		[self.navigationController pushViewController:[[AnnibaleRootlessViewController alloc] init] animated:YES];
+	}]];
+	if (client.jbState.tweaksEnabled) {
+		[ac addAction:[UIAlertAction actionWithTitle:@"关闭插件注入" style:UIAlertActionStyleDestructive
+		    handler:^(__unused UIAlertAction *a) {
+			[client setTweaksEnabled:NO completion:^(__unused BOOL ok, __unused BOOL ap, __unused BOOL rb, __unused NSString *m) {
+				[self manualRefresh];
+			}];
+		}]];
+	}
+	if (sm.crashSafeMode) {
+		[ac addAction:[UIAlertAction actionWithTitle:@"退出崩溃安全模式" style:UIAlertActionStyleDefault
+		    handler:^(__unused UIAlertAction *a) {
+			[client clearSafeModeWithCompletion:^(__unused BOOL ok, __unused BOOL ap, __unused BOOL rb, __unused NSString *m) {
+				[self manualRefresh];
+			}];
+		}]];
+	}
+	[ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+	[self presentViewController:ac animated:YES completion:nil];
 }
 
 - (void)confirmResetAll
@@ -713,48 +819,124 @@ FormatIntSettingValue(const struct ann_setting_desc *d, int32_t val)
 
 #pragma mark - UITableViewDataSource
 
+- (BOOL)showsSafeModeSection
+{
+	return [AnnibaleSettingsClient sharedClient].safeModeState.active;
+}
+
 - (BOOL)showsPendingRebootSection
 {
 	return [[AnnibaleSettingsClient sharedClient] hasPendingRebootBootargs:_telemetry.activeBootargs];
 }
 
-- (NSInteger)numberOfSectionsInTableView:(__unused UITableView *)tableView
+/*
+ * Logical section IDs:
+ *   -2 = Active Safe Mode banner
+ *   -1 = Pending Reboot boot-args banner
+ *    0 = Appearance & Core Controls
+ *    1 = System, Rootless & Diagnostics
+ *    2 = Developer & Device Info
+ *    3 = Safe Mode Reboot & Reset All
+ */
+- (NSArray<NSNumber *> *)activeSectionIDs
 {
-	return [self showsPendingRebootSection] ? 5 : 4;
+	NSMutableArray<NSNumber *> *ids = [NSMutableArray array];
+	if ([self showsSafeModeSection]) [ids addObject:@(-2)];
+	if ([self showsPendingRebootSection]) [ids addObject:@(-1)];
+	[ids addObjectsFromArray:@[@0, @1, @2, @3]];
+	return ids;
 }
 
 - (NSInteger)logicalSection:(NSInteger)section
 {
-	if ([self showsPendingRebootSection]) {
-		return section - 1;
-	}
-	return section;
+	NSArray<NSNumber *> *ids = [self activeSectionIDs];
+	if (section < 0 || (NSUInteger)section >= ids.count) return 0;
+	return ids[(NSUInteger)section].integerValue;
+}
+
+- (NSInteger)numberOfSectionsInTableView:(__unused UITableView *)tableView
+{
+	if ([self isSearching]) return 1;
+	return (NSInteger)[self activeSectionIDs].count;
 }
 
 - (NSString *)tableView:(__unused UITableView *)tableView titleForHeaderInSection:(NSInteger)section
 {
+	if ([self isSearching]) {
+		return [NSString stringWithFormat:@"搜索结果（%lu）", (unsigned long)_filteredIDs.count];
+	}
 	NSInteger ls = [self logicalSection:section];
 	switch (ls) {
+	case -2: return @"安全模式已激活";
 	case -1: return @"待重启生效";
 	case 0: return @"外观与核心控制";
-	case 1: return @"系统与硬件特性";
-	case 2: return @"开发者与实验选项";
+	case 1: return @"系统、无根与诊断";
+	case 2: return @"开发者与设备信息";
 	default: return nil;
 	}
 }
 
 - (NSInteger)tableView:(__unused UITableView *)tableView numberOfRowsInSection:(NSInteger)section
 {
+	if ([self isSearching]) return (_filteredIDs.count > 0) ? (NSInteger)_filteredIDs.count : 1;
 	NSInteger ls = [self logicalSection:section];
 	if (ls == 0) return 3;
-	if (ls == 1) return 2;
+	if (ls == 1) return 4;
+	if (ls == 2) return 2;
+	if (ls == 3) return 2;
 	return 1;
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath
 {
 	AnnibaleSettingsClient *client = [AnnibaleSettingsClient sharedClient];
+
+	if ([self isSearching]) {
+		UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+		UIListContentConfiguration *cfg = [cell defaultContentConfiguration];
+		if (_filteredIDs.count == 0) {
+			cell.selectionStyle = UITableViewCellSelectionStyleNone;
+			cfg.text = @"未找到匹配的配置项";
+			cfg.textProperties.color = UIColor.secondaryLabelColor;
+			cell.contentConfiguration = cfg;
+			return cell;
+		}
+		enum ann_setting_id sid = (enum ann_setting_id)_filteredIDs[(NSUInteger)indexPath.row].integerValue;
+		const struct ann_setting_desc *d = ann_settings_desc(sid);
+		cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+		if (d != NULL) {
+			int32_t cur = [client valueForID:sid];
+			cfg.text = [NSString stringWithUTF8String:d->title];
+			cfg.secondaryText = [NSString stringWithFormat:@"%s · 当前值 %d", d->subtitle, cur];
+			cfg.secondaryTextProperties.color = UIColor.secondaryLabelColor;
+		}
+		cell.contentConfiguration = cfg;
+		return cell;
+	}
+
 	NSInteger ls = [self logicalSection:indexPath.section];
+
+	if (ls == -2) {
+		AnnibaleSafeModeState *sm = client.safeModeState;
+		UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+		cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+		UIListContentConfiguration *cfg = [cell defaultContentConfiguration];
+		cfg.text = sm.crashSafeMode ? @"已自动进入崩溃安全模式" : @"当前处于单次安全模式";
+		if (sm.crashSafeMode && sm.culprit.length > 0) {
+			cfg.secondaryText = [NSString stringWithFormat:@"嫌疑插件：%@ · 点击查看恢复操作", sm.culprit];
+		} else if (sm.bootSafeMode) {
+			cfg.secondaryText = sm.bootSafeGfx
+			    ? @"已跳过自定义参数、插件与图形增强；点击管理"
+			    : @"已跳过自定义启动参数、/var/jb 与插件；点击管理";
+		} else {
+			cfg.secondaryText = @"已暂停全部用户插件，点击查看恢复操作";
+		}
+		cfg.secondaryTextProperties.color = UIColor.secondaryLabelColor;
+		cfg.image = [UIImage systemImageNamed:@"exclamationmark.shield.fill"];
+		cfg.imageProperties.tintColor = UIColor.systemOrangeColor;
+		cell.contentConfiguration = cfg;
+		return cell;
+	}
 
 	if (ls == -1) {
 		UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
@@ -775,9 +957,15 @@ FormatIntSettingValue(const struct ann_setting_desc *d, int32_t val)
 	if (ls == 3) {
 		UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
 		UIListContentConfiguration *cfg = [cell defaultContentConfiguration];
-		cfg.text = @"恢复全部出厂默认";
-		cfg.textProperties.color = UIColor.systemRedColor;
-		cfg.textProperties.alignment = UIListContentTextAlignmentCenter;
+		if (indexPath.row == 0) {
+			cfg.text = @"以安全模式重启…";
+			cfg.textProperties.color = UIColor.systemOrangeColor;
+			cfg.textProperties.alignment = UIListContentTextAlignmentCenter;
+		} else {
+			cfg.text = @"恢复全部出厂默认";
+			cfg.textProperties.color = UIColor.systemRedColor;
+			cfg.textProperties.alignment = UIListContentTextAlignmentCenter;
+		}
 		cell.contentConfiguration = cfg;
 		return cell;
 	}
@@ -812,15 +1000,31 @@ FormatIntSettingValue(const struct ann_setting_desc *d, int32_t val)
 		cfg.image = [UIImage systemImageNamed:@"switch.2"];
 		cfg.imageProperties.tintColor = UIColor.systemBlueColor;
 	} else if (ls == 1 && indexPath.row == 1) {
+		AnnibaleJBState *jb = client.jbState;
+		cfg.text = @"无根环境与插件管理";
+		cfg.secondaryText = jb.tweaksEffective ? @"插件已启用" : (jb.jbEnabled ? @"/var/jb 已开启" : @"已关闭");
+		cfg.image = [UIImage systemImageNamed:@"puzzlepiece.extension.fill"];
+		cfg.imageProperties.tintColor = UIColor.systemPurpleColor;
+	} else if (ls == 1 && indexPath.row == 2) {
+		cfg.text = @"应用崩溃报告";
+		cfg.secondaryText = @"脱敏预览";
+		cfg.image = [UIImage systemImageNamed:@"exclamationmark.bubble.fill"];
+		cfg.imageProperties.tintColor = UIColor.systemPinkColor;
+	} else if (ls == 1 && indexPath.row == 3) {
 		cfg.text = @"导出脱敏诊断报告";
 		cfg.secondaryText = @"一键脱敏与分享";
 		cfg.image = [UIImage systemImageNamed:@"doc.text.magnifyingglass"];
 		cfg.imageProperties.tintColor = UIColor.systemTealColor;
-	} else {
+	} else if (ls == 2 && indexPath.row == 0) {
 		cfg.text = @"开发者与实验选项";
 		cfg.secondaryText = client.stagedBootargs.length > 0 ? @"已配置" : @"默认";
 		cfg.image = [UIImage systemImageNamed:@"wrench.and.screwdriver.fill"];
 		cfg.imageProperties.tintColor = UIColor.systemOrangeColor;
+	} else {
+		cfg.text = @"设备信息与关于";
+		cfg.secondaryText = @"序列号、许可";
+		cfg.image = [UIImage systemImageNamed:@"info.circle.fill"];
+		cfg.imageProperties.tintColor = UIColor.systemGrayColor;
 	}
 	cell.contentConfiguration = cfg;
 	return cell;
@@ -829,9 +1033,41 @@ FormatIntSettingValue(const struct ann_setting_desc *d, int32_t val)
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
 {
 	[tableView deselectRowAtIndexPath:indexPath animated:YES];
-	NSInteger ls = [self logicalSection:indexPath.section];
 
-	if (ls == 0 && indexPath.row == 0) {
+	if ([self isSearching]) {
+		if (_filteredIDs.count == 0) return;
+		enum ann_setting_id sid = (enum ann_setting_id)_filteredIDs[(NSUInteger)indexPath.row].integerValue;
+		const struct ann_setting_desc *d = ann_settings_desc(sid);
+		if (d == NULL) return;
+		_searchController.active = NO;
+		switch (d->group) {
+		case ANN_GROUP_POWER_HUD:
+			[self.navigationController pushViewController:[[AnnibalePowerHudViewController alloc] init] animated:YES];
+			break;
+		case ANN_GROUP_DISPLAY_ISLAND:
+			[self.navigationController pushViewController:[[AnnibaleIslandViewController alloc] init] animated:YES];
+			break;
+		case ANN_GROUP_TOUCHID_UI:
+			[self.navigationController pushViewController:[[AnnibaleFODViewController alloc] init] animated:YES];
+			break;
+		case ANN_GROUP_GENERAL:
+			[self.navigationController pushViewController:
+			    [[AnnibaleCatalogSectionViewController alloc] initWithGroup:ANN_GROUP_GENERAL title:@"常规硬件与系统特性"]
+			    animated:YES];
+			break;
+		default:
+			[self.navigationController pushViewController:
+			    [[AnnibaleCatalogSectionViewController alloc] initWithGroup:ANN_GROUP_DEVELOPER title:@"开发者与实验选项"]
+			    animated:YES];
+			break;
+		}
+		return;
+	}
+
+	NSInteger ls = [self logicalSection:indexPath.section];
+	if (ls == -2) {
+		[self presentSafeModeRecoveryActions];
+	} else if (ls == 0 && indexPath.row == 0) {
 		[self.navigationController pushViewController:[[AnnibalePowerHudViewController alloc] init] animated:YES];
 	} else if (ls == 0 && indexPath.row == 1) {
 		[self.navigationController pushViewController:[[AnnibaleIslandViewController alloc] init] animated:YES];
@@ -842,12 +1078,20 @@ FormatIntSettingValue(const struct ann_setting_desc *d, int32_t val)
 		    [[AnnibaleCatalogSectionViewController alloc] initWithGroup:ANN_GROUP_GENERAL title:@"常规硬件与系统特性"]
 		    animated:YES];
 	} else if (ls == 1 && indexPath.row == 1) {
+		[self.navigationController pushViewController:[[AnnibaleRootlessViewController alloc] init] animated:YES];
+	} else if (ls == 1 && indexPath.row == 2) {
+		[self.navigationController pushViewController:[[AnnibaleCrashListViewController alloc] init] animated:YES];
+	} else if (ls == 1 && indexPath.row == 3) {
 		[self.navigationController pushViewController:[[AnnibaleDiagViewController alloc] init] animated:YES];
-	} else if (ls == 2) {
+	} else if (ls == 2 && indexPath.row == 0) {
 		[self.navigationController pushViewController:
 		    [[AnnibaleCatalogSectionViewController alloc] initWithGroup:ANN_GROUP_DEVELOPER title:@"开发者与实验选项"]
 		    animated:YES];
-	} else if (ls == 3) {
+	} else if (ls == 2 && indexPath.row == 1) {
+		[self.navigationController pushViewController:[[AnnibaleDeviceInfoViewController alloc] init] animated:YES];
+	} else if (ls == 3 && indexPath.row == 0) {
+		[self promptSafeModeReboot];
+	} else if (ls == 3 && indexPath.row == 1) {
 		[self confirmResetAll];
 	}
 }

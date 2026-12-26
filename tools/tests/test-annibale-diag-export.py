@@ -28,6 +28,7 @@ APPS = ROOT / "userland/src/apps"
 
 CORE_C = APPS / "annibale_settings_core.c"
 DIAG_C = APPS / "annibale_diag_export.c"
+SAFEMODE_C = APPS / "annibale_safemode.c"
 
 HARNESS_C = r'''
 #define ANN_SETTINGSD_NO_DARWIN_IO 1
@@ -468,7 +469,7 @@ def main() -> int:
         subprocess.run(
             ["clang", "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
              "-fsanitize=address,undefined", "-pthread",
-             f"-I{APPS}", str(CORE_C), str(DIAG_C), str(harness), "-o", str(binary)],
+             f"-I{APPS}", str(CORE_C), str(DIAG_C), str(SAFEMODE_C), str(harness), "-o", str(binary)],
             check=True,
         )
         subprocess.run([str(binary), str(tmpdir), sd], check=True)

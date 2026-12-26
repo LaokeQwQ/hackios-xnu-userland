@@ -14,6 +14,7 @@
 #include "annibale_settings_core.h"
 #include "annibale_diag_export.h"
 #include "annibale_builtin_app.h"
+#include "annibale_safemode.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -30,6 +31,7 @@
 #include <sys/time.h>
 #include <sys/ucred.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef ANN_SETTINGSD_NO_DARWIN_IO
@@ -48,6 +50,8 @@ struct ann_backend_ops {
 	int (*notify_publish_u64)(void *opaque, const char *name, uint64_t val);
 	int (*nvram_set_str)(void *opaque, const char *key, const char *val);
 	int (*mescal_set_enabled)(void *opaque, const char *flag_path, bool enabled);
+	int (*read_serial)(void *opaque, char *buf, size_t cap);
+	int64_t (*now_epoch_sec)(void *opaque);
 	void *opaque;
 };
 
@@ -65,6 +69,11 @@ struct ann_daemon_ctx {
 	char panic_log_path[512];
 	char crash_dir_mobile[512];
 	char crash_dir_root[512];
+	char sm_state_path[512];
+	char sm_active_path[512];
+	struct ann_jb_paths jb_paths;
+	bool boot_safemode;
+	bool boot_safe_gfx;
 	uid_t extra_allowed_uid; /* 0 on device (allows 0 & 501 only); test uid in host tests */
 	bool enforce_peercred;
 	struct ann_settings_state state;
@@ -248,6 +257,8 @@ darwin_nvram_set_str(void *opaque, const char *key, const char *val)
 	return kr == KERN_SUCCESS ? 0 : EIO;
 }
 
+static int darwin_read_serial(void *opaque, char *buf, size_t cap);
+
 #endif /* !ANN_SETTINGSD_NO_DARWIN_IO */
 
 static int
@@ -303,6 +314,9 @@ ann_daemon_ctx_init(struct ann_daemon_ctx *ctx)
 	snprintf(ctx->panic_log_path, sizeof(ctx->panic_log_path), "%s", ANN_DIAG_PANIC_LOG_DEFAULT);
 	snprintf(ctx->crash_dir_mobile, sizeof(ctx->crash_dir_mobile), "%s", ANN_DIAG_CRASH_DIR_MOBILE);
 	snprintf(ctx->crash_dir_root, sizeof(ctx->crash_dir_root), "%s", ANN_DIAG_CRASH_DIR_ROOT);
+	snprintf(ctx->sm_state_path, sizeof(ctx->sm_state_path), "%s", ANN_SM_STATE_FILE_DEFAULT);
+	snprintf(ctx->sm_active_path, sizeof(ctx->sm_active_path), "%s", ANN_SM_ACTIVE_FILE_DEFAULT);
+	ann_jb_paths_init_default(&ctx->jb_paths);
 	ctx->enforce_peercred = true;
 	ann_settings_init_defaults(&ctx->state);
 #ifndef ANN_SETTINGSD_NO_DARWIN_IO
@@ -313,6 +327,7 @@ ann_daemon_ctx_init(struct ann_daemon_ctx *ctx)
 	ctx->ops.read_kmsgbuf = darwin_read_kmsgbuf;
 	ctx->ops.notify_publish_u64 = darwin_notify_publish_u64;
 	ctx->ops.nvram_set_str = darwin_nvram_set_str;
+	ctx->ops.read_serial = darwin_read_serial;
 #endif
 	ctx->ops.mescal_set_enabled = default_mescal_set_enabled;
 }
@@ -495,17 +510,7 @@ ann_settingsd_apply_all(struct ann_daemon_ctx *ctx, bool is_boot, bool sync_nvra
 	}
 }
 
-static int
-ann_settingsd_load_and_apply_boot(struct ann_daemon_ctx *ctx)
-{
-	int load_rc = ann_settings_load_plist(ctx->plist_path, &ctx->state);
-	if (load_rc != 0 && load_rc != ENOENT) {
-		fprintf(stderr, "annibale-settingsd: plist %s invalid (rc=%d), using defaults\n",
-		    ctx->plist_path, load_rc);
-	}
-	ann_settingsd_apply_all(ctx, true, false, ANN_GROUP_COUNT, &ctx->last_boot);
-	return load_rc;
-}
+#include "annibale_settingsd_ext.inc"
 
 /* Refresh live runtime-only sysctls into state before answering GET_ALL. */
 static void
@@ -843,6 +848,10 @@ ann_settingsd_handle_request(struct ann_daemon_ctx *ctx, const char *req_in, cha
 		return;
 	}
 
+	if (ann_settingsd_handle_ext_request(ctx, argc, argv, resp, resp_cap)) {
+		return;
+	}
+
 	snprintf(resp, resp_cap, "ERR %d unknown_command\n", EINVAL);
 }
 
@@ -935,12 +944,19 @@ serve_client(struct ann_daemon_ctx *ctx, int cfd)
 	}
 	req[pos] = '\0';
 
-	char resp[8192];
+	const size_t resp_cap = 40960;
+	char *resp = malloc(resp_cap);
+	if (resp == NULL) {
+		const char oom[] = "ERR 12 out_of_memory\n";
+		(void)write_all(cfd, oom, sizeof(oom) - 1);
+		return;
+	}
 	resp[0] = '\0';
-	ann_settingsd_handle_request(ctx, req, resp, sizeof(resp));
+	ann_settingsd_handle_request(ctx, req, resp, resp_cap);
 	if (resp[0] != '\0') {
 		(void)write_all(cfd, resp, strlen(resp));
 	}
+	free(resp);
 }
 
 static int

@@ -116,6 +116,48 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 	return 1;
 }
 
+@implementation AnnibaleSafeModeState
+- (instancetype)init
+{
+	self = [super init];
+	if (self != nil) {
+		_culprit = @"";
+		_candidates = @"";
+	}
+	return self;
+}
+@end
+
+@implementation AnnibaleJBState
+@end
+
+@implementation AnnibaleDeviceInfo
+- (instancetype)init
+{
+	self = [super init];
+	if (self != nil) {
+		_model = @"";
+		_osVersion = @"";
+		_kernelVersion = @"";
+		_serialMasked = @"--";
+		_serialRaw = @"";
+	}
+	return self;
+}
+@end
+
+@implementation AnnibaleCrashEntry
+- (instancetype)init
+{
+	self = [super init];
+	if (self != nil) {
+		_source = @"m";
+		_name = @"";
+	}
+	return self;
+}
+@end
+
 @implementation AnnibaleSettingsClient {
 	dispatch_queue_t _ioQueue;
 	struct ann_settings_state _state;
@@ -123,6 +165,8 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 	BOOL _bootargsEditedInSession;
 	NSString *_stagedBootargs;
 	NSString *_lastError;
+	AnnibaleSafeModeState *_safeModeState;
+	AnnibaleJBState *_jbState;
 }
 
 + (instancetype)sharedClient
@@ -143,6 +187,8 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 		ann_settings_init_defaults(&_state);
 		_stagedBootargs = @"";
 		_daemonConnected = NO;
+		_safeModeState = [[AnnibaleSafeModeState alloc] init];
+		_jbState = [[AnnibaleJBState alloc] init];
 		/* Best-effort immediate local read before daemon handshake finishes. */
 		(void)ann_settings_load_plist(ANN_SETTINGS_PLIST_DEFAULT, &_state);
 	}
@@ -168,6 +214,40 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 	__block NSString *s;
 	dispatch_sync(_ioQueue, ^{ s = [self->_lastError copy]; });
 	return s;
+}
+
+- (AnnibaleSafeModeState *)safeModeState
+{
+	__block AnnibaleSafeModeState *copy;
+	dispatch_sync(_ioQueue, ^{
+		AnnibaleSafeModeState *s = [[AnnibaleSafeModeState alloc] init];
+		s.active = self->_safeModeState.active;
+		s.bootSafeMode = self->_safeModeState.bootSafeMode;
+		s.bootSafeGfx = self->_safeModeState.bootSafeGfx;
+		s.crashSafeMode = self->_safeModeState.crashSafeMode;
+		s.crashCount = self->_safeModeState.crashCount;
+		s.culprit = [self->_safeModeState.culprit copy];
+		s.candidates = [self->_safeModeState.candidates copy];
+		copy = s;
+	});
+	return copy;
+}
+
+- (AnnibaleJBState *)jbState
+{
+	__block AnnibaleJBState *copy;
+	dispatch_sync(_ioQueue, ^{
+		AnnibaleJBState *j = [[AnnibaleJBState alloc] init];
+		j.jbEnabled = self->_jbState.jbEnabled;
+		j.jbPresent = self->_jbState.jbPresent;
+		j.jbLinked = self->_jbState.jbLinked;
+		j.injectorInstalled = self->_jbState.injectorInstalled;
+		j.tweaksEnabled = self->_jbState.tweaksEnabled;
+		j.tweaksEffective = self->_jbState.tweaksEffective;
+		j.tweakCount = self->_jbState.tweakCount;
+		copy = j;
+	});
+	return copy;
 }
 
 - (struct ann_settings_state)currentState
@@ -340,7 +420,7 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 			break;
 		}
 		[buf appendBytes:chunk length:(NSUInteger)r];
-		if (buf.length >= 16384) {
+		if (buf.length >= 49152) {
 			break;
 		}
 	}
@@ -636,6 +716,256 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 		if (completion != nil) {
 			dispatch_async(dispatch_get_main_queue(), ^{
 				completion(res);
+			});
+		}
+	});
+}
+
+- (BOOL)parseExtendedStateLocked:(NSString *)resp
+{
+	if (resp == nil || ![resp hasPrefix:@"OK\n"]) {
+		return NO;
+	}
+	AnnibaleSafeModeState *sm = [[AnnibaleSafeModeState alloc] init];
+	AnnibaleJBState *jb = [[AnnibaleJBState alloc] init];
+	for (NSString *line in [resp componentsSeparatedByString:@"\n"]) {
+		NSRange eq = [line rangeOfString:@"="];
+		if (eq.location == NSNotFound) {
+			continue;
+		}
+		NSString *k = [line substringToIndex:eq.location];
+		NSString *v = [line substringFromIndex:eq.location + 1];
+		if ([k isEqualToString:@"safemode_active"]) sm.active = (v.intValue != 0);
+		else if ([k isEqualToString:@"safemode_boot"]) sm.bootSafeMode = (v.intValue != 0);
+		else if ([k isEqualToString:@"safemode_gfx"]) sm.bootSafeGfx = (v.intValue != 0);
+		else if ([k isEqualToString:@"safemode_crash"]) sm.crashSafeMode = (v.intValue != 0);
+		else if ([k isEqualToString:@"safemode_crashes"]) sm.crashCount = (uint32_t)MAX(0, v.intValue);
+		else if ([k isEqualToString:@"safemode_culprit"]) sm.culprit = v;
+		else if ([k isEqualToString:@"safemode_candidates"]) sm.candidates = v;
+		else if ([k isEqualToString:@"jb_enabled"]) jb.jbEnabled = (v.intValue != 0);
+		else if ([k isEqualToString:@"jb_present"]) jb.jbPresent = (v.intValue != 0);
+		else if ([k isEqualToString:@"jb_linked"]) jb.jbLinked = (v.intValue != 0);
+		else if ([k isEqualToString:@"injector_installed"]) jb.injectorInstalled = (v.intValue != 0);
+		else if ([k isEqualToString:@"tweaks_enabled"]) jb.tweaksEnabled = (v.intValue != 0);
+		else if ([k isEqualToString:@"tweaks_effective"]) jb.tweaksEffective = (v.intValue != 0);
+		else if ([k isEqualToString:@"tweak_count"]) jb.tweakCount = (uint32_t)MAX(0, v.intValue);
+	}
+	_safeModeState = sm;
+	_jbState = jb;
+	return YES;
+}
+
+- (void)refreshExtendedStateWithCompletion:(void (^)(BOOL ok))completion
+{
+	dispatch_async(_ioQueue, ^{
+		NSString *err = nil;
+		NSString *resp = [self sendCommandLocked:@"GET_STATE" errorOut:&err];
+		BOOL ok = [self parseExtendedStateLocked:resp];
+		if (!ok) {
+			/* Fallback: inspect kern.bootargs locally for boot safe mode. */
+			NSString *ba = read_sysctl_string("kern.bootargs");
+			NSString *padded = [NSString stringWithFormat:@" %@ ", ba];
+			BOOL bootSm = ([padded rangeOfString:@" annibale_safemode=1 "].location != NSNotFound);
+			BOOL bootGfx = ([padded rangeOfString:@" annibale_safe_gfx=1 "].location != NSNotFound);
+			self->_safeModeState.bootSafeMode = bootSm;
+			self->_safeModeState.bootSafeGfx = bootGfx;
+			self->_safeModeState.active = bootSm || self->_safeModeState.crashSafeMode;
+		}
+		if (completion != nil) {
+			dispatch_async(dispatch_get_main_queue(), ^{
+				completion(ok);
+			});
+		}
+	});
+}
+
+- (void)setSafeModeLevel:(int)level completion:(AnnibaleActionCompletion)completion
+{
+	NSString *cmd = [NSString stringWithFormat:@"SET_SAFEMODE %d", level];
+	dispatch_async(_ioQueue, ^{
+		NSString *err = nil;
+		NSString *resp = [self sendCommandLocked:cmd errorOut:&err];
+		BOOL ok = (resp != nil && [resp hasPrefix:@"OK "]);
+		NSString *msg = ok ? nil : (err ?: (resp ?: @"写入安全模式标记失败"));
+		if (completion != nil) {
+			dispatch_async(dispatch_get_main_queue(), ^{
+				completion(ok, ok, level > 0, msg);
+			});
+		}
+	});
+}
+
+- (void)clearSafeModeWithCompletion:(AnnibaleActionCompletion)completion
+{
+	dispatch_async(_ioQueue, ^{
+		NSString *err = nil;
+		NSString *resp = [self sendCommandLocked:@"CLEAR_SAFEMODE" errorOut:&err];
+		BOOL ok = (resp != nil && [resp hasPrefix:@"OK "]);
+		if (ok) {
+			(void)[self parseExtendedStateLocked:[self sendCommandLocked:@"GET_STATE" errorOut:nil]];
+		}
+		NSString *msg = ok ? nil : (err ?: (resp ?: @"清除安全模式状态失败"));
+		if (completion != nil) {
+			dispatch_async(dispatch_get_main_queue(), ^{
+				completion(ok, ok, NO, msg);
+			});
+		}
+	});
+}
+
+- (void)setJBEnabled:(BOOL)enabled completion:(AnnibaleActionCompletion)completion
+{
+	NSString *cmd = [NSString stringWithFormat:@"SET_JB %d", enabled ? 1 : 0];
+	dispatch_async(_ioQueue, ^{
+		NSString *err = nil;
+		NSString *resp = [self sendCommandLocked:cmd errorOut:&err];
+		BOOL ok = (resp != nil && [resp hasPrefix:@"OK "]);
+		if (ok) {
+			(void)[self parseExtendedStateLocked:[self sendCommandLocked:@"GET_STATE" errorOut:nil]];
+		}
+		NSString *msg = ok ? nil : (err ?: (resp ?: @"切换无根环境失败"));
+		if (completion != nil) {
+			dispatch_async(dispatch_get_main_queue(), ^{
+				completion(ok, ok, NO, msg);
+			});
+		}
+	});
+}
+
+- (void)setTweaksEnabled:(BOOL)enabled completion:(AnnibaleActionCompletion)completion
+{
+	NSString *cmd = [NSString stringWithFormat:@"SET_TWEAKS %d", enabled ? 1 : 0];
+	dispatch_async(_ioQueue, ^{
+		NSString *err = nil;
+		NSString *resp = [self sendCommandLocked:cmd errorOut:&err];
+		BOOL ok = (resp != nil && [resp hasPrefix:@"OK "]);
+		if (ok) {
+			(void)[self parseExtendedStateLocked:[self sendCommandLocked:@"GET_STATE" errorOut:nil]];
+		}
+		NSString *msg = nil;
+		if (!ok) {
+			if (resp != nil && [resp rangeOfString:@"jb_not_enabled"].location != NSNotFound) {
+				msg = @"请先开启无根环境 (/var/jb)";
+			} else if (resp != nil && [resp rangeOfString:@"injector_missing"].location != NSNotFound) {
+				msg = @"未检测到 ElleKit 挂钩库 (/var/jb/usr/lib/libellekit.dylib)";
+			} else {
+				msg = err ?: (resp ?: @"切换插件注入失败");
+			}
+		}
+		if (completion != nil) {
+			dispatch_async(dispatch_get_main_queue(), ^{
+				completion(ok, ok, NO, msg);
+			});
+		}
+	});
+}
+
+- (void)wipeJBWithCompletion:(AnnibaleActionCompletion)completion
+{
+	dispatch_async(_ioQueue, ^{
+		NSString *err = nil;
+		NSString *resp = [self sendCommandLocked:@"WIPE_JB" errorOut:&err];
+		BOOL ok = (resp != nil && [resp hasPrefix:@"OK "]);
+		if (ok) {
+			(void)[self parseExtendedStateLocked:[self sendCommandLocked:@"GET_STATE" errorOut:nil]];
+		}
+		NSString *msg = ok ? nil : (err ?: (resp ?: @"清除无根环境失败"));
+		if (completion != nil) {
+			dispatch_async(dispatch_get_main_queue(), ^{
+				completion(ok, ok, NO, msg);
+			});
+		}
+	});
+}
+
+- (void)fetchDeviceInfoWithCompletion:(AnnibaleDeviceInfoCompletion)completion
+{
+	dispatch_async(_ioQueue, ^{
+		NSString *err = nil;
+		NSString *resp = [self sendCommandLocked:@"GET_DEVICE_INFO" errorOut:&err];
+		AnnibaleDeviceInfo *info = [[AnnibaleDeviceInfo alloc] init];
+		if (resp != nil && [resp hasPrefix:@"OK\n"]) {
+			for (NSString *line in [resp componentsSeparatedByString:@"\n"]) {
+				NSRange eq = [line rangeOfString:@"="];
+				if (eq.location == NSNotFound) continue;
+				NSString *k = [line substringToIndex:eq.location];
+				NSString *v = [line substringFromIndex:eq.location + 1];
+				if ([k isEqualToString:@"model"]) info.model = v;
+				else if ([k isEqualToString:@"osversion"]) info.osVersion = v;
+				else if ([k isEqualToString:@"kernel"]) info.kernelVersion = v;
+				else if ([k isEqualToString:@"serial_masked"]) info.serialMasked = v;
+				else if ([k isEqualToString:@"serial_raw"]) info.serialRaw = v;
+			}
+			err = nil;
+		} else {
+			info.model = read_sysctl_string("hw.model");
+			info.osVersion = read_sysctl_string("kern.osversion");
+			NSString *kv = read_sysctl_string("kern.version");
+			NSRange nl = [kv rangeOfString:@"\n"];
+			info.kernelVersion = (nl.location != NSNotFound) ? [kv substringToIndex:nl.location] : kv;
+		}
+		if (completion != nil) {
+			dispatch_async(dispatch_get_main_queue(), ^{
+				completion(info, err);
+			});
+		}
+	});
+}
+
+- (void)fetchCrashListWithCompletion:(AnnibaleCrashListCompletion)completion
+{
+	dispatch_async(_ioQueue, ^{
+		NSString *err = nil;
+		NSString *resp = [self sendCommandLocked:@"LIST_CRASHES" errorOut:&err];
+		NSMutableArray<AnnibaleCrashEntry *> *list = [NSMutableArray array];
+		if (resp != nil && [resp hasPrefix:@"OK\n"]) {
+			for (NSString *line in [resp componentsSeparatedByString:@"\n"]) {
+				if (![line hasPrefix:@"CRASH "]) continue;
+				NSArray<NSString *> *parts = [line componentsSeparatedByString:@" "];
+				if (parts.count < 5) continue;
+				AnnibaleCrashEntry *e = [[AnnibaleCrashEntry alloc] init];
+				e.source = parts[1];
+				e.sizeBytes = (uint64_t)strtoull(parts[2].UTF8String, NULL, 10);
+				e.mtime = (int64_t)strtoll(parts[3].UTF8String, NULL, 10);
+				e.name = parts[4];
+				[list addObject:e];
+			}
+			err = nil;
+		}
+		if (completion != nil) {
+			dispatch_async(dispatch_get_main_queue(), ^{
+				completion(list, err);
+			});
+		}
+	});
+}
+
+- (void)fetchCrashPreviewForSource:(NSString *)source
+                              name:(NSString *)name
+                        completion:(AnnibaleCrashReadCompletion)completion
+{
+	NSString *cmd = [NSString stringWithFormat:@"READ_CRASH %@ %@", source ?: @"m", name ?: @""];
+	dispatch_async(_ioQueue, ^{
+		NSString *err = nil;
+		NSString *resp = [self sendCommandLocked:cmd errorOut:&err];
+		BOOL ok = NO;
+		uint32_t red = 0;
+		NSString *body = nil;
+		if (resp != nil && [resp hasPrefix:@"OK "]) {
+			NSRange nl = [resp rangeOfString:@"\n"];
+			NSString *hdr = (nl.location != NSNotFound) ? [resp substringToIndex:nl.location] : resp;
+			int r = 0;
+			(void)parse_kv_int(hdr.UTF8String, "redacted=", &r);
+			red = (r > 0) ? (uint32_t)r : 0;
+			body = (nl.location != NSNotFound) ? [resp substringFromIndex:nl.location + 1] : @"";
+			ok = YES;
+			err = nil;
+		} else {
+			err = err ?: (resp ?: @"无法读取崩溃报告");
+		}
+		if (completion != nil) {
+			dispatch_async(dispatch_get_main_queue(), ^{
+				completion(ok, red, body, err);
 			});
 		}
 	});

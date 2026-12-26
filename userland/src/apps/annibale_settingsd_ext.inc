@@ -1,0 +1,372 @@
+/*
+ * annibale_settingsd_ext.inc - Extended RPC handlers for annibale-settingsd
+ * (Safe Mode, SpringBoard crash-loop tracking, opt-in rootless /var/jb +
+ * tweaks_enabled, read-only device info, and sanitized .ips crash preview).
+ *
+ * Included by annibale_settingsd.c to keep every C source file <= 1200 lines.
+ */
+
+#ifndef ANN_SETTINGSD_NO_DARWIN_IO
+static int
+darwin_read_serial(void *opaque, char *buf, size_t cap)
+{
+	(void)opaque;
+	if (buf == NULL || cap < 2) {
+		return EINVAL;
+	}
+	buf[0] = '\0';
+	io_service_t pe = IOServiceGetMatchingService(kIOMainPortDefault,
+	    IOServiceMatching("IOPlatformExpertDevice"));
+	if (pe == IO_OBJECT_NULL) {
+		return ENOENT;
+	}
+	CFTypeRef ref = IORegistryEntryCreateCFProperty(pe, CFSTR("IOPlatformSerialNumber"),
+	    kCFAllocatorDefault, 0);
+	IOObjectRelease(pe);
+	if (ref == NULL) {
+		return ENOENT;
+	}
+	int rc = EINVAL;
+	if (CFGetTypeID(ref) == CFStringGetTypeID() &&
+	    CFStringGetCString((CFStringRef)ref, buf, (CFIndex)cap, kCFStringEncodingUTF8)) {
+		rc = 0;
+	}
+	CFRelease(ref);
+	return rc;
+}
+#endif
+
+static int
+ann_settingsd_load_and_apply_boot(struct ann_daemon_ctx *ctx)
+{
+	int load_rc = ann_settings_load_plist(ctx->plist_path, &ctx->state);
+	if (load_rc != 0 && load_rc != ENOENT) {
+		fprintf(stderr, "annibale-settingsd: plist %s invalid (rc=%d), using defaults\n",
+		    ctx->plist_path, load_rc);
+	}
+	char bootargs[2048] = "";
+	if (ctx->ops.sysctl_get_str != NULL) {
+		(void)ctx->ops.sysctl_get_str(ctx->ops.opaque, "kern.bootargs", bootargs, sizeof(bootargs));
+	}
+	ann_sm_parse_bootargs(bootargs, &ctx->boot_safemode, &ctx->boot_safe_gfx);
+	(void)ann_jb_reconcile_boot(&ctx->jb_paths, ctx->boot_safemode);
+	if (ctx->boot_safemode) {
+		/* Clear one-shot annibale-safemode CHRP NVRAM key after entering safe mode. */
+		if (ctx->ops.nvram_set_str != NULL) {
+			(void)ctx->ops.nvram_set_str(ctx->ops.opaque, ANN_SAFEMODE_NVRAM_KEY, "");
+		}
+		memset(&ctx->last_boot, 0, sizeof(ctx->last_boot));
+		return load_rc;
+	}
+	ann_settingsd_apply_all(ctx, true, false, ANN_GROUP_COUNT, &ctx->last_boot);
+	return load_rc;
+}
+
+static int64_t
+daemon_now_sec(struct ann_daemon_ctx *ctx)
+{
+	if (ctx != NULL && ctx->ops.now_epoch_sec != NULL) {
+		return ctx->ops.now_epoch_sec(ctx->ops.opaque);
+	}
+	return (int64_t)time(NULL);
+}
+
+static void
+strip_newlines_in_place(char *s)
+{
+	if (s == NULL) {
+		return;
+	}
+	for (char *p = s; *p != '\0'; p++) {
+		if (*p == '\r' || *p == '\n') {
+			*p = '\0';
+			break;
+		}
+	}
+}
+
+/*
+ * Returns true if the request was handled by an extended Post-v0.3.6 command.
+ */
+static bool
+ann_settingsd_handle_ext_request(struct ann_daemon_ctx *ctx, int argc, char **argv,
+    char *resp, size_t resp_cap)
+{
+	if (strcmp(argv[0], "GET_STATE") == 0 && argc == 1) {
+		struct ann_sm_active_info act;
+		bool crash_sm = ann_sm_read_active(ctx->sm_active_path, &act);
+		struct ann_jb_state jb;
+		ann_jb_query_state(&ctx->jb_paths, ctx->boot_safemode, crash_sm, &jb);
+		bool any_sm = ctx->boot_safemode || crash_sm;
+		snprintf(resp, resp_cap,
+		    "OK\n"
+		    "safemode_active=%d\n"
+		    "safemode_boot=%d\n"
+		    "safemode_gfx=%d\n"
+		    "safemode_crash=%d\n"
+		    "safemode_crashes=%u\n"
+		    "safemode_culprit=%s\n"
+		    "safemode_candidates=%s\n"
+		    "jb_enabled=%d\n"
+		    "jb_present=%d\n"
+		    "jb_linked=%d\n"
+		    "injector_installed=%d\n"
+		    "tweaks_enabled=%d\n"
+		    "tweaks_effective=%d\n"
+		    "tweak_count=%u\n"
+		    "END\n",
+		    any_sm ? 1 : 0,
+		    ctx->boot_safemode ? 1 : 0,
+		    ctx->boot_safe_gfx ? 1 : 0,
+		    crash_sm ? 1 : 0,
+		    act.crash_count,
+		    act.culprit,
+		    act.candidates,
+		    jb.jb_enabled ? 1 : 0,
+		    jb.jb_present ? 1 : 0,
+		    jb.jb_linked ? 1 : 0,
+		    jb.injector_installed ? 1 : 0,
+		    jb.tweaks_enabled ? 1 : 0,
+		    jb.tweaks_effective ? 1 : 0,
+		    jb.tweak_count);
+		return true;
+	}
+
+	if (strcmp(argv[0], "SET_SAFEMODE") == 0 && argc == 2) {
+		int32_t level = -1;
+		if (!ann_parse_int32(argv[1], &level) || level < 0 || level > 2) {
+			snprintf(resp, resp_cap, "ERR %d invalid_safemode_level\n", EINVAL);
+			return true;
+		}
+		const char *nv = (level == 0) ? "" : (level == 1 ? "1" : "2");
+		int rc = 0;
+		if (ctx->ops.nvram_set_str != NULL) {
+			rc = ctx->ops.nvram_set_str(ctx->ops.opaque, ANN_SAFEMODE_NVRAM_KEY, nv);
+		}
+		if (rc != 0) {
+			snprintf(resp, resp_cap, "ERR %d nvram_failed\n", rc);
+			return true;
+		}
+		snprintf(resp, resp_cap, "OK safemode_next=%d\n", level);
+		return true;
+	}
+
+	if (strcmp(argv[0], "CLEAR_SAFEMODE") == 0 && argc == 1) {
+		int rc = ann_sm_clear_active(ctx->sm_active_path, ctx->sm_state_path);
+		if (ctx->ops.nvram_set_str != NULL) {
+			(void)ctx->ops.nvram_set_str(ctx->ops.opaque, ANN_SAFEMODE_NVRAM_KEY, "");
+		}
+		if (rc != 0) {
+			snprintf(resp, resp_cap, "ERR %d clear_failed\n", rc);
+			return true;
+		}
+		snprintf(resp, resp_cap, "OK cleared=1\n");
+		return true;
+	}
+
+	if (strcmp(argv[0], "SM_SB_BOOT") == 0 && argc == 2) {
+		int32_t pid = 0;
+		if (!ann_parse_int32(argv[1], &pid) || pid <= 0) {
+			snprintf(resp, resp_cap, "ERR %d invalid_pid\n", EINVAL);
+			return true;
+		}
+		bool tripped = false;
+		struct ann_sm_active_info act;
+		int rc = ann_sm_on_sb_boot(ctx->sm_state_path, ctx->sm_active_path,
+		    daemon_now_sec(ctx), pid, &tripped, &act);
+		if (rc != 0) {
+			snprintf(resp, resp_cap, "ERR %d sm_boot_failed\n", rc);
+			return true;
+		}
+		if (tripped && ctx->ops.notify_publish_u64 != NULL) {
+			(void)ctx->ops.notify_publish_u64(ctx->ops.opaque, ANN_SM_NOTIFY_TRIGGERED, 1ULL);
+		}
+		snprintf(resp, resp_cap, "OK active=%d tripped=%d crashes=%u culprit=%s\n",
+		    (act.active || ctx->boot_safemode) ? 1 : 0,
+		    tripped ? 1 : 0, act.crash_count, act.culprit);
+		return true;
+	}
+
+	if (strcmp(argv[0], "SM_SB_LOADING") == 0 && argc == 2) {
+		int rc = ann_sm_on_sb_loading(ctx->sm_state_path, argv[1]);
+		if (rc != 0) {
+			snprintf(resp, resp_cap, "ERR %d sm_loading_failed\n", rc);
+			return true;
+		}
+		snprintf(resp, resp_cap, "OK\n");
+		return true;
+	}
+
+	if (strcmp(argv[0], "SM_SB_LOADED") == 0 && argc == 1) {
+		int rc = ann_sm_on_sb_loaded_ok(ctx->sm_state_path);
+		if (rc != 0) {
+			snprintf(resp, resp_cap, "ERR %d sm_loaded_failed\n", rc);
+			return true;
+		}
+		snprintf(resp, resp_cap, "OK\n");
+		return true;
+	}
+
+	if (strcmp(argv[0], "SM_SB_STABLE") == 0 && argc == 2) {
+		int32_t pid = 0;
+		if (!ann_parse_int32(argv[1], &pid) || pid <= 0) {
+			snprintf(resp, resp_cap, "ERR %d invalid_pid\n", EINVAL);
+			return true;
+		}
+		int rc = ann_sm_on_sb_stable(ctx->sm_state_path, daemon_now_sec(ctx), pid);
+		if (rc != 0) {
+			snprintf(resp, resp_cap, "ERR %d not_yet_stable\n", rc);
+			return true;
+		}
+		snprintf(resp, resp_cap, "OK stable=1\n");
+		return true;
+	}
+
+	if (strcmp(argv[0], "SET_JB") == 0 && argc == 2) {
+		int32_t v = -1;
+		if (!ann_parse_int32(argv[1], &v) || (v != 0 && v != 1)) {
+			snprintf(resp, resp_cap, "ERR %d invalid_value\n", EINVAL);
+			return true;
+		}
+		int rc = ann_jb_set_enabled(&ctx->jb_paths, v != 0, ctx->boot_safemode);
+		if (rc != 0) {
+			snprintf(resp, resp_cap, "ERR %d jb_toggle_failed\n", rc);
+			return true;
+		}
+		struct ann_jb_state jb;
+		bool crash_sm = ann_sm_read_active(ctx->sm_active_path, NULL);
+		ann_jb_query_state(&ctx->jb_paths, ctx->boot_safemode, crash_sm, &jb);
+		snprintf(resp, resp_cap, "OK jb_enabled=%d jb_present=%d jb_linked=%d tweaks_enabled=%d\n",
+		    jb.jb_enabled ? 1 : 0, jb.jb_present ? 1 : 0,
+		    jb.jb_linked ? 1 : 0, jb.tweaks_enabled ? 1 : 0);
+		return true;
+	}
+
+	if (strcmp(argv[0], "SET_TWEAKS") == 0 && argc == 2) {
+		int32_t v = -1;
+		if (!ann_parse_int32(argv[1], &v) || (v != 0 && v != 1)) {
+			snprintf(resp, resp_cap, "ERR %d invalid_value\n", EINVAL);
+			return true;
+		}
+		int rc = ann_jb_set_tweaks_enabled(&ctx->jb_paths, v != 0);
+		if (rc == EPERM) {
+			snprintf(resp, resp_cap, "ERR %d jb_not_enabled\n", EPERM);
+			return true;
+		}
+		if (rc == ENOENT) {
+			snprintf(resp, resp_cap, "ERR %d injector_missing\n", ENOENT);
+			return true;
+		}
+		if (rc != 0) {
+			snprintf(resp, resp_cap, "ERR %d tweaks_toggle_failed\n", rc);
+			return true;
+		}
+		struct ann_jb_state jb;
+		bool crash_sm = ann_sm_read_active(ctx->sm_active_path, NULL);
+		ann_jb_query_state(&ctx->jb_paths, ctx->boot_safemode, crash_sm, &jb);
+		snprintf(resp, resp_cap, "OK tweaks_enabled=%d tweaks_effective=%d\n",
+		    jb.tweaks_enabled ? 1 : 0, jb.tweaks_effective ? 1 : 0);
+		return true;
+	}
+
+	if (strcmp(argv[0], "WIPE_JB") == 0 && argc == 1) {
+		int rc = ann_jb_wipe(&ctx->jb_paths);
+		(void)ann_sm_clear_active(ctx->sm_active_path, ctx->sm_state_path);
+		if (rc != 0) {
+			snprintf(resp, resp_cap, "ERR %d wipe_failed\n", rc);
+			return true;
+		}
+		snprintf(resp, resp_cap, "OK wiped=1\n");
+		return true;
+	}
+
+	if (strcmp(argv[0], "GET_DEVICE_INFO") == 0 && argc == 1) {
+		char model[128] = "";
+		char osversion[128] = "";
+		char kversion[256] = "";
+		char raw_serial[128] = "";
+		char masked_serial[64] = "";
+		if (ctx->ops.sysctl_get_str != NULL) {
+			(void)ctx->ops.sysctl_get_str(ctx->ops.opaque, "hw.model", model, sizeof(model));
+			(void)ctx->ops.sysctl_get_str(ctx->ops.opaque, "kern.osversion", osversion, sizeof(osversion));
+			(void)ctx->ops.sysctl_get_str(ctx->ops.opaque, "kern.version", kversion, sizeof(kversion));
+		}
+		if (ctx->ops.read_serial != NULL) {
+			(void)ctx->ops.read_serial(ctx->ops.opaque, raw_serial, sizeof(raw_serial));
+		}
+		strip_newlines_in_place(model);
+		strip_newlines_in_place(osversion);
+		strip_newlines_in_place(kversion);
+		strip_newlines_in_place(raw_serial);
+		ann_device_mask_serial(raw_serial, masked_serial, sizeof(masked_serial));
+		snprintf(resp, resp_cap,
+		    "OK\n"
+		    "model=%s\n"
+		    "osversion=%s\n"
+		    "kernel=%s\n"
+		    "serial_masked=%s\n"
+		    "serial_raw=%s\n"
+		    "END\n",
+		    model, osversion, kversion, masked_serial, raw_serial);
+		return true;
+	}
+
+	if (strcmp(argv[0], "LIST_CRASHES") == 0 && argc == 1) {
+		struct ann_crash_entry entries[ANN_CRASH_LIST_LIMIT];
+		size_t count = 0;
+		(void)ann_crash_list(ctx->crash_dir_mobile, ctx->crash_dir_root,
+		    entries, ANN_CRASH_LIST_LIMIT, &count);
+		size_t pos = 0;
+		int n = snprintf(resp, resp_cap, "OK\n");
+		if (n < 0 || (size_t)n >= resp_cap) {
+			return true;
+		}
+		pos = (size_t)n;
+		for (size_t i = 0; i < count; i++) {
+			n = snprintf(resp + pos, resp_cap - pos, "CRASH %c %llu %lld %s\n",
+			    entries[i].source, (unsigned long long)entries[i].size,
+			    (long long)entries[i].mtime, entries[i].name);
+			if (n < 0 || pos + (size_t)n >= resp_cap) {
+				break;
+			}
+			pos += (size_t)n;
+		}
+		(void)snprintf(resp + pos, resp_cap - pos, "END\n");
+		return true;
+	}
+
+	if (strcmp(argv[0], "READ_CRASH") == 0 && argc == 3) {
+		if (strlen(argv[1]) != 1 || (argv[1][0] != 'm' && argv[1][0] != 'r')) {
+			snprintf(resp, resp_cap, "ERR %d invalid_source\n", EINVAL);
+			return true;
+		}
+		if (!ann_crash_filename_valid(argv[2])) {
+			snprintf(resp, resp_cap, "ERR %d invalid_filename\n", EINVAL);
+			return true;
+		}
+		size_t body_cap = (resp_cap > 128) ? (resp_cap - 128) : 0;
+		if (body_cap < 64) {
+			snprintf(resp, resp_cap, "ERR %d buffer_too_small\n", EOVERFLOW);
+			return true;
+		}
+		char *san = malloc(body_cap);
+		if (san == NULL) {
+			snprintf(resp, resp_cap, "ERR %d out_of_memory\n", ENOMEM);
+			return true;
+		}
+		struct ann_diag_redact_stats stats;
+		memset(&stats, 0, sizeof(stats));
+		int rc = ann_crash_read_sanitized(ctx->crash_dir_mobile, ctx->crash_dir_root,
+		    argv[1][0], argv[2], san, body_cap, &stats);
+		if (rc != 0) {
+			free(san);
+			snprintf(resp, resp_cap, "ERR %d read_crash_failed\n", rc);
+			return true;
+		}
+		snprintf(resp, resp_cap, "OK redacted=%u\n%s", stats.total, san);
+		free(san);
+		return true;
+	}
+
+	return false;
+}

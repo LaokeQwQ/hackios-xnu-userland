@@ -24,6 +24,7 @@
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <dirent.h>
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
@@ -32,8 +33,15 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <sys/time.h>
+#include <sys/un.h>
 #include <unistd.h>
+
+#include "annibale_safemode.h"
+#include "annibale_settings_core.h"
 
 /*
  * Both places a package may put a tweak: the one ElleKit uses now, and the one Cydia Substrate used,
@@ -209,11 +217,92 @@ wanted_here(const char *path, const char *name, const char *identifier)
 	return wanted;
 }
 
+static bool
+settingsd_rpc(const char *cmd, char *reply, size_t reply_cap)
+{
+	if (reply != NULL && reply_cap > 0) {
+		reply[0] = '\0';
+	}
+	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (fd < 0) {
+		return false;
+	}
+	struct timeval tv = { .tv_sec = 0, .tv_usec = 250000 };
+	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+	struct sockaddr_un addr;
+	memset(&addr, 0, sizeof(addr));
+	addr.sun_family = AF_UNIX;
+	snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", ANN_SETTINGS_SOCK_DEFAULT);
+	addr.sun_len = (unsigned char)sizeof(addr);
+	if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+		close(fd);
+		return false;
+	}
+	char wire[320];
+	int n = snprintf(wire, sizeof(wire), "%s\n", cmd);
+	if (n <= 0 || (size_t)n >= sizeof(wire) || write(fd, wire, (size_t)n) != n) {
+		close(fd);
+		return false;
+	}
+	if (reply != NULL && reply_cap > 1) {
+		ssize_t r = read(fd, reply, reply_cap - 1);
+		if (r > 0) {
+			reply[r] = '\0';
+		}
+	}
+	close(fd);
+	return true;
+}
+
+static bool
+tweaks_allowed_for_process(const char *name)
+{
+	if (ann_sm_is_process_denylisted(name)) {
+		return false;
+	}
+	char bootargs[2048];
+	size_t blen = sizeof(bootargs) - 1;
+	memset(bootargs, 0, sizeof(bootargs));
+	if (sysctlbyname("kern.bootargs", bootargs, &blen, NULL, 0) == 0) {
+		bool boot_sm = false;
+		ann_sm_parse_bootargs(bootargs, &boot_sm, NULL);
+		if (boot_sm) {
+			say("annibale: tweaks: skipped %s (boot safemode)\n", name);
+			return false;
+		}
+	}
+	if (access(ANN_TWEAKS_FLAG_DEFAULT, F_OK) != 0) {
+		return false;
+	}
+	if (access("/var/jb/" ANN_JB_INJECTOR_REL, R_OK) != 0) {
+		return false;
+	}
+	if (access(ANN_SM_ACTIVE_FILE_DEFAULT, F_OK) == 0) {
+		say("annibale: tweaks: skipped %s (crash-loop safemode active)\n", name);
+		return false;
+	}
+	return true;
+}
+
 static void
 load_the_tweaks(void)
 {
 	char identifier[256];
 	const char *name = executable_name();
+	if (!tweaks_allowed_for_process(name)) {
+		return;
+	}
+	bool is_sb = (name != NULL && strcmp(name, "SpringBoard") == 0);
+	if (is_sb) {
+		char cmd[64], reply[256];
+		snprintf(cmd, sizeof(cmd), "SM_SB_BOOT %ld", (long)getpid());
+		if (settingsd_rpc(cmd, reply, sizeof(reply)) &&
+		    (strstr(reply, "tripped=1") != NULL || strstr(reply, "active=1") != NULL)) {
+			say("annibale: tweaks: SpringBoard crash-loop safemode engaged\n");
+			return;
+		}
+	}
 	const char *who = bundle_identifier(identifier, sizeof(identifier)) ? identifier : NULL;
 	int opened = 0, tried = 0;
 
@@ -244,14 +333,31 @@ load_the_tweaks(void)
 				continue;
 			}
 			tried++;
+			if (is_sb) {
+				char cmd[256];
+				snprintf(cmd, sizeof(cmd), "SM_SB_LOADING %.*s.dylib", (int)(length - 6), entry->d_name);
+				(void)settingsd_rpc(cmd, NULL, 0);
+			}
 			if (dlopen(dylib, RTLD_NOW | RTLD_GLOBAL) != NULL) {
 				opened++;
 				say("annibale: tweaks: %s\n", dylib);
 			} else {
 				say("annibale: tweaks: %s: %s\n", dylib, dlerror());
 			}
+			if (is_sb) {
+				(void)settingsd_rpc("SM_SB_LOADED", NULL, 0);
+			}
 		}
 		closedir(dir);
+	}
+	if (is_sb) {
+		pid_t sb_pid = getpid();
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)ANN_SM_STABLE_UPTIME_SEC * NSEC_PER_SEC),
+		    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+			char cmd[64];
+			snprintf(cmd, sizeof(cmd), "SM_SB_STABLE %ld", (long)sb_pid);
+			(void)settingsd_rpc(cmd, NULL, 0);
+		});
 	}
 	if (tried > 0) {
 		say("annibale: tweaks: %s (%s): %d of %d opened\n", name != NULL ? name : "?",
