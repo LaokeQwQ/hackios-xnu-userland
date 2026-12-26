@@ -78,9 +78,76 @@ static int check_plane_expansion(void)
     return 0;
 }
 
+static int check_nv12_matrices(void)
+{
+    /* Test width=18 (16-pixel NEON vector pass + 2-pixel scalar tail) across BT.601 and BT.709. */
+    enum { W = 18 };
+    static const struct {
+        uint8_t r, g, b;
+        uint8_t y601_v, cb601_v, cr601_v;
+        uint8_t y709_v, cb709_v, cr709_v;
+        uint8_t y709_f, cb709_f, cr709_f;
+    } cases[] = {
+        {   0,   0,   0,  16, 128, 128,  16, 128, 128,   0, 128, 128 },
+        { 255, 255, 255, 235, 128, 128, 235, 128, 128, 255, 128, 128 },
+        { 128, 128, 128, 126, 128, 128, 126, 128, 128, 128, 128, 128 },
+        { 255,   0,   0,  81,  90, 240,  63, 102, 240,  54,  99, 255 },
+        {   0, 255,   0, 145,  54,  34, 173,  42,  26, 182,  30,  12 },
+        {   0,   0, 255,  41, 240, 110,  32, 240, 118,  18, 255, 116 },
+    };
+    uint8_t rgb0[3 * W], rgb1[3 * W], y0[W], y1[W], uv[W];
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        for (unsigned x = 0; x < W; x++) {
+            rgb0[3 * x] = rgb1[3 * x] = cases[i].r;
+            rgb0[3 * x + 1] = rgb1[3 * x + 1] = cases[i].g;
+            rgb0[3 * x + 2] = rgb1[3 * x + 2] = cases[i].b;
+        }
+        nv12_pair(rgb0, rgb1, W, y0, y1, uv, true, false);
+        for (unsigned x = 0; x < W; x++) {
+            if (y0[x] != cases[i].y601_v || y1[x] != cases[i].y601_v) {
+                fprintf(stderr, "bt601 video Y mismatch case %zu x=%u: %u\n", i, x, y0[x]);
+                return 1;
+            }
+        }
+        for (unsigned x = 0; x < W; x += 2) {
+            if (uv[x] != cases[i].cb601_v || uv[x + 1] != cases[i].cr601_v) {
+                fprintf(stderr, "bt601 video UV mismatch case %zu x=%u: %u/%u\n", i, x, uv[x], uv[x + 1]);
+                return 1;
+            }
+        }
+        nv12_pair(rgb0, rgb1, W, y0, y1, uv, true, true);
+        for (unsigned x = 0; x < W; x++) {
+            if (y0[x] != cases[i].y709_v || y1[x] != cases[i].y709_v) {
+                fprintf(stderr, "bt709 video Y mismatch case %zu x=%u: %u\n", i, x, y0[x]);
+                return 1;
+            }
+        }
+        for (unsigned x = 0; x < W; x += 2) {
+            if (uv[x] != cases[i].cb709_v || uv[x + 1] != cases[i].cr709_v) {
+                fprintf(stderr, "bt709 video UV mismatch case %zu x=%u: %u/%u\n", i, x, uv[x], uv[x + 1]);
+                return 1;
+            }
+        }
+        nv12_pair(rgb0, rgb1, W, y0, y1, uv, false, true);
+        for (unsigned x = 0; x < W; x++) {
+            if (y0[x] != cases[i].y709_f || y1[x] != cases[i].y709_f) {
+                fprintf(stderr, "bt709 full Y mismatch case %zu x=%u: %u\n", i, x, y0[x]);
+                return 1;
+            }
+        }
+        for (unsigned x = 0; x < W; x += 2) {
+            if (uv[x] != cases[i].cb709_f || uv[x + 1] != cases[i].cr709_f) {
+                fprintf(stderr, "bt709 full UV mismatch case %zu x=%u: %u/%u\n", i, x, uv[x], uv[x + 1]);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 int main(void)
 {
-    if (check_focus() || check_plane_expansion())
+    if (check_focus() || check_plane_expansion() || check_nv12_matrices())
         return 1;
     struct isp isp;
     isp_init(&isp);

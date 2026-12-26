@@ -28,11 +28,16 @@ HARNESS = r"""
 static _Atomic unsigned g_nv12_calls;
 static _Atomic unsigned g_still_calls;
 static _Atomic unsigned g_bgra_calls;
+static _Atomic bool g_last_nv12_bt709;
+static _Atomic bool g_last_nv12_vr;
 
-static void counted_render_nv12(const struct isp *isp, const struct annibale_camera_frame *f, const uint8_t *raw,
-    uint8_t *y, size_t ys, uint8_t *uv, size_t uvs, uint32_t w, uint32_t h, uint32_t first, uint32_t end, bool video_range) {
+static void counted_render_nv12_color(const struct isp *isp, const struct annibale_camera_frame *f, const uint8_t *raw,
+    uint8_t *y, size_t ys, uint8_t *uv, size_t uvs, uint32_t w, uint32_t h, uint32_t first, uint32_t end,
+    bool video_range, bool bt709) {
     (void)isp; (void)f; (void)raw; (void)h;
     atomic_fetch_add(&g_nv12_calls, 1);
+    atomic_store(&g_last_nv12_bt709, bt709);
+    atomic_store(&g_last_nv12_vr, video_range);
     uint8_t bias = video_range ? 16 : 0;
     for (uint32_t r = first; r < end; r++) {
         for (uint32_t c = 0; c < w; c++) {
@@ -46,9 +51,10 @@ static void counted_render_nv12(const struct isp *isp, const struct annibale_cam
     }
 }
 
-static void counted_render_still_nv12(const struct isp *isp, const struct annibale_camera_frame *f, const uint8_t *raw,
-    uint8_t *y, size_t ys, uint8_t *uv, size_t uvs, uint32_t w, uint32_t h, uint32_t first, uint32_t end, bool video_range) {
-    (void)isp; (void)f; (void)raw; (void)video_range; (void)h;
+static void counted_render_still_nv12_color(const struct isp *isp, const struct annibale_camera_frame *f, const uint8_t *raw,
+    uint8_t *y, size_t ys, uint8_t *uv, size_t uvs, uint32_t w, uint32_t h, uint32_t first, uint32_t end,
+    bool video_range, bool bt709) {
+    (void)isp; (void)f; (void)raw; (void)video_range; (void)bt709; (void)h;
     atomic_fetch_add(&g_still_calls, 1);
     for (uint32_t r = first; r < end; r++) {
         memset(y + (size_t)r * ys, 0xaa, w);
@@ -69,12 +75,12 @@ static void counted_render_bgra(const struct isp *isp, const struct annibale_cam
     }
 }
 
-#define isp_render_nv12 counted_render_nv12
-#define isp_render_still_nv12 counted_render_still_nv12
+#define isp_render_nv12_color counted_render_nv12_color
+#define isp_render_still_nv12_color counted_render_still_nv12_color
 #define isp_render_bgra counted_render_bgra
 #include "camera_device.c"
-#undef isp_render_nv12
-#undef isp_render_still_nv12
+#undef isp_render_nv12_color
+#undef isp_render_still_nv12_color
 #undef isp_render_bgra
 
 static CVPixelBufferPoolRef make_pool(uint32_t pf, uint32_t w, uint32_t h) {
@@ -236,6 +242,60 @@ int main(void) {
     CVPixelBufferLockBaseAddress(got[7], kCVPixelBufferLock_ReadOnly);
     assert(((const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(got[7], 0))[0] == 0xaa);
     CVPixelBufferUnlockBaseAddress(got[7], kCVPixelBufferLock_ReadOnly);
+
+    /* SD 128x96 420v must use BT.601 matrix; HD 1920x1080 420v must use BT.709 matrix and bt709 ISP render;
+     * HD 1920x1080 420f must stay BT.601 (matching 23G90 BWVideoCompressorNode & BWVideoFormat). */
+    CFTypeRef sd_mat = CVBufferCopyAttachment(got[0], kCVImageBufferYCbCrMatrixKey, NULL);
+    assert(sd_mat != NULL && CFEqual(sd_mat, kCVImageBufferYCbCrMatrix_ITU_R_601_4));
+    CFRelease(sd_mat);
+
+    CVPixelBufferPoolRef p_hd_v = make_pool(PF_420V, 1920, 1080);
+    CVPixelBufferPoolRef p_hd_f = make_pool(PF_420F, 1920, 1080);
+    CVPixelBufferRef got_hd_v = NULL, got_hd_f = NULL;
+    CVPixelBufferRef *got_hd_v_p = &got_hd_v, *got_hd_f_p = &got_hd_f;
+    struct output out_hd_v = { .name = "PrimaryScaler", .config = make_output_config(p_hd_v) };
+    struct output out_hd_f = { .name = "SecondaryScaler", .config = make_output_config(p_hd_f) };
+    out_hd_v.handler = Block_copy(^(CVPixelBufferRef pb, CMTime pts) { (void)pts; *got_hd_v_p = CVPixelBufferRetain(pb); });
+    out_hd_f.handler = Block_copy(^(CVPixelBufferRef pb, CMTime pts) { (void)pts; *got_hd_f_p = CVPixelBufferRetain(pb); });
+    struct frame_picture hd_rendered[OUTPUTS];
+    unsigned hd_count = 0;
+
+    deliver(&s, &out_hd_v, &isp, &frame, raw, NULL, NULL, hd_rendered, &hd_count);
+    assert(atomic_load(&g_last_nv12_vr) && atomic_load(&g_last_nv12_bt709));
+    assert(out_hd_v.last_w == 1920 && out_hd_v.last_h == 1080 && out_hd_v.last_pf == PF_420V);
+    CFTypeRef hd_v_mat = CVBufferCopyAttachment(got_hd_v, kCVImageBufferYCbCrMatrixKey, NULL);
+    CFTypeRef hd_v_pri = CVBufferCopyAttachment(got_hd_v, kCVImageBufferColorPrimariesKey, NULL);
+    CFTypeRef hd_v_trc = CVBufferCopyAttachment(got_hd_v, kCVImageBufferTransferFunctionKey, NULL);
+    assert(hd_v_mat != NULL && CFEqual(hd_v_mat, kCVImageBufferYCbCrMatrix_ITU_R_709_2));
+    assert(hd_v_pri != NULL && CFEqual(hd_v_pri, kCVImageBufferColorPrimaries_ITU_R_709_2));
+    assert(hd_v_trc != NULL && CFEqual(hd_v_trc, kCVImageBufferTransferFunction_ITU_R_709_2));
+    CFRelease(hd_v_mat); CFRelease(hd_v_pri); CFRelease(hd_v_trc);
+
+    deliver(&s, &out_hd_f, &isp, &frame, raw, NULL, NULL, hd_rendered, &hd_count);
+    assert(!atomic_load(&g_last_nv12_vr) && !atomic_load(&g_last_nv12_bt709));
+    CFTypeRef hd_f_mat = CVBufferCopyAttachment(got_hd_f, kCVImageBufferYCbCrMatrixKey, NULL);
+    assert(hd_f_mat != NULL && CFEqual(hd_f_mat, kCVImageBufferYCbCrMatrix_ITU_R_601_4));
+    CFRelease(hd_f_mat);
+
+    /* Per-output config geometry extraction falls back cleanly to BufferPool attributes. */
+    uint32_t g_pf = 0, g_w = 0, g_h = 0;
+    output_config_geometry(out_hd_v.config, &g_pf, &g_w, &g_h);
+    assert(g_pf == PF_420V && g_w == 1920 && g_h == 1080);
+    CFDictionaryRef att_p3_709 = colour_attachments_for(1, g_pf, g_w, g_h);
+    assert(CFEqual(CFDictionaryGetValue(att_p3_709, kCVImageBufferColorPrimariesKey), kCVImageBufferColorPrimaries_P3_D65));
+    assert(CFEqual(CFDictionaryGetValue(att_p3_709, kCVImageBufferYCbCrMatrixKey), kCVImageBufferYCbCrMatrix_ITU_R_709_2));
+    CFDictionaryRef att_p3_601 = colour_attachments_for(1, PF_420F, 1920, 1080);
+    assert(CFEqual(CFDictionaryGetValue(att_p3_601, kCVImageBufferColorPrimariesKey), kCVImageBufferColorPrimaries_P3_D65));
+    assert(CFEqual(CFDictionaryGetValue(att_p3_601, kCVImageBufferYCbCrMatrixKey), kCVImageBufferYCbCrMatrix_ITU_R_601_4));
+
+    for (unsigned k = 0; k < hd_count; k++) {
+        CVPixelBufferRelease(hd_rendered[k].pb);
+    }
+    let_go(&out_hd_v); let_go(&out_hd_f);
+    Block_release(out_hd_v.handler); Block_release(out_hd_f.handler);
+    CFRelease(out_hd_v.config); CFRelease(out_hd_f.config);
+    CVPixelBufferRelease(got_hd_v); CVPixelBufferRelease(got_hd_f);
+    CFRelease(p_hd_v); CFRelease(p_hd_f);
 
     for (unsigned k = 0; k < rendered_count; k++) {
         CVPixelBufferRelease(rendered[k].pb);

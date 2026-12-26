@@ -111,4 +111,43 @@ annibale_preview_should_skip(struct annibale_preview_skip_state *st, double now_
 	return false;
 }
 
+/*
+ * YCbCr color-matrix and wide-color predicates aligned with iOS 26 (23G90) CMCapture:
+ * - +[BWVideoFormat colorSpacePropertiesWithSourceColorSpace:...] (0x1ae9c82bc)
+ * - FigCaptureColorSpaceIsWide (0x1ae9ad05c)
+ * - BWVideoCompressorNode::_sourceIsHDResolution (0x1aec3d784) and
+ *   _configureCompressionSession (0x1aee1bd28..0x1aee1bd78)
+ *
+ * Full-range YCbCr ('420f', 'xf20') and SD video-range outputs use ITU-R BT.601;
+ * HD video-range outputs ('420v', 'x420', 'x422' at >= 960x540 or >= 540x960) use
+ * ITU-R BT.709 so CVPixelBuffer attachments match VTCompressionSession's configured
+ * YCbCrMatrix without forcing VTPixelTransferSession color conversion.
+ */
+static inline bool
+annibale_cam_pf_is_video_range(uint32_t pf)
+{
+	return pf == 0x34323076u /* '420v' */ ||
+	    pf == 0x78343230u /* 'x420' */ ||
+	    pf == 0x78343232u /* 'x422' */;
+}
+
+static inline bool
+annibale_cam_is_hd(uint32_t width, uint32_t height)
+{
+	return (width >= 960u && height >= 540u) ||
+	    (width >= 540u && height >= 960u);
+}
+
+static inline bool
+annibale_cam_output_uses_bt709(uint32_t pf, uint32_t width, uint32_t height)
+{
+	return annibale_cam_pf_is_video_range(pf) && annibale_cam_is_hd(width, height);
+}
+
+static inline bool
+annibale_cam_color_space_is_wide(int32_t color_space)
+{
+	return color_space == 1 || color_space == 2 || color_space == 5;
+}
+
 #endif /* ANNIBALE_CAMERA_POOL_POLICY_H */

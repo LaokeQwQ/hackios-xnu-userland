@@ -255,3 +255,81 @@ build_stream_formats(const struct annibale_camera_profile *profile, double field
 	}
 	return arr;
 }
+
+/*
+ * Per-output CVPixelBuffer color attachments matching 23G90 CMCapture BWVideoFormat
+ * (0x1ae9c82bc, 0x1aea92ae8) and BWVideoCompressorNode (0x1aee1bd28):
+ *   index 0: sRGB + BT.601 ('420f', 'xf20', or SD '420v')
+ *   index 1: sRGB + BT.709 (HD video-range '420v', 'x420', 'x422')
+ *   index 2: P3_D65 + BT.601 (wide color + full range / SD)
+ *   index 3: P3_D65 + BT.709 (wide color + HD video range)
+ */
+static CFDictionaryRef
+colour_attachments_for(int32_t color_space, uint32_t pf, uint32_t width, uint32_t height)
+{
+	static CFDictionaryRef table[4];
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		const void *keys[] = { kCVImageBufferColorPrimariesKey, kCVImageBufferYCbCrMatrixKey,
+		    kCVImageBufferTransferFunctionKey };
+		for (int i = 0; i < 4; i++) {
+			const void *values[] = {
+				(i & 2) ? kCVImageBufferColorPrimaries_P3_D65 : kCVImageBufferColorPrimaries_ITU_R_709_2,
+				(i & 1) ? kCVImageBufferYCbCrMatrix_ITU_R_709_2 : kCVImageBufferYCbCrMatrix_ITU_R_601_4,
+				kCVImageBufferTransferFunction_ITU_R_709_2
+			};
+			table[i] = CFDictionaryCreate(NULL, keys, values, 3, &kCFTypeDictionaryKeyCallBacks,
+			    &kCFTypeDictionaryValueCallBacks);
+		}
+	});
+	int idx = (annibale_cam_color_space_is_wide(color_space) ? 2 : 0) |
+	    (annibale_cam_output_uses_bt709(pf, width, height) ? 1 : 0);
+	return table[idx];
+}
+
+static bool
+dict_u32(CFDictionaryRef d, CFStringRef key, uint32_t *out)
+{
+	CFTypeRef v = d != NULL ? CFDictionaryGetValue(d, key) : NULL;
+	int64_t n = 0;
+
+	if (v != NULL && CFGetTypeID(v) == CFNumberGetTypeID() &&
+	    CFNumberGetValue((CFNumberRef)v, kCFNumberSInt64Type, &n) && n > 0 && n <= UINT32_MAX) {
+		*out = (uint32_t)n;
+		return true;
+	}
+	return false;
+}
+
+static void
+output_config_geometry(CFDictionaryRef config, uint32_t *pf, uint32_t *width, uint32_t *height)
+{
+	*pf = PF_420F;
+	*width = 0;
+	*height = 0;
+	if (config == NULL) {
+		return;
+	}
+	bool has_pf = dict_u32(config, CFSTR("PixelFormat"), pf);
+	bool has_w = dict_u32(config, CFSTR("Width"), width);
+	bool has_h = dict_u32(config, CFSTR("Height"), height);
+	if (has_pf && has_w && has_h) {
+		return;
+	}
+	CFTypeRef pool = CFDictionaryGetValue(config, CFSTR("BufferPool"));
+	if (pool != NULL && CFGetTypeID(pool) == CVPixelBufferPoolGetTypeID()) {
+		CFDictionaryRef attrs = CVPixelBufferPoolGetPixelBufferAttributes((CVPixelBufferPoolRef)pool);
+		if (attrs != NULL) {
+			if (!has_pf) {
+				(void)dict_u32(attrs, kCVPixelBufferPixelFormatTypeKey, pf);
+			}
+			if (!has_w) {
+				(void)dict_u32(attrs, kCVPixelBufferWidthKey, width);
+			}
+			if (!has_h) {
+				(void)dict_u32(attrs, kCVPixelBufferHeightKey, height);
+			}
+		}
+	}
+}

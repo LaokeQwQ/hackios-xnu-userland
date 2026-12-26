@@ -126,6 +126,7 @@ struct Encoder {
     bool padded_writes;
     bool relax_avg_bitrate;
     bool temporal_noise_reduction;
+    bool logged_ok;
 };
 
 int clamp_double_to_int(double d, int lo, int hi)
@@ -143,6 +144,8 @@ void avc_log_err(const char *stage, bool is_ftvc, int w, int h, OSType pf, OSSta
 #else
     static std::atomic<uint32_t> logged{0};
     if (logged.fetch_add(1u, std::memory_order_relaxed) >= 16u) return;
+    dprintf(2, "annibale-avc: %s failed codec=%s size=%dx%d pf=0x%08x err=%d errno=%d detail=%s\n",
+        stage, is_ftvc ? "ftvc" : "avc1", w, h, (unsigned)pf, (int)err, errnum, detail ? detail : "-");
     os_log_error(OS_LOG_DEFAULT,
         "annibale-avc: %{public}s failed codec=%{public}s size=%dx%d pf=0x%08x err=%d errno=%d detail=%{public}s",
         stage, is_ftvc ? "ftvc" : "avc1", w, h, (unsigned)pf, (int)err, errnum, detail ? detail : "-");
@@ -714,7 +717,18 @@ OSStatus encode(CFTypeRef object, void *token, CVPixelBufferRef image, CMTime pt
 #endif
         OSStatus sent = VTEncoderSessionEmitEncodedFrame(e->session, token, err, 0, err ? nullptr : buffer);
         if (buffer) CFRelease(buffer);
-        if (sent) avc_log_err("encode", e->is_ftvc, w, h, pf, sent, 0, "emit");
+        if (sent) {
+            avc_log_err("encode", e->is_ftvc, w, h, pf, sent, 0, "emit");
+        } else if (!err && !e->logged_ok) {
+            e->logged_ok = true;
+#ifndef ANNIBALE_AVC_HOST_TEST
+            static std::atomic<uint32_t> ok_logged{0};
+            if (ok_logged.fetch_add(1u, std::memory_order_relaxed) < 4u) {
+                dprintf(2, "annibale-avc: encode ok codec=%s size=%dx%d pf=0x%08x\n",
+                    e->is_ftvc ? "ftvc" : "avc1", w, h, (unsigned)pf);
+            }
+#endif
+        }
         return sent;
     }
 }
@@ -1092,6 +1106,7 @@ OSStatus create(CMVideoCodecType type, CFAllocatorRef allocator, CFTypeRef *out)
         e->padded_writes = false;
         e->relax_avg_bitrate = false;
         e->temporal_noise_reduction = false;
+        e->logged_ok = false;
     }
     return err;
 }

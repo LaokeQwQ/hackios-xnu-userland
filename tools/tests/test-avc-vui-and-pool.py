@@ -333,12 +333,62 @@ test_camera_pool_and_preview_skip(void)
 	assert(!annibale_preview_should_skip(&skip, NAN, 1.0));
 }
 
+static void
+test_camera_color_matrix_policy(void)
+{
+	const uint32_t pf_420v = 0x34323076u;
+	const uint32_t pf_420f = 0x34323066u;
+	const uint32_t pf_x420 = 0x78343230u;
+	const uint32_t pf_x422 = 0x78343232u;
+	const uint32_t pf_xf20 = 0x78663230u;
+	const uint32_t pf_bgra = 0x42475241u;
+
+	assert(annibale_cam_pf_is_video_range(pf_420v));
+	assert(annibale_cam_pf_is_video_range(pf_x420));
+	assert(annibale_cam_pf_is_video_range(pf_x422));
+	assert(!annibale_cam_pf_is_video_range(pf_420f));
+	assert(!annibale_cam_pf_is_video_range(pf_xf20));
+	assert(!annibale_cam_pf_is_video_range(pf_bgra));
+
+	/* HD threshold matches BWVideoCompressorNode::_sourceIsHDResolution (0x1aec3d784). */
+	assert(annibale_cam_is_hd(1920u, 1080u));
+	assert(annibale_cam_is_hd(1080u, 1920u));
+	assert(annibale_cam_is_hd(1280u, 720u));
+	assert(annibale_cam_is_hd(960u, 540u));
+	assert(annibale_cam_is_hd(540u, 960u));
+	assert(!annibale_cam_is_hd(959u, 540u));
+	assert(!annibale_cam_is_hd(960u, 539u));
+	assert(!annibale_cam_is_hd(640u, 480u));
+	assert(!annibale_cam_is_hd(0u, 0u));
+
+	/* BT.709 strictly for HD video-range formats; full-range and SD stay BT.601. */
+	assert(annibale_cam_output_uses_bt709(pf_420v, 1920u, 1080u));
+	assert(annibale_cam_output_uses_bt709(pf_420v, 1280u, 720u));
+	assert(annibale_cam_output_uses_bt709(pf_420v, 1080u, 1920u));
+	assert(annibale_cam_output_uses_bt709(pf_x420, 1920u, 1080u));
+	assert(annibale_cam_output_uses_bt709(pf_x422, 1920u, 1080u));
+	assert(!annibale_cam_output_uses_bt709(pf_420f, 1920u, 1080u));
+	assert(!annibale_cam_output_uses_bt709(pf_420f, 1608u, 1206u));
+	assert(!annibale_cam_output_uses_bt709(pf_xf20, 4032u, 3024u));
+	assert(!annibale_cam_output_uses_bt709(pf_420v, 640u, 480u));
+	assert(!annibale_cam_output_uses_bt709(pf_bgra, 1920u, 1080u));
+
+	/* Wide color spaces match FigCaptureColorSpaceIsWide (0x1ae9ad05c). */
+	assert(!annibale_cam_color_space_is_wide(0));
+	assert(annibale_cam_color_space_is_wide(1));
+	assert(annibale_cam_color_space_is_wide(2));
+	assert(!annibale_cam_color_space_is_wide(3));
+	assert(!annibale_cam_color_space_is_wide(4));
+	assert(annibale_cam_color_space_is_wide(5));
+}
+
 int
 main(void)
 {
 	test_sps_vui_timing_injection();
 	test_nv12_full_to_video_lut();
 	test_camera_pool_and_preview_skip();
+	test_camera_color_matrix_policy();
 	printf("test-avc-vui-and-pool: PASS\n");
 	return 0;
 }

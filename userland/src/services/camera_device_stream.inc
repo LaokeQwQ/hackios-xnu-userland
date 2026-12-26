@@ -118,7 +118,8 @@ struct render_job {
 	const uint8_t *raw;
 	CVPixelBufferRef pb;
 	uint32_t format, width, height, pieces;
-	bool still;                     /* the photograph: every pixel of the sensor (isp_render_still_nv12) */
+	bool still;                     /* the photograph: every pixel of the sensor (isp_render_still_nv12_color) */
+	bool bt709;
 };
 
 static void
@@ -133,14 +134,15 @@ render_piece(void *context, size_t i)
 		isp_render_bgra(j->isp, j->f, j->raw, CVPixelBufferGetBaseAddress(j->pb), CVPixelBufferGetBytesPerRow(j->pb), j->width,
 		    j->height, first, end);
 	} else if (j->still) {
-		isp_render_still_nv12(j->isp, j->f, j->raw, CVPixelBufferGetBaseAddressOfPlane(j->pb, 0),
+		isp_render_still_nv12_color(j->isp, j->f, j->raw, CVPixelBufferGetBaseAddressOfPlane(j->pb, 0),
 		    CVPixelBufferGetBytesPerRowOfPlane(j->pb, 0), CVPixelBufferGetBaseAddressOfPlane(j->pb, 1),
 		    CVPixelBufferGetBytesPerRowOfPlane(j->pb, 1), j->width, j->height, first, end,
-		    j->format == PF_420V || j->format == PF_X420 || j->format == PF_X422);
+		    annibale_cam_pf_is_video_range(j->format), j->bt709);
 	} else {
-		isp_render_nv12(j->isp, j->f, j->raw, CVPixelBufferGetBaseAddressOfPlane(j->pb, 0), CVPixelBufferGetBytesPerRowOfPlane(j->pb, 0),
-		    CVPixelBufferGetBaseAddressOfPlane(j->pb, 1), CVPixelBufferGetBytesPerRowOfPlane(j->pb, 1), j->width, j->height, first, end,
-		    j->format == PF_420V || j->format == PF_X420 || j->format == PF_X422);
+		isp_render_nv12_color(j->isp, j->f, j->raw, CVPixelBufferGetBaseAddressOfPlane(j->pb, 0),
+		    CVPixelBufferGetBytesPerRowOfPlane(j->pb, 0), CVPixelBufferGetBaseAddressOfPlane(j->pb, 1),
+		    CVPixelBufferGetBytesPerRowOfPlane(j->pb, 1), j->width, j->height, first, end,
+		    annibale_cam_pf_is_video_range(j->format), j->bt709);
 	}
 }
 
@@ -436,7 +438,8 @@ static void
 render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t width, uint32_t height,
     const struct isp *isp, const struct annibale_camera_frame *f, const uint8_t *raw, bool still)
 {
-	struct render_job job = { isp, f, raw, pb, pf, width, height, 24, still && pf != PF_BGRA };
+	struct render_job job = { isp, f, raw, pb, pf, width, height, 24, still && pf != PF_BGRA,
+	    annibale_cam_output_uses_bt709(pf, width, height) };
 	bool governed = still && !rigging_switch_on("ANNIBALE_STILL_SWARM", "/private/var/tmp/annibale_still_swarm");
 	uint64_t began, applied, sampled, expanded;
 	double still_y = 0, still_cb = 0, still_cr = 0;
@@ -687,7 +690,8 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 	if (timing != NULL) {
 		timing->render_end = mach_absolute_time();
 	}
-	CVBufferSetAttachments(pb, colour_attachments(), kCVAttachmentMode_ShouldPropagate);
+	CVBufferSetAttachments(pb, colour_attachments_for(atomic_load(&s->color_space), pf, width, height),
+	    kCVAttachmentMode_ShouldPropagate);
 	env = (struct shot_env){ s->last_lux, s->last_cct, s->still_redeye_wanted, s->flash_lit, s->torch >= 0,
 	    still_exif_orientation(s) };
 	attach_metadata(s, out, pb, metadata, isp, &env);
@@ -717,9 +721,14 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 	} else {
 		CVPixelBufferRelease(pb);
 	}
-	if (out->delivered++ == 0) {
-		say("%s: the first picture given (%ux%u %c%c%c%c)", out->name, width, height, pf >> 24, pf >> 16 & 255,
-		    pf >> 8 & 255, pf & 255);
+	uint64_t prev = out->delivered++;
+	if (prev == 0 || out->last_w != width || out->last_h != height || out->last_pf != pf) {
+		out->last_w = width;
+		out->last_h = height;
+		out->last_pf = pf;
+		say("%s: %s picture given (%ux%u %c%c%c%c %s)", out->name, prev == 0 ? "the first" : "mode",
+		    width, height, pf >> 24, pf >> 16 & 255, pf >> 8 & 255, pf & 255,
+		    annibale_cam_output_uses_bt709(pf, width, height) ? "bt709" : "bt601");
 	}
 }
 
@@ -831,7 +840,8 @@ still_run(void *context)
 		say("the %s's photograph of frame %llu begins rendering after %.0f ms in the queue", j->out->name, f->sequence,
 		    (double)(mach_absolute_time() - j->enqueued) * tb.numer / tb.denom / 1e6);
 		render_picture(j->out, j->pb, j->pf, j->width, j->height, &j->isp, f, raw, true);
-		CVBufferSetAttachments(j->pb, colour_attachments(), kCVAttachmentMode_ShouldPropagate);
+		CVBufferSetAttachments(j->pb, colour_attachments_for(atomic_load(&s->color_space), j->pf, j->width, j->height),
+		    kCVAttachmentMode_ShouldPropagate);
 		attach_metadata(s, j->out, j->pb, j->metadata, &j->isp, &j->env);
 	}
 	still_release_slot(s, &j->slot_idx);

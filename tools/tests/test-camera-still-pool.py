@@ -44,6 +44,7 @@ struct stream {
     dispatch_queue_t still_deliver_queue;
     struct still_slot still_pool[STILL_POOL_SLOTS];
     struct output out[OUTPUTS];
+    _Atomic int32_t color_space;
     volatile int state;
     int torch;
     bool still_redeye_wanted, flash_lit;
@@ -59,7 +60,8 @@ static uint8_t rendered_tags[16];
 static uint8_t delivered_tags[16];
 
 static int still_exif_orientation(struct stream *s) { (void)s; return 1; }
-static CFDictionaryRef colour_attachments(void) {
+static CFDictionaryRef colour_attachments_for(int32_t cs, uint32_t pf, uint32_t w, uint32_t h) {
+    (void)cs; (void)pf; (void)w; (void)h;
     static CFDictionaryRef empty;
     if (!empty) empty = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     return empty;
@@ -68,8 +70,8 @@ static void attach_metadata(struct stream *s, struct output *o, CVPixelBufferRef
     const struct isp *isp, const struct shot_env *env) {
     (void)s; (void)o; (void)pb; (void)md; (void)isp; (void)env;
 }
-static CVPixelBufferRef picture_buffer(struct output *o, uint32_t *pf, uint32_t *w, uint32_t *h) {
-    (void)o;
+static CVPixelBufferRef picture_buffer(struct stream *s, struct output *o, bool is_still, uint32_t *pf, uint32_t *w, uint32_t *h) {
+    (void)s; (void)o; (void)is_still;
     *pf = kCVPixelFormatType_32BGRA;
     *w = 16; *h = 16;
     CVPixelBufferRef pb = NULL;

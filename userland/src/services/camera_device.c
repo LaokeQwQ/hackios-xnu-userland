@@ -35,6 +35,7 @@
 #include <math.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -381,6 +382,7 @@ struct output {
 	bool            enabled;
 	void *          handler;                /* a block: ^(CVPixelBufferRef, CMTime) */
 	bool            said_shape;
+	uint32_t        last_w, last_h, last_pf;
 	uint64_t        delivered, refused;
 	CVPixelBufferRef held[HELD];            /* the pictures given last, kept from the pool (see deliver) */
 	unsigned        held_next;
@@ -394,26 +396,7 @@ static const char *const output_names[OUTPUTS] = {
 	"PrimaryScaler", "SecondaryScaler", "IntermediateTap", "StillImage",
 	"StillImageQuadra", "StillImageRaw", "Depth"
 };
-#define PICTURE_OUTPUTS 5               /* the first five: YCbCr pictures, of colour_attachments() */
-
-/* sRGB as CMCapture tags it (AVCaptureColorSpace_sRGB): BT.709 primaries and transfer, BT.601 matrix */
-static CFDictionaryRef
-colour_attachments(void)
-{
-	static CFDictionaryRef attachments;
-	static dispatch_once_t once;
-
-	dispatch_once(&once, ^{
-		const void *keys[] = { kCVImageBufferColorPrimariesKey, kCVImageBufferYCbCrMatrixKey,
-		    kCVImageBufferTransferFunctionKey };
-		const void *values[] = { kCVImageBufferColorPrimaries_ITU_R_709_2, kCVImageBufferYCbCrMatrix_ITU_R_601_4,
-		    kCVImageBufferTransferFunction_ITU_R_709_2 };
-
-		attachments = CFDictionaryCreate(NULL, keys, values, 3, &kCFTypeDictionaryKeyCallBacks,
-		    &kCFTypeDictionaryValueCallBacks);
-	});
-	return attachments;
-}
+#define PICTURE_OUTPUTS 5               /* the first five: YCbCr pictures, of colour_attachments_for() */
 
 #define MAX_ZOOM                16      /* (the most the iPhone's wide camera zooms digitally) */
 /*
@@ -467,6 +450,7 @@ struct stream {
 	pthread_mutex_t metadata_lock;  /* (not `lock': AddAttachmentsToSampleBuffer may come while a frame is given out) */
 	unsigned        stills_wanted;  /* photographs asked for by StillImageCaptureNow, not yet given */
 	int             format_index;
+	_Atomic int32_t color_space;
 	double          min_fps, max_fps, max_allowed_fps;
 	struct annibale_cam_pool_state pool_state;
 	float           zoom;           /* ZoomFactor: the picture is the middle 1/zoom of the sensor each way */
@@ -649,15 +633,19 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 		value = d;
 	} else if (key_is(key, "VideoOutputsColorInfo")) {
 		/*
-		 * The colour of each picture output, as its buffers' attachments: BWMultiStreamCameraSourceNode
-		 * compares a still image output's with the colour space it asked for before it makes its buffer
-		 * pools, and the session does not start when they differ.
+		 * Per-output color attachments matching deliver(): HD video-range outputs report BT.709
+		 * matrix while full-range and SD outputs report BT.601.
 		 */
 		CFMutableDictionaryRef d = (CFMutableDictionaryRef)new_dict();
 
+		pthread_mutex_lock(&s->lock);
+		int32_t cs = atomic_load(&s->color_space);
 		for (int i = 0; i < PICTURE_OUTPUTS; i++) {
-			put(d, output_names[i], CFRetain(colour_attachments()));
+			uint32_t pf, w, h;
+			output_config_geometry(s->out[i].config, &pf, &w, &h);
+			put(d, output_names[i], CFRetain(colour_attachments_for(cs, pf, w, h)));
 		}
+		pthread_mutex_unlock(&s->lock);
 		value = d;
 	} else if (key_is(key, "SupportedPropertiesDictionary")) {
 		value = CFRetain(s->supported);
@@ -675,7 +663,7 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 		value = number_i(s->device_orientation);
 		pthread_mutex_unlock(&s->lock);
 	} else if (key_is(key, "ColorSpace")) {
-		value = number_i(0);
+		value = number_i(atomic_load(&s->color_space));
 	} else if (key_is(key, "FlashMode")) {
 		pthread_mutex_lock(&s->lock);
 		int fm = s->flash_mode;
@@ -938,6 +926,18 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 	}
 	if (key_is(key, "DeviceOrientation")) {
 		device_orientation_set(s, value);
+		return 0;
+	}
+	if (key_is(key, "ColorSpace")) {
+		int32_t cs = 0;
+		if (value == NULL || CFGetTypeID(value) != CFNumberGetTypeID() ||
+		    !CFNumberGetValue((CFNumberRef)value, kCFNumberSInt32Type, &cs)) {
+			return ERR_PARAM;
+		}
+		int32_t prev = atomic_exchange(&s->color_space, cs);
+		if (prev != cs) {
+			say("stream: color space %d", (int)cs);
+		}
 		return 0;
 	}
 	if (key_is(key, "StillImageCaptureNow")) {

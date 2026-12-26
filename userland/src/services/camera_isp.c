@@ -753,19 +753,23 @@ thread_cell_lines(const struct isp *isp, const struct annibale_camera_frame *f, 
 }
 
 /*
- * Two lines of 8-bit R, G, B as NV12 (BT.601's matrix, which CoreVideo's 420f and 420v and
- * tools/camraw.py take): each pixel's Y (y1 NULL: the second line has none, the picture's last of an
- * odd height), each 2x2's Cb and Cr from the sum of its four. The coefficients in 1/65536ths, video
- * range's scaled to its 219 steps of luma (16 to 235) and 224 of chroma (16 to 240); every value
- * rounded to the nearest step, so that the primaries come back within one step of 0 and 255 (red's and
- * blue's cannot be exact: no 8-bit Y, Cb, Cr is both).
+ * Two lines of 8-bit R, G, B as NV12 (BT.601 for 420f/SD or BT.709 for HD video-range 420v):
+ * each pixel's Y (y1 NULL: the second line has none, the picture's last of an odd height), each
+ * 2x2's Cb and Cr from the sum of its four. The coefficients in 1/65536ths, video range's scaled
+ * to its 219 steps of luma (16 to 235) and 224 of chroma (16 to 240); every value rounded to the
+ * nearest step, so that the primaries come back within one step of 0 and 255 (red's and blue's
+ * cannot be exact: no 8-bit Y, Cb, Cr is both).
  */
 static void
-nv12_pair(const uint8_t *rgb0, const uint8_t *rgb1, uint32_t width, uint8_t *y0, uint8_t *y1, uint8_t *uv, bool video_range)
+nv12_pair(const uint8_t *rgb0, const uint8_t *rgb1, uint32_t width, uint8_t *y0, uint8_t *y1, uint8_t *uv,
+    bool video_range, bool bt709)
 {
-	static const int32_t full[9] = { 19595, 38470, 7471, -11058, -21710, 32768, 32768, -27439, -5329 };
-	static const int32_t video[9] = { 16829, 33039, 6416, -9714, -19070, 28784, 28784, -24103, -4681 };
-	const int32_t *k = video_range ? video : full;
+	static const int32_t bt601_full[9] = { 19595, 38470, 7471, -11058, -21710, 32768, 32768, -27439, -5329 };
+	static const int32_t bt601_video[9] = { 16829, 33039, 6416, -9714, -19070, 28784, 28784, -24103, -4681 };
+	static const int32_t bt709_full[9] = { 13933, 46871, 4732, -7509, -25259, 32768, 32768, -29763, -3005 };
+	static const int32_t bt709_video[9] = { 11966, 40254, 4064, -6596, -22188, 28784, 28784, -26145, -2639 };
+	const int32_t *k = bt709 ? (video_range ? bt709_video : bt709_full) :
+	    (video_range ? bt601_video : bt601_full);
 	int32_t oy = (video_range ? 16 << 16 : 0) + (1 << 15);
 
 	for (int l = 0; l < 2; l++) {
@@ -876,8 +880,9 @@ isp_expand_10bit_plane(uint8_t *plane, size_t stride, uint32_t width, uint32_t h
 }
 
 void
-isp_render_nv12(const struct isp *isp, const struct annibale_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
-    uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row, bool video_range)
+isp_render_nv12_color(const struct isp *isp, const struct annibale_camera_frame *f, const uint8_t *raw, uint8_t *y,
+    size_t y_stride, uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row,
+    bool video_range, bool bt709)
 {
 	uint8_t line[2][3 * 8192];
 
@@ -891,8 +896,15 @@ isp_render_nv12(const struct isp *isp, const struct annibale_camera_frame *f, co
 		render_line(isp, f, raw, width, height, row, line[0], &lines);
 		render_line(isp, f, raw, width, height, second ? row + 1 : row, line[1], &lines);
 		nv12_pair(line[0], line[1], width, y + (size_t)row * y_stride, second ? y + (size_t)(row + 1) * y_stride : NULL,
-		    uv + (size_t)(row / 2) * uv_stride, video_range);
+		    uv + (size_t)(row / 2) * uv_stride, video_range, bt709);
 	}
+}
+
+void
+isp_render_nv12(const struct isp *isp, const struct annibale_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
+    uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row, bool video_range)
+{
+	isp_render_nv12_color(isp, f, raw, y, y_stride, uv, uv_stride, width, height, first_row, end_row, video_range, false);
 }
 
 void
@@ -987,7 +999,7 @@ isp_render_full_nv12(const struct isp *isp, const struct annibale_camera_frame *
 		full_line(isp, f, above, row, colour, &p, rgb[0]);
 		full_line(isp, f, below, second ? row + 1 : row, colour, &p, rgb[1]);
 		nv12_pair(rgb[0], rgb[1], width, y + (size_t)row * y_stride, second ? y + (size_t)(row + 1) * y_stride : NULL,
-		    uv + (size_t)(row / 2) * uv_stride, video_range);
+		    uv + (size_t)(row / 2) * uv_stride, video_range, false);
 	}
 }
 
@@ -1003,8 +1015,9 @@ demosaic_row(const struct isp *isp, const struct annibale_camera_frame *f, const
 }
 
 void
-isp_render_still_nv12(const struct isp *isp, const struct annibale_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
-    uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row, bool video_range)
+isp_render_still_nv12_color(const struct isp *isp, const struct annibale_camera_frame *f, const uint8_t *raw, uint8_t *y,
+    size_t y_stride, uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row,
+    bool video_range, bool bt709)
 {
 	uint32_t x0, y0, cw, ch, fw = f->width;
 	int colour[4];
@@ -1085,8 +1098,15 @@ isp_render_still_nv12(const struct isp *isp, const struct annibale_camera_frame 
 		bool second = row + 1 < height;
 
 		nv12_pair(out[0], out[1], width, y + (size_t)row * y_stride, second ? y + (size_t)(row + 1) * y_stride : NULL,
-		    uv + (size_t)(row / 2) * uv_stride, video_range);
+		    uv + (size_t)(row / 2) * uv_stride, video_range, bt709);
 	}
+}
+
+void
+isp_render_still_nv12(const struct isp *isp, const struct annibale_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
+    uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row, bool video_range)
+{
+	isp_render_still_nv12_color(isp, f, raw, y, y_stride, uv, uv_stride, width, height, first_row, end_row, video_range, false);
 }
 
 #include "camera_isp_tuning.inc"
