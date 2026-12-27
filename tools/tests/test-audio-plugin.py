@@ -160,7 +160,7 @@ static OSStatus output(void) {
 
 int main(int argc, char **argv) {
     assert(argc == 2);
-    if (!strcmp(argv[1], "missing_device")) device_available = false;
+    if (!strcmp(argv[1], "missing_device") || !strcmp(argv[1], "late_sink_and_route_mute_recovery")) device_available = false;
     setup();
     start(OBJECT_SPEAKER);
     if (!strcmp(argv[1], "write_full")) {
@@ -238,12 +238,14 @@ int main(int argc, char **argv) {
         assert(prop_notes[2].obj == OBJECT_SPEAKER && prop_notes[2].sel == kAudioDevicePropertyVolumeScalar && prop_notes[2].scope == kAudioObjectPropertyScopeOutput);
         assert(prop_notes[3].obj == OBJECT_SPEAKER && prop_notes[3].sel == PROP_VIRTUAL_MASTER_VOL && prop_notes[3].scope == kAudioObjectPropertyScopeOutput);
         assert(prop_notes[4].obj == OBJECT_SPEAKER && prop_notes[4].sel == kAudioDevicePropertyVolumeDecibels && prop_notes[4].scope == kAudioObjectPropertyScopeOutput);
-        /* Set mute -> kernel muted=1 + notifies OBJECT_SPEAKER mute in Output scope */
+        /* Set mute -> kernel muted=1 + notifies OBJECT_SPEAKER_MUTE ('bcvl') and OBJECT_SPEAKER ('mute') */
         UInt32 muted = 1;
         prop_note_count = 0;
         assert((*plugin)->SetPropertyData(plugin, OBJECT_SPEAKER, 1, &mute_out, 0, NULL, sizeof(muted), &muted) == 0);
         assert(ioctl_vol_calls == 3 && last_vol_below == 192 && last_vol_muted == 1);
-        assert(prop_note_count == 1 && prop_notes[0].obj == OBJECT_SPEAKER && prop_notes[0].sel == kAudioDevicePropertyMute && prop_notes[0].scope == kAudioObjectPropertyScopeOutput);
+        assert(prop_note_count == 2);
+        assert(prop_notes[0].obj == OBJECT_SPEAKER_MUTE && prop_notes[0].sel == kAudioBooleanControlPropertyValue && prop_notes[0].scope == kAudioObjectPropertyScopeGlobal);
+        assert(prop_notes[1].obj == OBJECT_SPEAKER && prop_notes[1].sel == kAudioDevicePropertyMute && prop_notes[1].scope == kAudioObjectPropertyScopeOutput);
         /* Unmute and set 0.0 -> muted=1; set 1.0 -> below=0, muted=0 */
         muted = 0;
         assert((*plugin)->SetPropertyData(plugin, OBJECT_SPEAKER, 1, &mute_out, 0, NULL, sizeof(muted), &muted) == 0);
@@ -473,8 +475,10 @@ int main(int argc, char **argv) {
             { OBJECT_SPEAKER, kAudioDevicePropertyVolumeRangeDecibels, kAudioObjectPropertyScopeOutput },
             { OBJECT_SPEAKER_OUTPUT, kAudioStreamPropertyPhysicalFormat, kAudioObjectPropertyScopeGlobal },
             { OBJECT_SPEAKER_VOLUME, kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyScopeGlobal },
+            { OBJECT_SPEAKER_MUTE, kAudioBooleanControlPropertyValue, kAudioObjectPropertyScopeGlobal },
             { OBJECT_RECEIVER_OUTPUT, kAudioStreamPropertyTerminalType, kAudioObjectPropertyScopeGlobal },
             { OBJECT_RECEIVER_VOLUME, kAudioLevelControlPropertyDecibelValue, kAudioObjectPropertyScopeGlobal },
+            { OBJECT_RECEIVER_MUTE, kAudioBooleanControlPropertyValue, kAudioObjectPropertyScopeGlobal },
             { OBJECT_HAWKING, kAudioDevicePropertyDeviceUID, kAudioObjectPropertyScopeGlobal },
             { OBJECT_ACTUATOR, kAudioDevicePropertyMute, kAudioObjectPropertyScopeOutput },
             { OBJECT_CODEC, kAudioDevicePropertyDataSource, kAudioObjectPropertyScopeInput },
@@ -521,9 +525,10 @@ int main(int argc, char **argv) {
         u = 0;
         size = sizeof(u);
         assert((*plugin)->GetPropertyData(plugin, OBJECT_RECEIVER, 1, &rx_mute_e0, 0, NULL, sizeof(u), &size, &u) == 0 && u == 1);
-        assert(prop_note_count == 2);
-        assert(prop_notes[0].obj == OBJECT_RECEIVER && prop_notes[0].sel == kAudioDevicePropertyMute && prop_notes[0].elem == 0);
-        assert(prop_notes[1].obj == OBJECT_RECEIVER && prop_notes[1].sel == kAudioDevicePropertyMute && prop_notes[1].elem == 3);
+        assert(prop_note_count == 3);
+        assert(prop_notes[0].obj == OBJECT_RECEIVER_MUTE && prop_notes[0].sel == kAudioBooleanControlPropertyValue && prop_notes[0].elem == 0);
+        assert(prop_notes[1].obj == OBJECT_RECEIVER && prop_notes[1].sel == kAudioDevicePropertyMute && prop_notes[1].elem == 0);
+        assert(prop_notes[2].obj == OBJECT_RECEIVER && prop_notes[2].sel == kAudioDevicePropertyMute && prop_notes[2].elem == 3);
     } else if (!strcmp(argv[1], "codec_siri_16k_rate_switch")) {
         /* VirtualAudio intersects 'nsr#' on OBJECT_CODEC with 'sfma'/'pfta' on OBJECT_CODEC_INPUT,
          * switches Borealis ('vspd') to 16 kHz when idle, and switches back to 48 kHz when shared. */
@@ -673,6 +678,121 @@ int main(int argc, char **argv) {
         /* Identical repeat write does not emit redundant source change log. */
         assert((*plugin)->SetPropertyData(plugin, OBJECT_CODEC, 1, &ssrc, 0, NULL, sizeof(four), four) == 0);
         assert(codec_source_logged == src_logs0 + 1);
+    } else if (!strcmp(argv[1], "mute_controls_and_partial_list")) {
+        /* Speaker and Receiver both expose volume ('vlme') and mute ('mute'/'togl'/'bcvl') child controls. */
+        AudioObjectPropertyAddress ctrl_list = { kAudioObjectPropertyControlList, kAudioObjectPropertyScopeGlobal, 0 };
+        AudioObjectPropertyAddress owned_list = { kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal, 0 };
+        UInt32 ids[8] = { 0 }, size = 0;
+
+        assert((*plugin)->GetPropertyDataSize(plugin, OBJECT_SPEAKER, 1, &ctrl_list, 0, NULL, &size) == 0 && size == 2 * sizeof(UInt32));
+        assert((*plugin)->GetPropertyData(plugin, OBJECT_SPEAKER, 1, &ctrl_list, 0, NULL, sizeof(ids), &size, ids) == 0);
+        assert(size == 2 * sizeof(UInt32) && ids[0] == OBJECT_SPEAKER_VOLUME && ids[1] == OBJECT_SPEAKER_MUTE);
+        /* Partial ControlList read truncates cleanly on UInt32 boundaries and rejects < 4 bytes. */
+        ids[0] = ids[1] = 0;
+        assert((*plugin)->GetPropertyData(plugin, OBJECT_SPEAKER, 1, &ctrl_list, 0, NULL, sizeof(UInt32) + 2, &size, ids) == 0);
+        assert(size == sizeof(UInt32) && ids[0] == OBJECT_SPEAKER_VOLUME && ids[1] == 0);
+        assert((*plugin)->GetPropertyData(plugin, OBJECT_SPEAKER, 1, &ctrl_list, 0, NULL, 2, &size, ids) == kAudioHardwareBadPropertySizeError);
+
+        assert((*plugin)->GetPropertyData(plugin, OBJECT_SPEAKER, 1, &owned_list, 0, NULL, sizeof(ids), &size, ids) == 0);
+        assert(size == 4 * sizeof(UInt32) && ids[2] == OBJECT_SPEAKER_VOLUME && ids[3] == OBJECT_SPEAKER_MUTE);
+
+        assert((*plugin)->GetPropertyData(plugin, OBJECT_RECEIVER, 1, &ctrl_list, 0, NULL, sizeof(ids), &size, ids) == 0);
+        assert(size == 2 * sizeof(UInt32) && ids[0] == OBJECT_RECEIVER_VOLUME && ids[1] == OBJECT_RECEIVER_MUTE);
+
+        /* Inspect metadata and bidirectional 'bcvl' <-> 'mute' sync on both Speaker and Receiver. */
+        const struct { AudioObjectID ctrl, owner; } pairs[2] = {
+            { OBJECT_SPEAKER_MUTE, OBJECT_SPEAKER },
+            { OBJECT_RECEIVER_MUTE, OBJECT_RECEIVER },
+        };
+        for (unsigned i = 0; i < 2; i++) {
+            UInt32 v = 0;
+            Boolean settable = false;
+            AudioObjectPropertyAddress bcls = { kAudioObjectPropertyBaseClass, kAudioObjectPropertyScopeGlobal, 0 };
+            AudioObjectPropertyAddress clas = { kAudioObjectPropertyClass, kAudioObjectPropertyScopeGlobal, 0 };
+            AudioObjectPropertyAddress ownr = { kAudioObjectPropertyOwner, kAudioObjectPropertyScopeGlobal, 0 };
+            AudioObjectPropertyAddress cscp = { kAudioControlPropertyScope, kAudioObjectPropertyScopeGlobal, 0 };
+            AudioObjectPropertyAddress celm = { kAudioControlPropertyElement, kAudioObjectPropertyScopeGlobal, 0 };
+            AudioObjectPropertyAddress bcvl = { kAudioBooleanControlPropertyValue, kAudioObjectPropertyScopeGlobal, 0 };
+            AudioObjectPropertyAddress dmute = { kAudioDevicePropertyMute, kAudioObjectPropertyScopeOutput, 0 };
+            size = sizeof(v);
+            assert((*plugin)->GetPropertyData(plugin, pairs[i].ctrl, 1, &bcls, 0, NULL, sizeof(v), &size, &v) == 0 && v == kAudioBooleanControlClassID);
+            assert((*plugin)->GetPropertyData(plugin, pairs[i].ctrl, 1, &clas, 0, NULL, sizeof(v), &size, &v) == 0 && v == kAudioMuteControlClassID);
+            assert((*plugin)->GetPropertyData(plugin, pairs[i].ctrl, 1, &ownr, 0, NULL, sizeof(v), &size, &v) == 0 && v == pairs[i].owner);
+            assert((*plugin)->GetPropertyData(plugin, pairs[i].ctrl, 1, &cscp, 0, NULL, sizeof(v), &size, &v) == 0 && v == kAudioObjectPropertyScopeOutput);
+            assert((*plugin)->GetPropertyData(plugin, pairs[i].ctrl, 1, &celm, 0, NULL, sizeof(v), &size, &v) == 0 && v == 0);
+            assert((*plugin)->IsPropertySettable(plugin, pairs[i].ctrl, 1, &bcvl, &settable) == 0 && settable);
+            assert((*plugin)->IsPropertySettable(plugin, pairs[i].ctrl, 1, &clas, &settable) == 0 && !settable);
+            UInt32 on = 7, off = 0, readback = 99;
+            assert((*plugin)->SetPropertyData(plugin, pairs[i].ctrl, 1, &bcvl, 0, NULL, 2, &on) == kAudioHardwareBadPropertySizeError);
+            prop_note_count = 0;
+            assert((*plugin)->SetPropertyData(plugin, pairs[i].ctrl, 1, &bcvl, 0, NULL, sizeof(on), &on) == 0);
+            size = sizeof(readback);
+            assert((*plugin)->GetPropertyData(plugin, pairs[i].ctrl, 1, &bcvl, 0, NULL, sizeof(readback), &size, &readback) == 0 && readback == 1);
+            assert((*plugin)->GetPropertyData(plugin, pairs[i].owner, 1, &dmute, 0, NULL, sizeof(readback), &size, &readback) == 0 && readback == 1);
+            assert(prop_note_count == (pairs[i].owner == OBJECT_RECEIVER ? 3u : 2u));
+            assert(prop_notes[0].obj == pairs[i].ctrl && prop_notes[0].sel == kAudioBooleanControlPropertyValue);
+            assert(prop_notes[1].obj == pairs[i].owner && prop_notes[1].sel == kAudioDevicePropertyMute && prop_notes[1].elem == 0);
+            if (pairs[i].owner == OBJECT_SPEAKER) {
+                assert(last_vol_muted == 1);
+            }
+            assert((*plugin)->SetPropertyData(plugin, pairs[i].ctrl, 1, &bcvl, 0, NULL, sizeof(off), &off) == 0);
+            assert((*plugin)->GetPropertyData(plugin, pairs[i].owner, 1, &dmute, 0, NULL, sizeof(readback), &size, &readback) == 0 && readback == 0);
+        }
+    } else if (!strcmp(argv[1], "volume_nan_and_inf_bounds")) {
+        AudioObjectPropertyAddress vol_out = { kAudioDevicePropertyVolumeScalar, kAudioObjectPropertyScopeOutput, 0 };
+        AudioObjectPropertyAddress vold_out = { kAudioDevicePropertyVolumeDecibels, kAudioObjectPropertyScopeOutput, 0 };
+        AudioObjectPropertyAddress s2db = { kAudioLevelControlPropertyConvertScalarToDecibels, kAudioObjectPropertyScopeGlobal, 0 };
+        AudioObjectPropertyAddress db2s = { kAudioLevelControlPropertyConvertDecibelsToScalar, kAudioObjectPropertyScopeGlobal, 0 };
+        Float32 nan_v = NAN, ninf_v = -INFINITY, pinf_v = INFINITY, cur = 0.0f;
+        UInt32 size = sizeof(cur);
+        unsigned calls0 = ioctl_vol_calls;
+
+        /* NaN writes fail closed without mutating volume or issuing a bogus 0 dB unmuted ioctl. */
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_SPEAKER, 1, &vol_out, 0, NULL, sizeof(nan_v), &nan_v) == kAudioHardwareIllegalOperationError);
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_SPEAKER, 1, &vold_out, 0, NULL, sizeof(nan_v), &nan_v) == kAudioHardwareIllegalOperationError);
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_SPEAKER_VOLUME, 1, &(AudioObjectPropertyAddress){ kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyScopeGlobal, 0 }, 0, NULL, sizeof(nan_v), &nan_v) == kAudioHardwareIllegalOperationError);
+        assert(ioctl_vol_calls == calls0 && volume == 1.0f && last_vol_muted == 0);
+
+        /* NaN conversion queries return silent finite bounds instead of NaN. */
+        Float32 conv = NAN;
+        size = sizeof(conv);
+        assert((*plugin)->GetPropertyData(plugin, OBJECT_SPEAKER_VOLUME, 1, &s2db, 0, NULL, sizeof(conv), &size, &conv) == 0 && conv == -48.0f);
+        conv = NAN;
+        assert((*plugin)->GetPropertyData(plugin, OBJECT_SPEAKER_VOLUME, 1, &db2s, 0, NULL, sizeof(conv), &size, &conv) == 0 && conv == 0.0f);
+
+        /* -Inf dB or scalar clamps to 0.0 (muted=1, below=384); +Inf clamps to 1.0 (muted=0, below=0). */
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_SPEAKER, 1, &vold_out, 0, NULL, sizeof(ninf_v), &ninf_v) == 0);
+        assert(volume == 0.0f && last_vol_below == 384 && last_vol_muted == 1);
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_SPEAKER, 1, &vol_out, 0, NULL, sizeof(pinf_v), &pinf_v) == 0);
+        assert(volume == 1.0f && last_vol_below == 0 && last_vol_muted == 0);
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_SPEAKER, 1, &vol_out, 0, NULL, sizeof(ninf_v), &ninf_v) == 0);
+        assert(volume == 0.0f && last_vol_below == 384 && last_vol_muted == 1);
+    } else if (!strcmp(argv[1], "late_sink_and_route_mute_recovery")) {
+        /* Initialized with device_available=false: sink < 0, first write fails; after device appears, StartIO reopens sink and syncs pending state. */
+        assert(sink < 0 && output() == kAudioHardwareUnspecifiedError && device_writes == 0);
+        stop(OBJECT_SPEAKER);
+        AudioObjectPropertyAddress bcvl = { kAudioBooleanControlPropertyValue, kAudioObjectPropertyScopeGlobal, 0 };
+        UInt32 on = 1, off = 0;
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_SPEAKER_MUTE, 1, &bcvl, 0, NULL, sizeof(on), &on) == 0);
+        assert(ioctl_route_calls == 0 && ioctl_vol_calls == 0);
+        device_available = true;
+        start(OBJECT_SPEAKER);
+        assert(sink >= 0 && ioctl_route_calls == 1 && last_route == ANNIBALE_AUDIO_ROUTE_SPEAKER);
+        assert(ioctl_vol_calls == 1 && last_vol_muted == 1);
+        assert(output() == 0 && device_writes == 1);
+
+        /* Route switch failure invalidates route; mute toggled via OBJECT_SPEAKER_MUTE while invalidated syncs on Speaker recovery. */
+        start(OBJECT_RECEIVER);
+        route_fails = true;
+        assert((*plugin)->DoIOOperation(plugin, OBJECT_RECEIVER, OBJECT_RECEIVER_OUTPUT, 1,
+            kAudioServerPlugInIOOperationWriteMix, 6, NULL, (void *)pcm, NULL) == kAudioHardwareUnspecifiedError);
+        stop(OBJECT_RECEIVER);
+        unsigned vol_before = ioctl_vol_calls;
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_SPEAKER_MUTE, 1, &bcvl, 0, NULL, sizeof(off), &off) == 0);
+        assert(ioctl_vol_calls == vol_before);
+        route_fails = false;
+        assert(output() == 0 && device_writes == 2 && last_route == ANNIBALE_AUDIO_ROUTE_SPEAKER);
+        assert(ioctl_vol_calls == vol_before + 1 && last_vol_muted == 0);
     } else return 2;
     stop(OBJECT_SPEAKER);
     puts("audio plugin case passed");
@@ -699,7 +819,8 @@ class AudioPluginTest(unittest.TestCase):
                  'missing_device', 'clock_restart', 'shared_clock', 'speaker_statistics',
                  'volume_scope_and_notify', 'actuator_physical_device', 'actuator_one_channel', 'codec_four_mics',
                  'receiver_route', 'receiver_route_failure', 'element_boundaries', 'codec_siri_16k_rate_switch',
-                 'diagnostic_visibility')
+                 'diagnostic_visibility', 'mute_controls_and_partial_list', 'volume_nan_and_inf_bounds',
+                 'late_sink_and_route_mute_recovery')
         for case in cases:
             with self.subTest(case=case):
                 result = subprocess.run([str(self.binary), case], capture_output=True, text=True, timeout=5)

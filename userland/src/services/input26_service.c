@@ -198,6 +198,7 @@ static uint64_t spu6_last_dispatch_us;
 static uint32_t spu6_dispatch_count;
 static uint64_t spu6_registry_id;
 static int spu6_post_fd = -1;
+static void input26_pedometer_set_report_interval(int64_t interval_us);
 static struct input26_motion_fusion spu6_fusion;
 static struct input26_spu_motion_report spu6_fusion_report;
 static uint64_t spu6_fusion_report_timestamp;
@@ -452,6 +453,9 @@ service_set_property(__unused void *target, void *refcon, IOHIDServiceClientRef 
                 if (srv->spu_usage == 5) {
                     atomic_store(&spu6_report_interval_us, (int64_t)asked);
                     say("input26: SPU motion 5 report interval us=%.0f\n", asked);
+                } else if (srv->spu_usage == 1) {
+                    input26_pedometer_set_report_interval((int64_t)asked);
+                    say("input26: SPU pedometer 1 report interval us=%.0f\n", asked);
                 }
             }
         }
@@ -1006,6 +1010,8 @@ dispatch_orientation(int orientation, uint64_t ts)
 	return sent;
 }
 
+#include "input26_pedometer.inc"
+
 /* CLSensorFusionServiceSPU::populateDeviceMotion type 3 carries the
  * initialized 6-axis motion state in a 52-byte vendor-defined payload. */
 static IOHIDEventRef
@@ -1046,24 +1052,10 @@ dispatch_spu6_motion(void)
 	if (event == NULL) {
 		return;
 	}
-	CFDataRef serialized = IOHIDEventCreateData(NULL, event);
-	if (serialized != NULL) {
-		CFIndex length = CFDataGetLength(serialized);
-		if (spu6_post_fd < 0) {
-			spu6_post_fd = open(ANNIBALE_SENSORS_DEVICE, O_RDONLY | O_NONBLOCK);
-		}
-		if (spu6_post_fd >= 0 && spu6_registry_id != 0 && length > 0 &&
-		    length <= (CFIndex)sizeof(((struct annibale_spu_event *)0)->data)) {
-			struct annibale_spu_event posted;
-			posted.registry_id = spu6_registry_id;
-			posted.length = (uint32_t)length;
-			memcpy(posted.data, CFDataGetBytePtr(serialized), (size_t)length);
-			int result = ioctl(spu6_post_fd, ANNIBALE_SENSORS_SPU_EVENT, &posted);
-			if (spu6_dispatch_count == 0) {
-				say("input26: spu6 post length=%ld result=%d\n", (long)length, result);
-			}
-		}
-		CFRelease(serialized);
+	CFIndex length = 0;
+	int result = input26_spu_post_event(&spu6_post_fd, spu6_registry_id, event, &length);
+	if (spu6_dispatch_count == 0 && length > 0) {
+		say("input26: spu6 post length=%ld result=%d\n", (long)length, result);
 	}
 	bool sent = IOHIDVirtualServiceClientDispatchEvent(service, event);
 	CFRelease(event);
@@ -1144,6 +1136,7 @@ poll_motion(void)
 		}
 	}
 	dispatch_spu6_motion();
+	input26_pedometer_poll(motion_aux_services[4]);
 }
 
 static void
@@ -1152,6 +1145,7 @@ start_motion_services(IOHIDEventSystemClientRef client, IOHIDServiceClientRef pr
 	atomic_store(&motion_report_interval_us[0], -1);
 	atomic_store(&motion_report_interval_us[1], -1);
 	input26_motion_fusion_reset(&spu6_fusion);
+	input26_pedometer_reset();
 	spu6_fusion_dispatched_sequence = 0;
 	uint64_t prox_registry_id = 0;
 	spu_registry_id(prox_service, &prox_registry_id);
@@ -1193,8 +1187,10 @@ start_motion_services(IOHIDEventSystemClientRef client, IOHIDServiceClientRef pr
 			next_registry_id++;
 		}
 	}
+	spu_registry_id(motion_aux_services[4], &pedometer_state.registry_id);
 	spu_registry_id(motion_aux_services[7], &spu6_registry_id);
-	say("input26: spu6 registry=%llu\n", (unsigned long long)spu6_registry_id);
+	say("input26: spu6 registry=%llu pedometer registry=%llu\n",
+	    (unsigned long long)spu6_registry_id, (unsigned long long)pedometer_state.registry_id);
 	say("input26: motion services accel=%p gyro=%p\n",
 	    (void *)motion_accel_service, (void *)motion_gyro_service);
 }

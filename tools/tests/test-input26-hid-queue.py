@@ -129,6 +129,7 @@ fixture_ioctl(int fd, unsigned long op, ...)
     }
     if (op == ANNIBALE_SENSORS_GET_THERMAL_V1 ||
         op == ANNIBALE_SENSORS_GET_STORAGE_THERMAL_V1 ||
+        op == ANNIBALE_SENSORS_GET_PEDOMETER_V1 ||
         op == ANNIBALE_SENSORS_GET_ENVIRONMENT_V3) {
         errno = ENOTTY;
         return -1;
