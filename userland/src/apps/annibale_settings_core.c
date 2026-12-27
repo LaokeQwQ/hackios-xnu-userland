@@ -601,13 +601,14 @@ ann_settings_serialize_plist(const struct ann_settings_state *st, char *buf, siz
 	    "<plist version=\"1.0\">\n"
 	    "<dict>\n"
 	    "\t<key>schema_version</key>\n"
-	    "\t<integer>1</integer>\n") != 0) {
+	    "\t<integer>2</integer>\n") != 0) {
 		return -1;
 	}
 
+	/* Sparse overrides: emit only persisted keys that differ from their current default. */
 	for (size_t i = 0; i < ANN_SET_COUNT; i++) {
 		const struct ann_setting_desc *d = &kCatalog[i];
-		if ((d->flags & ANN_FLAG_PERSIST) == 0) {
+		if ((d->flags & ANN_FLAG_PERSIST) == 0 || st->values[i] == d->default_val) {
 			continue;
 		}
 		char line[160];
@@ -630,6 +631,16 @@ ann_settings_serialize_plist(const struct ann_settings_state *st, char *buf, siz
 	return (int)pos;
 }
 
+static bool
+is_v1_promoted_zero_default(enum ann_setting_id id)
+{
+	return id == ANN_SET_FB_PCC ||
+	    id == ANN_SET_ADRENO8_GOVERNOR ||
+	    id == ANN_SET_FB_RELBUF ||
+	    id == ANN_SET_FB_FRAMEPHASE ||
+	    id == ANN_SET_LAUNCH_BOOST;
+}
+
 static const char *
 skip_ws(const char *p, const char *end)
 {
@@ -647,8 +658,12 @@ starts_with_n(const char *p, const char *end, const char *lit)
 }
 
 bool
-ann_settings_parse_plist(const char *xml, size_t len, struct ann_settings_state *st)
+ann_settings_parse_plist_version(const char *xml, size_t len, struct ann_settings_state *st,
+    int32_t *out_schema_ver)
 {
+	if (out_schema_ver != NULL) {
+		*out_schema_ver = 0;
+	}
 	if (xml == NULL || st == NULL || len == 0 || len >= 16384) {
 		return false;
 	}
@@ -658,6 +673,12 @@ ann_settings_parse_plist(const char *xml, size_t len, struct ann_settings_state 
 
 	struct ann_settings_state parsed;
 	ann_settings_init_defaults(&parsed);
+	bool present[ANN_SET_COUNT];
+	int32_t raw_vals[ANN_SET_COUNT];
+	memset(present, 0, sizeof(present));
+	memset(raw_vals, 0, sizeof(raw_vals));
+	bool saw_schema = false;
+	int32_t schema_ver = 0;
 
 	const char *end = copy + len;
 	const char *dict = strstr(copy, "<dict>");
@@ -737,13 +758,34 @@ ann_settings_parse_plist(const char *xml, size_t len, struct ann_settings_state 
 		}
 
 		saw_any = true;
-		if (!has_val || strcmp(key, "schema_version") == 0) {
+		if (!has_val) {
+			continue;
+		}
+		if (strcmp(key, "schema_version") == 0) {
+			if (val <= 0) {
+				return false;
+			}
+			saw_schema = true;
+			schema_ver = val;
 			continue;
 		}
 		const struct ann_setting_desc *d = ann_settings_find(key);
 		if (d != NULL && (d->flags & ANN_FLAG_PERSIST) != 0 && ann_setting_value_valid(d, val)) {
-			parsed.values[d->id] = val;
+			present[d->id] = true;
+			raw_vals[d->id] = val;
 		}
+	}
+
+	bool migrate_v1 = (saw_schema && schema_ver == 1);
+	for (size_t i = 0; i < ANN_SET_COUNT; i++) {
+		if (!present[i]) {
+			continue;
+		}
+		/* Legacy dense v1 plists wrote every default 0 to disk; drop stale promoted v1 defaults. */
+		if (migrate_v1 && is_v1_promoted_zero_default((enum ann_setting_id)i) && raw_vals[i] == 0) {
+			continue;
+		}
+		parsed.values[i] = raw_vals[i];
 	}
 
 	struct ann_island_rect island;
@@ -755,7 +797,16 @@ ann_settings_parse_plist(const char *xml, size_t len, struct ann_settings_state 
 		return false;
 	}
 	*st = parsed;
+	if (out_schema_ver != NULL) {
+		*out_schema_ver = saw_schema ? schema_ver : 0;
+	}
 	return true;
+}
+
+bool
+ann_settings_parse_plist(const char *xml, size_t len, struct ann_settings_state *st)
+{
+	return ann_settings_parse_plist_version(xml, len, st, NULL);
 }
 
 static int
@@ -864,8 +915,12 @@ ann_settings_save_plist(const char *path, const struct ann_settings_state *st)
 }
 
 int
-ann_settings_load_plist(const char *path, struct ann_settings_state *st)
+ann_settings_load_plist_version(const char *path, struct ann_settings_state *st,
+    int32_t *out_schema_ver)
 {
+	if (out_schema_ver != NULL) {
+		*out_schema_ver = 0;
+	}
 	if (path == NULL || st == NULL) {
 		return EINVAL;
 	}
@@ -893,9 +948,15 @@ ann_settings_load_plist(const char *path, struct ann_settings_state *st)
 	}
 	close(fd);
 	xml[total] = '\0';
-	if (!ann_settings_parse_plist(xml, total, st)) {
+	if (!ann_settings_parse_plist_version(xml, total, st, out_schema_ver)) {
 		ann_settings_init_defaults(st);
 		return EFTYPE;
 	}
 	return 0;
+}
+
+int
+ann_settings_load_plist(const char *path, struct ann_settings_state *st)
+{
+	return ann_settings_load_plist_version(path, st, NULL);
 }

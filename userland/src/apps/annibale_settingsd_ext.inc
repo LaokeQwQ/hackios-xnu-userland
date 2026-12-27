@@ -110,7 +110,8 @@ ann_settingsd_sync_exec_inject(struct ann_daemon_ctx *ctx)
 static int
 ann_settingsd_load_and_apply_boot(struct ann_daemon_ctx *ctx)
 {
-	int load_rc = ann_settings_load_plist(ctx->plist_path, &ctx->state);
+	int32_t schema_ver = 0;
+	int load_rc = ann_settings_load_plist_version(ctx->plist_path, &ctx->state, &schema_ver);
 	if (load_rc != 0 && load_rc != ENOENT) {
 		fprintf(stderr, "annibale-settingsd: plist %s invalid (rc=%d), using defaults\n",
 		    ctx->plist_path, load_rc);
@@ -129,6 +130,12 @@ ann_settingsd_load_and_apply_boot(struct ann_daemon_ctx *ctx)
 		memset(&ctx->last_boot, 0, sizeof(ctx->last_boot));
 		if (args_rc == 0 && rc == 0) rc = set_next_safemode(ctx, "");
 	} else {
+		if (load_rc == 0 && schema_ver == 1) {
+			int mig_rc = ann_settings_save_plist(ctx->plist_path, &ctx->state);
+			if (mig_rc != 0) {
+				fprintf(stderr, "annibale-settingsd: schema v1->v2 migration save rc=%d\n", mig_rc);
+			}
+		}
 		ann_settingsd_apply_all(ctx, true, ANN_GROUP_COUNT, &ctx->last_boot);
 		bool crash_sm = ann_sm_read_active(ctx->sm_active_path, NULL);
 		(void)ann_jbd_boot_start(&ctx->jbd, &ctx->jb_paths, false, crash_sm, NULL);

@@ -90,6 +90,12 @@ struct mock_state {
     int32_t live_battery_only;
     int32_t live_overlay;
     int32_t live_overlay_items;
+    int fb_pcc_writes;
+    int32_t last_fb_pcc;
+    int launch_boost_writes;
+    int32_t last_launch_boost;
+    int framephase_writes;
+    int governor_writes;
 };
 
 static int mock_get_bootargs(void *opaque, const char *name, char *buf, size_t cap) {
@@ -126,6 +132,16 @@ static int mock_sysctl_set_int(void *opaque, const char *name, int32_t val) {
         m->live_overlay = val;
     } else if (strcmp(name, "kern.annibale.fb_overlay_items") == 0) {
         m->live_overlay_items = val;
+    } else if (strcmp(name, "kern.annibale.fb_pcc") == 0) {
+        m->fb_pcc_writes++;
+        m->last_fb_pcc = val;
+    } else if (strcmp(name, "kern.annibale.launch_boost") == 0) {
+        m->launch_boost_writes++;
+        m->last_launch_boost = val;
+    } else if (strcmp(name, "kern.annibale.fb_framephase") == 0) {
+        m->framephase_writes++;
+    } else if (strcmp(name, "kern.annibale.adreno8_governor") == 0) {
+        m->governor_writes++;
     }
     if (m->simulate_missing_island && strcmp(name, "kern.annibale.fb_island") == 0) {
         return ENOENT;
@@ -322,10 +338,11 @@ static void test_bootargs_allowlist_and_denylist(void) {
     assert(ann_settings_build_bootargs(&st, ba, sizeof(ba)) == 0);
     assert(ba[0] == '\0');
 
-    /* Non-default allowlisted keys emit deterministically (nfc defaults to 0 per annibale_nfc.c:331) */
+    /* Non-default allowlisted keys emit deterministically (nfc defaults to 0, fb_relbuf defaults to 1) */
     assert(st.values[ANN_SET_NFC_ENABLED] == 0);
+    assert(st.values[ANN_SET_FB_RELBUF] == 1);
     assert(ann_settings_set_value(&st, ANN_SET_SYSSLEEP, 1));
-    assert(ann_settings_set_value(&st, ANN_SET_FB_RELBUF, 1));
+    assert(ann_settings_set_value(&st, ANN_SET_FB_RELBUF, 0));
     assert(ann_settings_set_value(&st, ANN_SET_TORCH_MAX_S, 300));
     assert(ann_settings_set_value(&st, ANN_SET_NFC_ENABLED, 1));
     int n = ann_settings_build_bootargs(&st, ba, sizeof(ba));
@@ -333,7 +350,7 @@ static void test_bootargs_allowlist_and_denylist(void) {
     assert(strstr(ba, "torch_max_s=300") != NULL);
     assert(strstr(ba, "nfc=1") != NULL);
     assert(strstr(ba, "syssleep=1") != NULL);
-    assert(strstr(ba, "fb_relbuf=1") != NULL);
+    assert(strstr(ba, "fb_relbuf=0") != NULL);
 
     /* Hard denylist refuses every boot-critical key */
     const char *forbidden[] = {
@@ -370,20 +387,36 @@ static void test_plist_persistence(const char *tmpdir) {
     assert(loaded.values[ANN_SET_FOD_STYLE] == ANN_FOD_STYLE_LIQUID_GLASS);
     assert(loaded.values[ANN_SET_FOD_COLOR_PRESET] == ANN_FOD_COLOR_WHITE);
     assert(loaded.values[ANN_SET_FB_OVERLAY_ITEMS] == 0);
-    assert(loaded.values[ANN_SET_LAUNCH_BOOST] == 0);
-    assert(loaded.values[ANN_SET_FB_FRAMEPHASE] == 0);
+    assert(loaded.values[ANN_SET_LAUNCH_BOOST] == 1);
+    assert(loaded.values[ANN_SET_FB_FRAMEPHASE] == 1);
     assert(loaded.values[ANN_SET_FB_PCC] == 1);
+    assert(loaded.values[ANN_SET_ADRENO8_GOVERNOR] == 1);
+    assert(loaded.values[ANN_SET_FB_RELBUF] == 1);
     assert(loaded.values[ANN_SET_FOD_SCALE_PCT] == 120);
     /* An explicit choice from the previous release survives a default change. */
     const char *ring = "<dict><key>fod_style</key><integer>1</integer></dict>";
     assert(ann_settings_parse_plist(ring, strlen(ring), &loaded));
     assert(loaded.values[ANN_SET_FOD_STYLE] == ANN_FOD_STYLE_MINIMAL_RING);
+
+    /* Sparse v2 defaults-only serialization emits only schema_version=2 and parses cleanly. */
+    ann_settings_init_defaults(&st);
+    char def_xml[2048];
+    int def_len = ann_settings_serialize_plist(&st, def_xml, sizeof(def_xml));
+    assert(def_len > 0);
+    assert(strstr(def_xml, "<key>schema_version</key>\n\t<integer>2</integer>") != NULL);
+    assert(strstr(def_xml, "<key>fb_pcc</key>") == NULL);
+    assert(strstr(def_xml, "<key>fb_overlay</key>") == NULL);
+    int32_t parsed_ver = 0;
+    assert(ann_settings_parse_plist_version(def_xml, (size_t)def_len, &loaded, &parsed_ver));
+    assert(parsed_ver == 2);
+    assert(loaded.values[ANN_SET_FB_PCC] == 1);
+
     ann_settings_init_defaults(&st);
     assert(st.values[ANN_SET_FOD_STYLE] == ANN_FOD_STYLE_LIQUID_GLASS);
     assert(ann_settings_set_value(&st, ANN_SET_FB_OVERLAY, 2));
     assert(ann_settings_set_value(&st, ANN_SET_FB_OVERLAY_ITEMS, 5));
-    assert(ann_settings_set_value(&st, ANN_SET_LAUNCH_BOOST, 1));
-    assert(ann_settings_set_value(&st, ANN_SET_FB_FRAMEPHASE, 1));
+    assert(ann_settings_set_value(&st, ANN_SET_LAUNCH_BOOST, 0));
+    assert(ann_settings_set_value(&st, ANN_SET_FB_FRAMEPHASE, 0));
     assert(ann_settings_set_value(&st, ANN_SET_FB_PCC, 0));
     assert(ann_settings_set_value(&st, ANN_SET_FOD_STYLE, ANN_FOD_STYLE_CLASSIC));
     assert(ann_settings_set_value(&st, ANN_SET_FOD_COLOR_PRESET, ANN_FOD_COLOR_CYAN));
@@ -396,11 +429,12 @@ static void test_plist_persistence(const char *tmpdir) {
     assert(ann_settings_set_value(&st, ANN_SET_SYSSLEEP, 1));
 
     assert(ann_settings_save_plist(ppath, &st) == 0);
-    assert(ann_settings_load_plist(ppath, &loaded) == 0);
+    assert(ann_settings_load_plist_version(ppath, &loaded, &parsed_ver) == 0);
+    assert(parsed_ver == 2);
     assert(loaded.values[ANN_SET_FB_OVERLAY] == 2);
     assert(loaded.values[ANN_SET_FB_OVERLAY_ITEMS] == 5);
-    assert(loaded.values[ANN_SET_LAUNCH_BOOST] == 1);
-    assert(loaded.values[ANN_SET_FB_FRAMEPHASE] == 1);
+    assert(loaded.values[ANN_SET_LAUNCH_BOOST] == 0);
+    assert(loaded.values[ANN_SET_FB_FRAMEPHASE] == 0);
     assert(loaded.values[ANN_SET_FB_PCC] == 0);
     assert(loaded.values[ANN_SET_FOD_STYLE] == ANN_FOD_STYLE_CLASSIC);
     assert(loaded.values[ANN_SET_FOD_COLOR_PRESET] == ANN_FOD_COLOR_CYAN);
@@ -414,10 +448,86 @@ static void test_plist_persistence(const char *tmpdir) {
     /* Verify exact kernel-aligned defaults survived round-trip */
     assert(loaded.values[ANN_SET_FB_STILL] == 2);
     assert(loaded.values[ANN_SET_FB_FRAMEINFO_HOLD] == 1);
-    assert(loaded.values[ANN_SET_ADRENO8_GOVERNOR] == 0);
+    assert(loaded.values[ANN_SET_ADRENO8_GOVERNOR] == 1);
+    assert(loaded.values[ANN_SET_FB_RELBUF] == 1);
     assert(loaded.values[ANN_SET_GPU_TARGET] == 600);
     assert(loaded.values[ANN_SET_CPU_IDLE_DEPTH] == 3);
     assert(loaded.values[ANN_SET_UFS_NATIVE_SPIN] == 250);
+
+    /* Legacy schema_version=1 upgrade migration (including schema_version placed after keys). */
+    char v1path[512];
+    snprintf(v1path, sizeof(v1path), "%s/legacy-v1.plist", tmpdir);
+    FILE *v1f = fopen(v1path, "w");
+    assert(v1f != NULL);
+    fputs("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+          "<plist version=\"1.0\"><dict>\n"
+          "\t<key>fb_pcc</key><false/>\n"
+          "\t<key>adreno8_governor</key><integer>0</integer>\n"
+          "\t<key>fb_relbuf</key><false/>\n"
+          "\t<key>fb_framephase</key><false/>\n"
+          "\t<key>launch_boost</key><false/>\n"
+          "\t<key>fb_overlay</key><integer>1</integer>\n"
+          "\t<key>fb_overlay_items</key><integer>225</integer>\n"
+          "\t<key>annibale_usb</key><true/>\n"
+          "\t<key>fod_style</key><integer>1</integer>\n"
+          "\t<key>mescal_enabled</key><false/>\n"
+          "\t<key>schema_version</key><integer>1</integer>\n"
+          "</dict></plist>\n", v1f);
+    fclose(v1f);
+
+    struct mock_state mig_mock;
+    memset(&mig_mock, 0, sizeof(mig_mock));
+    struct ann_daemon_ctx mig_ctx;
+    ann_daemon_ctx_init(&mig_ctx);
+    snprintf(mig_ctx.plist_path, sizeof(mig_ctx.plist_path), "%s", v1path);
+    snprintf(mig_ctx.mescal_flag_path, sizeof(mig_ctx.mescal_flag_path), "%s/mig-mescal.off", tmpdir);
+    snprintf(mig_ctx.jb_paths.store_dir, sizeof(mig_ctx.jb_paths.store_dir), "%s/mig-jb/procursus", tmpdir);
+    snprintf(mig_ctx.jb_paths.jb_link, sizeof(mig_ctx.jb_paths.jb_link), "%s/mig-jb-link", tmpdir);
+    snprintf(mig_ctx.jb_paths.jb_flag, sizeof(mig_ctx.jb_paths.jb_flag), "%s/mig-jb.en", tmpdir);
+    snprintf(mig_ctx.jb_paths.tweaks_flag, sizeof(mig_ctx.jb_paths.tweaks_flag), "%s/mig-tw.en", tmpdir);
+    snprintf(mig_ctx.sm_active_path, sizeof(mig_ctx.sm_active_path), "%s/mig-sm.act", tmpdir);
+    mig_ctx.ops.sysctl_get_str = mock_get_bootargs;
+    mig_ctx.ops.sysctl_get_int = mock_sysctl_get_int;
+    mig_ctx.ops.sysctl_set_int = mock_sysctl_set_int;
+    mig_ctx.ops.sysctl_set_str = mock_sysctl_set_str;
+    mig_ctx.ops.notify_publish_u64 = mock_notify_publish;
+    mig_ctx.ops.nvram_set_str = mock_nvram_set;
+    mig_ctx.ops.opaque = &mig_mock;
+
+    assert(ann_settingsd_load_and_apply_boot(&mig_ctx) == 0);
+    /* All 5 stale v1 defaults promoted to 1 without clobbering kernel sysctls. */
+    assert(mig_ctx.state.values[ANN_SET_FB_PCC] == 1);
+    assert(mig_ctx.state.values[ANN_SET_ADRENO8_GOVERNOR] == 1);
+    assert(mig_ctx.state.values[ANN_SET_FB_RELBUF] == 1);
+    assert(mig_ctx.state.values[ANN_SET_FB_FRAMEPHASE] == 1);
+    assert(mig_ctx.state.values[ANN_SET_LAUNCH_BOOST] == 1);
+    assert(mig_mock.fb_pcc_writes == 0);
+    assert(mig_mock.launch_boost_writes == 0);
+    assert(mig_mock.framephase_writes == 0);
+    assert(mig_mock.governor_writes == 0);
+    /* Genuine user overrides preserved and applied. */
+    assert(mig_ctx.state.values[ANN_SET_FB_OVERLAY] == 1 && mig_mock.live_overlay == 1);
+    assert(mig_ctx.state.values[ANN_SET_FB_OVERLAY_ITEMS] == 225 && mig_mock.live_overlay_items == 225);
+    assert(mig_ctx.state.values[ANN_SET_ANNIBALE_USB] == 1);
+    assert(mig_ctx.state.values[ANN_SET_FOD_STYLE] == ANN_FOD_STYLE_MINIMAL_RING);
+    assert(mig_ctx.state.values[ANN_SET_MESCAL_ENABLED] == 0);
+    /* On-disk file was atomically migrated to sparse schema_version=2. */
+    assert(ann_settings_load_plist_version(v1path, &loaded, &parsed_ver) == 0);
+    assert(parsed_ver == 2);
+    assert(loaded.values[ANN_SET_FB_PCC] == 1);
+    assert(loaded.values[ANN_SET_FB_OVERLAY] == 1);
+    assert(loaded.values[ANN_SET_ANNIBALE_USB] == 1);
+
+    /* Explicit schema_version=2 opt-out (fb_pcc=0, launch_boost=0) survives reboot and IS applied. */
+    assert(ann_settings_set_value(&mig_ctx.state, ANN_SET_FB_PCC, 0));
+    assert(ann_settings_set_value(&mig_ctx.state, ANN_SET_LAUNCH_BOOST, 0));
+    assert(ann_settings_save_plist(v1path, &mig_ctx.state) == 0);
+    memset(&mig_mock, 0, sizeof(mig_mock));
+    assert(ann_settingsd_load_and_apply_boot(&mig_ctx) == 0);
+    assert(mig_ctx.state.values[ANN_SET_FB_PCC] == 0);
+    assert(mig_ctx.state.values[ANN_SET_LAUNCH_BOOST] == 0);
+    assert(mig_mock.fb_pcc_writes == 1 && mig_mock.last_fb_pcc == 0);
+    assert(mig_mock.launch_boost_writes == 1 && mig_mock.last_launch_boost == 0);
 
     /* Corrupt/truncated plist heals back to factory defaults */
     char badpath[512];
@@ -429,7 +539,7 @@ static void test_plist_persistence(const char *tmpdir) {
     assert(ann_settings_load_plist(badpath, &loaded) == EFTYPE);
     assert(loaded.values[ANN_SET_FB_OVERLAY] == 0);
     assert(loaded.values[ANN_SET_FB_ISLAND_W] == ANN_ISLAND_DEF_W);
-    puts("  [PASS] atomic Apple XML plist persistence & corruption self-heal");
+    puts("  [PASS] atomic Apple XML plist v2 sparse persistence, v1->v2 migration & corruption self-heal");
 }
 
 struct server_thread_arg {
@@ -656,11 +766,11 @@ static void test_daemon_socket_rpc(const char *tmpdir, const char *sockdir) {
     rpc_call(ctx.sock_path, "SET fb_overlay_items 5\n", resp, sizeof(resp));
     assert(strstr(resp, "OK fb_overlay_items=5 applied=1 reboot=0 rc=0"));
     assert(strcmp(mock.last_sysctl_name, "kern.annibale.fb_overlay_items") == 0);
-    rpc_call(ctx.sock_path, "SET launch_boost 1\n", resp, sizeof(resp));
-    assert(strstr(resp, "OK launch_boost=1 applied=1 reboot=0 rc=0"));
+    rpc_call(ctx.sock_path, "SET launch_boost 0\n", resp, sizeof(resp));
+    assert(strstr(resp, "OK launch_boost=0 applied=1 reboot=0 rc=0"));
     assert(strcmp(mock.last_sysctl_name, "kern.annibale.launch_boost") == 0);
-    rpc_call(ctx.sock_path, "SET fb_framephase 1\n", resp, sizeof(resp));
-    assert(strstr(resp, "OK fb_framephase=1 applied=1 reboot=0 rc=0"));
+    rpc_call(ctx.sock_path, "SET fb_framephase 0\n", resp, sizeof(resp));
+    assert(strstr(resp, "OK fb_framephase=0 applied=1 reboot=0 rc=0"));
     assert(strcmp(mock.last_sysctl_name, "kern.annibale.fb_framephase") == 0);
     rpc_call(ctx.sock_path, "SET fb_pcc 0\n", resp, sizeof(resp));
     assert(strstr(resp, "OK fb_pcc=0 applied=1 reboot=0 rc=0"));
@@ -671,7 +781,7 @@ static void test_daemon_socket_rpc(const char *tmpdir, const char *sockdir) {
     assert(strstr(resp, "OK group=performance "));
     assert(strcmp(mock.last_nvram_val, "syssleep=1") == 0);
     rpc_call(ctx.sock_path, "GET_ALL\n", resp, sizeof(resp));
-    assert(strstr(resp, "SET launch_boost=0\n") && strstr(resp, "SET fb_framephase=0\n"));
+    assert(strstr(resp, "SET launch_boost=1\n") && strstr(resp, "SET fb_framephase=1\n"));
     assert(strstr(resp, "SET fb_pcc=0\n") && strstr(resp, "SET fb_overlay_items=5\n"));
     rpc_call(ctx.sock_path, "SET fb_overlay_items 0\n", resp, sizeof(resp));
     rpc_call(ctx.sock_path, "GET_ALL\n", resp, sizeof(resp));
@@ -780,18 +890,25 @@ int main(int argc, char **argv) {
 
 def verify_plist_with_python(plist_path: Path) -> None:
     data = plistlib.loads(plist_path.read_bytes())
-    assert data["schema_version"] == 1
+    assert data["schema_version"] == 2
     assert data["fb_overlay"] == 2
+    assert data["fb_overlay_items"] == 5
+    assert data["launch_boost"] is False
+    assert data["fb_framephase"] is False
+    assert data["fb_pcc"] is False
     assert data["fod_style"] == 0 and data["fod_color_preset"] == 0
     assert data["fod_scale_pct"] == 120
     assert data["fod_opacity_pct"] == 80
     assert data["fb_island_w"] == 420
     assert data["mescal_enabled"] is False
     assert data["syssleep"] is True
+    # Sparse overrides: unmodified factory defaults must NOT be written to schema_version=2 plist.
+    for omitted in ("fb_still", "gpu_target", "cpu_idle_depth", "adreno8_governor", "fb_relbuf", "fb_island_x"):
+        assert omitted not in data, f"unmodified default {omitted} must be omitted from v2 sparse plist"
     assert "battery_only" not in data, "runtime-only battery_only must not be written to plist"
     assert "battery_unplugged" not in data, "runtime-only battery_unplugged must not be written to plist"
     assert "ddr_sleep_mode" not in data, "runtime-only ddr_sleep_mode must not be written to plist"
-    print("  [PASS] Python plistlib.loads() verified Apple XML 1.0 schema")
+    print("  [PASS] Python plistlib.loads() verified sparse Apple XML 1.0 schema_version=2")
 
 
 def verify_manifest_plists() -> None:

@@ -20,6 +20,7 @@ extern "C" {
 #define ANN_SETTINGS_SOCK_DEFAULT       "/private/var/run/annibale-settingsd.sock"
 #define ANN_SETTINGS_NVRAM_KEY          "annibale-boot-args"
 #define ANN_SETTINGS_FOD_STYLE_NOTIFY   "com.annibale.fod.style"
+#define ANN_SETTINGS_SCHEMA_VERSION     2
 
 /* K90 logical display geometry & factory Dynamic Island defaults (MiniFramebufferIsland.h). */
 #define ANN_ISLAND_DISPLAY_W            1206
@@ -239,11 +240,15 @@ bool ann_bootarg_token_allowed(const char *key, int32_t value);
 int  ann_settings_build_bootargs(const struct ann_settings_state *st, char *buf, size_t cap);
 int  ann_bootargs_sanitize(const char *raw, char *out, size_t cap);
 
-/* Pure-C Apple XML 1.0 plist serialization & atomic persistence. */
+/* Pure-C Apple XML 1.0 plist serialization & atomic persistence (sparse overrides v2). */
 int  ann_settings_serialize_plist(const struct ann_settings_state *st, char *buf, size_t cap);
 bool ann_settings_parse_plist(const char *xml, size_t len, struct ann_settings_state *st);
+bool ann_settings_parse_plist_version(const char *xml, size_t len, struct ann_settings_state *st,
+    int32_t *out_schema_ver);
 int  ann_settings_save_plist(const char *path, const struct ann_settings_state *st);
 int  ann_settings_load_plist(const char *path, struct ann_settings_state *st);
+int  ann_settings_load_plist_version(const char *path, struct ann_settings_state *st,
+    int32_t *out_schema_ver);
 
 /* Strict base-10 int parser (rejects whitespace-only, trailing junk, overflow). */
 bool ann_parse_int32(const char *s, int32_t *out);

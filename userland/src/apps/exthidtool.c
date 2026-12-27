@@ -29,6 +29,11 @@ typedef void (*pfn_IOHIDUserDeviceUnscheduleFromRunLoop)(
     CFTypeRef device, CFRunLoopRef runLoop, CFStringRef runLoopMode);
 typedef Boolean (*pfn_IOHIDUserDeviceSetProperty)(
     CFTypeRef device, CFStringRef key, CFTypeRef property);
+typedef CFTypeRef (*pfn_IOHIDEventSystemClientCreateWithType)(
+    CFAllocatorRef allocator, int type, CFDictionaryRef attributes);
+typedef void (*pfn_IOHIDEventSystemClientSetMatching)(
+    CFTypeRef client, CFDictionaryRef match);
+typedef CFArrayRef (*pfn_IOHIDEventSystemClientCopyServices)(CFTypeRef client);
 
 static const char *
 kind_name(uint8_t kind)
@@ -366,6 +371,47 @@ cmd_userdevice_smoke(int fd)
 	return 0;
 }
 
+static long
+count_hid_gamepad_services(void *iokit)
+{
+	pfn_IOHIDEventSystemClientCreateWithType fn_create =
+	    (pfn_IOHIDEventSystemClientCreateWithType)dlsym(iokit, "IOHIDEventSystemClientCreateWithType");
+	pfn_IOHIDEventSystemClientSetMatching fn_match =
+	    (pfn_IOHIDEventSystemClientSetMatching)dlsym(iokit, "IOHIDEventSystemClientSetMatching");
+	pfn_IOHIDEventSystemClientCopyServices fn_copy =
+	    (pfn_IOHIDEventSystemClientCopyServices)dlsym(iokit, "IOHIDEventSystemClientCopyServices");
+	if (!fn_create || !fn_match || !fn_copy) {
+		return -1L;
+	}
+	/* Matches GCDeviceSession's kIOHIDEventSystemClientTypePassive (type=1) client. */
+	CFTypeRef client = fn_create(kCFAllocatorDefault, 1, NULL);
+	if (client == NULL) {
+		return -2L;
+	}
+	CFMutableDictionaryRef m = CFDictionaryCreateMutable(kCFAllocatorDefault, 2,
+	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	int page = 1;
+	int usage = 5;
+	CFNumberRef n_page = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &page);
+	CFNumberRef n_usage = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &usage);
+	if (m != NULL && n_page != NULL && n_usage != NULL) {
+		CFDictionarySetValue(m, CFSTR("DeviceUsagePage"), n_page);
+		CFDictionarySetValue(m, CFSTR("DeviceUsage"), n_usage);
+		fn_match(client, m);
+	}
+	if (n_page != NULL) CFRelease(n_page);
+	if (n_usage != NULL) CFRelease(n_usage);
+	if (m != NULL) CFRelease(m);
+
+	CFArrayRef svcs = fn_copy(client);
+	long count = svcs != NULL ? (long)CFArrayGetCount(svcs) : 0L;
+	if (svcs != NULL) {
+		CFRelease(svcs);
+	}
+	CFRelease(client);
+	return count;
+}
+
 static int
 cmd_gamepad_smoke(int fd)
 {
@@ -436,9 +482,21 @@ cmd_gamepad_smoke(int fd)
 	int32_t rc2 = fn_report(gdev, mach_absolute_time(), rep, sizeof(rep));
 	(void)get_stats(fd, &s1);
 
+	/* Verify backboardd's IOHIDEventSystem exposes the virtual gamepad to passive app clients. */
+	long hid_svcs = -1L;
+	for (int i = 0; i < 10; i++) {
+		hid_svcs = count_hid_gamepad_services(iokit);
+		if (hid_svcs > 0L) {
+			break;
+		}
+		usleep(50000);
+	}
+
 	/* Query 23G90 GameController.framework [GCController controllers] via runtime dlopen. */
 	unsigned long gc_count = 0ul;
 	int gc_loaded = 0;
+	int gc_ext = 0;
+	char gc_cat[64] = "none";
 	void *objc = dlopen("/usr/lib/libobjc.A.dylib", RTLD_LAZY);
 	void *gcfw = dlopen("/System/Library/Frameworks/GameController.framework/GameController", RTLD_LAZY);
 	if (objc != NULL && gcfw != NULL) {
@@ -447,7 +505,11 @@ cmd_gamepad_smoke(int fd)
 		typedef void *(*pfn_poolPush)(void);
 		typedef void (*pfn_poolPop)(void *);
 		typedef void *(*pfn_msg0)(void *, void *);
+		typedef void *(*pfn_msg1_u)(void *, void *, unsigned long);
+		typedef void (*pfn_msg1_b)(void *, void *, signed char);
+		typedef signed char (*pfn_msg1_sel)(void *, void *, void *);
 		typedef unsigned long (*pfn_msgU)(void *, void *);
+		typedef const char *(*pfn_msgCstr)(void *, void *);
 		pfn_getClass fn_cls = (pfn_getClass)dlsym(objc, "objc_getClass");
 		pfn_regSel fn_sel = (pfn_regSel)dlsym(objc, "sel_registerName");
 		pfn_poolPush fn_push = (pfn_poolPush)dlsym(objc, "objc_autoreleasePoolPush");
@@ -458,19 +520,57 @@ cmd_gamepad_smoke(int fd)
 			void *cls = fn_cls("GCController");
 			void *sel_ctrls = fn_sel("controllers");
 			void *sel_count = fn_sel("count");
+			void *sel_at = fn_sel("objectAtIndex:");
+			void *sel_resp = fn_sel("respondsToSelector:");
+			void *sel_bg = fn_sel("setShouldMonitorBackgroundEvents:");
+			void *sel_open = fn_sel("__openXPC_and_CBApplicationDidBecomeActive__");
+			void *sel_cat = fn_sel("productCategory");
+			void *sel_ext = fn_sel("extendedGamepad");
+			void *sel_utf8 = fn_sel("UTF8String");
 			if (cls && sel_ctrls && sel_count) {
 				gc_loaded = 1;
 				pfn_msg0 send_obj = (pfn_msg0)sym_send;
+				pfn_msg1_u send_at = (pfn_msg1_u)sym_send;
+				pfn_msg1_b send_bool = (pfn_msg1_b)sym_send;
+				pfn_msg1_sel send_resp = (pfn_msg1_sel)sym_send;
 				pfn_msgU send_u = (pfn_msgU)sym_send;
-				for (int i = 0; i < 4; i++) {
+				pfn_msgCstr send_cstr = (pfn_msgCstr)sym_send;
+				/*
+				 * Enable background event monitoring and drive foreground activation
+				 * for a headless CLI (no UIApplication), then pump the main runloop
+				 * so _GCLegacyDeviceSession's dispatch_get_main_queue() activation
+				 * and cold-boot gamecontrollerd XPC publishControllers: complete.
+				 */
+				if (sel_resp && sel_bg && send_resp(cls, sel_resp, sel_bg)) {
+					send_bool(cls, sel_bg, 1);
+				}
+				if (sel_resp && sel_open && send_resp(cls, sel_resp, sel_open)) {
+					(void)send_obj(cls, sel_open);
+				}
+				for (int i = 0; i < 30; i++) {
 					void *arr = send_obj(cls, sel_ctrls);
 					if (arr != NULL) {
 						gc_count = send_u(arr, sel_count);
 						if (gc_count > 0ul) {
+							if (sel_at) {
+								void *ctrl = send_at(arr, sel_at, 0ul);
+								if (ctrl != NULL) {
+									if (sel_cat && sel_utf8) {
+										void *ns_cat = send_obj(ctrl, sel_cat);
+										const char *c = ns_cat ? send_cstr(ns_cat, sel_utf8) : NULL;
+										if (c != NULL && c[0] != '\0') {
+											snprintf(gc_cat, sizeof(gc_cat), "%s", c);
+										}
+									}
+									if (sel_ext) {
+										gc_ext = send_obj(ctrl, sel_ext) != NULL ? 1 : 0;
+									}
+								}
+							}
 							break;
 						}
 					}
-					CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, false);
+					CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, false);
 				}
 			}
 			if (fn_pop && pool != NULL) {
@@ -482,13 +582,17 @@ cmd_gamepad_smoke(int fd)
 	CFRelease(gdev);
 	bool gdetached = wait_slot_detached(fd, ANNIBALE_EXT_HID_KIND_GAMEPAD, "exthidtool-xbox-pad", 1000);
 	if (rc1 != 0 || rc2 != 0 || !gdetached || gq.desc.gamepad_profile != ANNIBALE_EXT_HID_PAD_XBOX ||
-	    s1.events_in <= s0.events_in) {
-		fprintf(stderr, "exthidtool: gamepad check failed rc1=0x%x rc2=0x%x prof=%u det=%d din=%" PRIu64 "\n",
-		    rc1, rc2, gq.desc.gamepad_profile, gdetached ? 1 : 0, s1.events_in - s0.events_in);
+	    s1.events_in <= s0.events_in || (gc_loaded && gc_count == 0ul)) {
+		fprintf(stderr, "exthidtool: gamepad check failed rc1=0x%x rc2=0x%x prof=%u opened=%u det=%d "
+		    "din=%" PRIu64 " hid_svcs=%ld gc_fw=%d gc_count=%lu gc_cat=%s gc_ext=%d\n",
+		    rc1, rc2, gq.desc.gamepad_profile, gq.opened, gdetached ? 1 : 0,
+		    s1.events_in - s0.events_in, hid_svcs, gc_loaded, gc_count, gc_cat, gc_ext);
 		return 1;
 	}
-	printf("exthidtool gamepad-smoke: PASS slot=%d prof=%u opened=%u din=%" PRIu64 " gc_fw=%d gc_count=%lu\n",
-	    gslot, gq.desc.gamepad_profile, gq.opened, s1.events_in - s0.events_in, gc_loaded, gc_count);
+	printf("exthidtool gamepad-smoke: PASS slot=%d prof=%u opened=%u din=%" PRIu64
+	    " hid_svcs=%ld gc_fw=%d gc_count=%lu gc_cat=%s gc_ext=%d\n",
+	    gslot, gq.desc.gamepad_profile, gq.opened, s1.events_in - s0.events_in,
+	    hid_svcs, gc_loaded, gc_count, gc_cat, gc_ext);
 	return 0;
 }
 

@@ -413,13 +413,13 @@ static const struct ann_setting_desc kCatalog[ANN_SET_COUNT] = {
 		.kind = ANN_KIND_ENUM,
 		.delivery = ANN_DELIV_SYSCTL_INT,
 		.flags = ANN_FLAG_PERSIST | ANN_FLAG_DEVELOPER,
-		.default_val = 0, /* adreno8.c: default 0 (legacy load/hurry), 1 busy/frame */
+		.default_val = 1, /* adreno8_hfi_speed.inc: default 1 (busy/frame), 0 legacy load/hurry */
 		.min_val = 0,
 		.max_val = 1,
 		.step = 1,
 		.target_name = "kern.annibale.adreno8_governor",
 		.title = "GPU 调频策略",
-		.subtitle = "0 经典负载调度（默认）/ 1 周期归一化调度",
+		.subtitle = "0 经典负载调度 / 1 周期归一化调度（默认）",
 	},
 	[ANN_SET_GPU_TARGET] = {
 		.id = ANN_SET_GPU_TARGET,
@@ -548,7 +548,7 @@ static const struct ann_setting_desc kCatalog[ANN_SET_COUNT] = {
 		.kind = ANN_KIND_BOOL,
 		.delivery = ANN_DELIV_BOOT_ARG,
 		.flags = ANN_FLAG_PERSIST | ANN_FLAG_REBOOT | ANN_FLAG_DEVELOPER | ANN_FLAG_CONFIRM,
-		.default_val = 0,
+		.default_val = 1, /* MiniFramebufferFrameInfo.inc: gFBRelbuf = 1 */
 		.min_val = 0,
 		.max_val = 1,
 		.step = 1,
@@ -623,7 +623,7 @@ static const struct ann_setting_desc kCatalog[ANN_SET_COUNT] = {
 		.kind = ANN_KIND_BOOL,
 		.delivery = ANN_DELIV_SYSCTL_INT,
 		.flags = ANN_FLAG_PERSIST,
-		.default_val = 0,
+		.default_val = 1, /* MiniFramebufferFrameInfo.inc: gFramePhase = 1 */
 		.min_val = 0,
 		.max_val = 1,
 		.step = 1,
@@ -638,7 +638,7 @@ static const struct ann_setting_desc kCatalog[ANN_SET_COUNT] = {
 		.kind = ANN_KIND_BOOL,
 		.delivery = ANN_DELIV_SYSCTL_INT,
 		.flags = ANN_FLAG_PERSIST,
-		.default_val = 0,
+		.default_val = 1, /* annibale_cpufreq_launch.inc: cfg_en = 1 */
 		.min_val = 0,
 		.max_val = 1,
 		.step = 1,

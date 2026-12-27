@@ -132,6 +132,34 @@ static int test_pointer_props(void)
 	return 0;
 }
 
+static int check_gamepad_elements(CFDictionaryRef dict)
+{
+	CFDictionaryRef gc_ptr = (CFDictionaryRef)CFDictionaryGetValue(dict, CFSTR("GameControllerPointer"));
+	CFDictionaryRef gc_kbd = (CFDictionaryRef)CFDictionaryGetValue(dict, CFSTR("Keyboard"));
+	if (gc_ptr == NULL || gc_kbd == NULL) {
+		return 0;
+	}
+	CFArrayRef pe = (CFArrayRef)CFDictionaryGetValue(gc_ptr, CFSTR("Elements"));
+	CFArrayRef ke = (CFArrayRef)CFDictionaryGetValue(gc_kbd, CFSTR("Elements"));
+	if (pe == NULL || ke == NULL || CFArrayGetCount(pe) != 18 || CFArrayGetCount(ke) != 4) {
+		return 0;
+	}
+	/* Verify stick 0 (LX), trigger 7 (L2 [0,255]), and AC Home (0x0c/0x223). */
+	CFDictionaryRef e_lx = (CFDictionaryRef)CFArrayGetValueAtIndex(pe, 0);
+	CFDictionaryRef e_l2 = (CFDictionaryRef)CFArrayGetValueAtIndex(pe, 14);
+	CFDictionaryRef e_home = (CFDictionaryRef)CFArrayGetValueAtIndex(ke, 0);
+	return check_int(e_lx, CFSTR("UsagePage"), 0x01) &&
+	    check_int(e_lx, CFSTR("Usage"), 0x30) &&
+	    check_int(e_lx, CFSTR("Min"), -32768) &&
+	    check_int(e_lx, CFSTR("Max"), 32767) &&
+	    check_int(e_l2, CFSTR("UsagePage"), 0x09) &&
+	    check_int(e_l2, CFSTR("Usage"), 7) &&
+	    check_int(e_l2, CFSTR("Min"), 0) &&
+	    check_int(e_l2, CFSTR("Max"), 255) &&
+	    check_int(e_home, CFSTR("UsagePage"), 0x0c) &&
+	    check_int(e_home, CFSTR("Usage"), 0x0223);
+}
+
 static int test_gamepad_and_stylus_props(void)
 {
 	struct annibale_ext_hid_device_desc pad;
@@ -156,10 +184,15 @@ static int test_gamepad_and_stylus_props(void)
 	CHECK(check_usage_pair(p, 1, 0x0c, 0x01));
 	CHECK(check_bool(p, CFSTR("Built-In"), false));
 	CHECK(check_bool(p, CFSTR("GameControllerSupportedHIDDevice"), true));
+	CHECK(check_bool(p, CFSTR("Authenticated"), true));
+	CHECK(check_bool(p, CFSTR("GameControllerFormFitting"), false));
+	CHECK(check_int(p, CFSTR("GameControllerType"), 1));
+	CHECK(check_str(p, CFSTR("SerialNumber"), "00000000-0000-0000-0000-000000000003"));
 	CHECK(check_str(p, CFSTR("GameControllerCategory"), "switch"));
 	CHECK(check_str(p, CFSTR("ProductCategory"), "Switch Pro Controller"));
 	CHECK(check_str(p, CFSTR("JoyConControllerType"), "Pro Controller"));
 	CHECK(check_int(p, CFSTR("BatteryLevel"), 82));
+	CHECK(check_gamepad_elements(p));
 	CFRelease(p);
 
 	struct annibale_ext_hid_device_desc xbox;
@@ -177,8 +210,32 @@ static int test_gamepad_and_stylus_props(void)
 	p = annibale_ext_hid_copy_service_properties(&xbox);
 	CHECK(p != NULL);
 	CHECK(check_bool(p, CFSTR("GameControllerSupportedHIDDevice"), true));
+	CHECK(check_bool(p, CFSTR("Authenticated"), true));
+	CHECK(check_int(p, CFSTR("GameControllerType"), 1));
+	CHECK(check_str(p, CFSTR("SerialNumber"), "00000000-0000-0000-0000-000000000005"));
 	CHECK(check_str(p, CFSTR("GameControllerCategory"), "xbox"));
 	CHECK(check_str(p, CFSTR("ProductCategory"), "Xbox One"));
+	CHECK(check_gamepad_elements(p));
+	CFRelease(p);
+
+	struct annibale_ext_hid_device_desc mfi;
+	memset(&mfi, 0, sizeof(mfi));
+	mfi.abi_version = ANNIBALE_EXT_HID_ABI_VERSION;
+	mfi.kind = ANNIBALE_EXT_HID_KIND_GAMEPAD;
+	mfi.transport = ANNIBALE_EXT_HID_TRANSPORT_BLUETOOTH;
+	mfi.present = 1u;
+	mfi.vendor_id = 0x1234u;
+	mfi.product_id = 0x5678u;
+	mfi.gamepad_profile = annibale_ext_hid_classify_gamepad(mfi.vendor_id, mfi.product_id);
+	mfi.battery_pct = ANNIBALE_EXT_HID_BATTERY_UNKNOWN;
+	snprintf(mfi.unique_id, sizeof(mfi.unique_id), "00000000-0000-0000-0000-000000000006");
+	snprintf(mfi.product_name, sizeof(mfi.product_name), "Generic MFi Pad");
+	p = annibale_ext_hid_copy_service_properties(&mfi);
+	CHECK(p != NULL);
+	CHECK(check_bool(p, CFSTR("Authenticated"), true));
+	CHECK(check_int(p, CFSTR("GameControllerType"), 1));
+	CHECK(check_str(p, CFSTR("ProductCategory"), "MFi"));
+	CHECK(check_gamepad_elements(p));
 	CFRelease(p);
 
 	struct annibale_ext_hid_device_desc pen;

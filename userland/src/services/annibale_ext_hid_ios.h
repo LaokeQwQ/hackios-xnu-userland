@@ -10,7 +10,11 @@
  *     Share/Media) advertise both their primary pair and {0x0c, 0x01}.
  *   - Pointer services publish HIDPointerButtonCount plus RelativePointer and
  *     Scroll Elements dictionaries matching the reported button and wheel counts.
- *   - Gamepad services publish GameControllerCategory and optional BatteryLevel /
+ *   - Gamepad services publish GameControllerSupportedHIDDevice, Authenticated,
+ *     GameControllerType (Extended = 1), GameControllerFormFitting = false,
+ *     SerialNumber, GameControllerPointer/Keyboard Elements dictionaries
+ *     (matching 23G90 _GCMFiControllerCapabilites and _GCDefaultLogicalDevice),
+ *     GameControllerCategory, ProductCategory, and optional BatteryLevel /
  *     JoyConControllerType for GameController.framework and GameControllerIO
  *     (Mach service com.apple.GameController.gamecontrollerd.driver).
  */
@@ -92,6 +96,113 @@ annibale_ext_hid_cf_element(int page, int usage)
 		return NULL;
 	}
 	return elem;
+}
+
+static inline CFDictionaryRef
+annibale_ext_hid_cf_element_range(int page, int usage, int min_val, int max_val)
+{
+	CFMutableDictionaryRef elem = CFDictionaryCreateMutable(kCFAllocatorDefault, 4,
+	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	if (elem == NULL) {
+		return NULL;
+	}
+	if (!annibale_ext_hid_cf_set_int(elem, CFSTR("UsagePage"), page) ||
+	    !annibale_ext_hid_cf_set_int(elem, CFSTR("Usage"), usage) ||
+	    !annibale_ext_hid_cf_set_int(elem, CFSTR("Min"), min_val) ||
+	    !annibale_ext_hid_cf_set_int(elem, CFSTR("Max"), max_val)) {
+		CFRelease(elem);
+		return NULL;
+	}
+	return elem;
+}
+
+static inline CFDictionaryRef
+annibale_ext_hid_cf_gamepad_pointer_group(void)
+{
+	/*
+	 * Matches 23G90 _GCMFiControllerCapabilites (0x1d5fa32c0..0x1d5fa3870):
+	 * 4 analog sticks (0x01/{0x30,0x31,0x32,0x35}, [-32768, 32767]),
+	 * 4 D-pad directions (0x01/{0x90..0x93}, [0, 1]), and 10 buttons
+	 * (0x09/1..10, with L2/R2 triggers 7..8 in [0, 255]).
+	 */
+	static const struct {
+		int page;
+		int usage;
+		int min_val;
+		int max_val;
+	} spec[18] = {
+		{ 0x01, 0x30, -32768, 32767 },
+		{ 0x01, 0x31, -32768, 32767 },
+		{ 0x01, 0x32, -32768, 32767 },
+		{ 0x01, 0x35, -32768, 32767 },
+		{ 0x01, 0x90, 0, 1 },
+		{ 0x01, 0x91, 0, 1 },
+		{ 0x01, 0x92, 0, 1 },
+		{ 0x01, 0x93, 0, 1 },
+		{ 0x09, 1, 0, 1 },
+		{ 0x09, 2, 0, 1 },
+		{ 0x09, 3, 0, 1 },
+		{ 0x09, 4, 0, 1 },
+		{ 0x09, 5, 0, 1 },
+		{ 0x09, 6, 0, 1 },
+		{ 0x09, 7, 0, 255 },
+		{ 0x09, 8, 0, 255 },
+		{ 0x09, 9, 0, 1 },
+		{ 0x09, 10, 0, 1 },
+	};
+	CFMutableArrayRef elems = CFArrayCreateMutable(kCFAllocatorDefault, 18,
+	    &kCFTypeArrayCallBacks);
+	CFMutableDictionaryRef group = CFDictionaryCreateMutable(kCFAllocatorDefault, 1,
+	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	if (elems == NULL || group == NULL) {
+		if (elems != NULL) CFRelease(elems);
+		if (group != NULL) CFRelease(group);
+		return NULL;
+	}
+	for (size_t i = 0; i < sizeof(spec) / sizeof(spec[0]); i++) {
+		CFDictionaryRef e = annibale_ext_hid_cf_element_range(
+		    spec[i].page, spec[i].usage, spec[i].min_val, spec[i].max_val);
+		if (e == NULL) {
+			CFRelease(elems);
+			CFRelease(group);
+			return NULL;
+		}
+		CFArrayAppendValue(elems, e);
+		CFRelease(e);
+	}
+	CFDictionarySetValue(group, CFSTR("Elements"), elems);
+	CFRelease(elems);
+	return group;
+}
+
+static inline CFDictionaryRef
+annibale_ext_hid_cf_gamepad_keyboard_group(void)
+{
+	/* Consumer Home (0x223), Menu (0x204), Options (0x209), Share (0x0b2). */
+	static const int usages[4] = { 0x0223, 0x0204, 0x0209, 0x00b2 };
+	CFMutableArrayRef elems = CFArrayCreateMutable(kCFAllocatorDefault, 4,
+	    &kCFTypeArrayCallBacks);
+	CFMutableDictionaryRef group = CFDictionaryCreateMutable(kCFAllocatorDefault, 1,
+	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	if (elems == NULL || group == NULL) {
+		if (elems != NULL) CFRelease(elems);
+		if (group != NULL) CFRelease(group);
+		return NULL;
+	}
+	for (size_t i = 0; i < sizeof(usages) / sizeof(usages[0]); i++) {
+		CFDictionaryRef e = annibale_ext_hid_cf_element(
+		    (int)ANNIBALE_HID_PAGE_CONSUMER, usages[i]);
+		if (e == NULL) {
+			CFRelease(elems);
+			CFRelease(group);
+			return NULL;
+		}
+		CFArrayAppendValue(elems, e);
+		CFRelease(e);
+	}
+	CFDictionarySetValue(group, CFSTR("Elements"), elems);
+	CFRelease(elems);
+	return group;
 }
 
 static inline CFDictionaryRef
@@ -293,11 +404,26 @@ annibale_ext_hid_copy_service_properties(const struct annibale_ext_hid_device_de
 			CFRelease(scr);
 		}
 	} else if (ok && d->kind == ANNIBALE_EXT_HID_KIND_GAMEPAD) {
+		CFDictionaryRef gc_ptr = annibale_ext_hid_cf_gamepad_pointer_group();
+		CFDictionaryRef gc_kbd = annibale_ext_hid_cf_gamepad_keyboard_group();
 		CFDictionarySetValue(props, CFSTR("GameControllerSupportedHIDDevice"), kCFBooleanTrue);
-		ok = annibale_ext_hid_cf_set_cstr(props, CFSTR("GameControllerCategory"),
-		    annibale_ext_hid_gamepad_category(d->gamepad_profile)) &&
+		CFDictionarySetValue(props, CFSTR("Authenticated"), kCFBooleanTrue);
+		CFDictionarySetValue(props, CFSTR("GameControllerFormFitting"), kCFBooleanFalse);
+		ok = gc_ptr != NULL && gc_kbd != NULL &&
+		    annibale_ext_hid_cf_set_int(props, CFSTR("GameControllerType"), 1) &&
+		    annibale_ext_hid_cf_set_cstr(props, CFSTR("SerialNumber"), d->unique_id) &&
+		    annibale_ext_hid_cf_set_cstr(props, CFSTR("GameControllerCategory"),
+		        annibale_ext_hid_gamepad_category(d->gamepad_profile)) &&
 		    annibale_ext_hid_cf_set_cstr(props, CFSTR("ProductCategory"),
-		    annibale_ext_hid_product_category(d->gamepad_profile));
+		        annibale_ext_hid_product_category(d->gamepad_profile));
+		if (gc_ptr != NULL) {
+			CFDictionarySetValue(props, CFSTR("GameControllerPointer"), gc_ptr);
+			CFRelease(gc_ptr);
+		}
+		if (gc_kbd != NULL) {
+			CFDictionarySetValue(props, CFSTR("Keyboard"), gc_kbd);
+			CFRelease(gc_kbd);
+		}
 		if (ok && d->battery_pct != ANNIBALE_EXT_HID_BATTERY_UNKNOWN) {
 			ok = annibale_ext_hid_cf_set_int(props, CFSTR("BatteryLevel"), (int)d->battery_pct);
 		}
