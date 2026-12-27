@@ -570,6 +570,11 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    for (unsigned i = 0; i < draw->color_count; i++) {
       if (!draw->color[i])
          continue;
+      if (buffer_texture_sync_aliases(draw->color[i], why, why_size) != 0) {
+         for (unsigned j = 0; j < i; j++)
+            pipe_resource_reference(&surf[j].texture, NULL);
+         return -1;
+      }
       pipe_surface_init(pipe, &surf[i], draw->color[i]->res, draw->color[i]->first_level,
                         draw->color[i]->first_layer);
       texture_written(draw->color[i]);

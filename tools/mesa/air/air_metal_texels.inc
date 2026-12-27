@@ -294,6 +294,8 @@ rwa_texture_read(struct rwa_texture *texture, unsigned level, unsigned layer,
    }
    if (!texture_require_backing(texture, "texture read", why, why_size))
       return -1;
+   if (buffer_texture_sync_aliases(texture, why, why_size) != 0)
+      return -1;
    if (format_is_depth_stencil(texture->res->format)) {
       say(why, why_size, "reading texels out of a %s texture: it has %s, and the one answer "
                          "this call can give would be whichever aspect the caller did not "

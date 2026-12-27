@@ -215,8 +215,8 @@ static bool cached_orientation_valid;
 static uint64_t last_orientation_dispatch_us;
 static IOHIDEventRef create_motion_event_from_sample(uint32_t type, const struct annibale_motion_snapshot_v2 *sample);
 static IOHIDEventRef create_orientation_event(int orientation, uint64_t ts);
-static IOHIDEventRef thermal_copy_event(uint32_t type);
-static bool thermal_set_report_interval(CFTypeRef value);
+static IOHIDEventRef thermal_copy_event(IOHIDServiceClientRef service, uint32_t type);
+static bool thermal_set_report_interval(IOHIDServiceClientRef service, CFTypeRef value);
 extern IOHIDEventRef input26_mag_copy_event(uint32_t type);
 extern void input26_mag_start(IOHIDEventSystemClientRef client);
 extern void input26_mag_poll(void);
@@ -355,7 +355,7 @@ dispatch_prox_event(IOHIDServiceClientRef service, uint64_t ts, bool near)
 	return sent;
 }
 static IOHIDEventRef
-service_copy_event(__unused void *target, void *refcon, __unused IOHIDServiceClientRef service,
+service_copy_event(__unused void *target, void *refcon, IOHIDServiceClientRef service,
     uint32_t type, __unused IOHIDEventRef matching, __unused uint32_t options)
 {
 	const struct service *srv = refcon;
@@ -383,7 +383,7 @@ service_copy_event(__unused void *target, void *refcon, __unused IOHIDServiceCli
 		return input26_mag_copy_event(type);
 	}
 	if (type == HID_EVENT_TYPE_TEMPERATURE) {
-		return thermal_copy_event(type);
+		return thermal_copy_event(service, type);
 	}
 	pthread_mutex_lock(&environment_lock);
 	struct annibale_environment_snapshot_v3 env3 = cached_environment;
@@ -406,13 +406,13 @@ service_copy_event(__unused void *target, void *refcon, __unused IOHIDServiceCli
 }
 
 static Boolean
-service_set_property(__unused void *target, void *refcon, __unused IOHIDServiceClientRef service, CFStringRef key,
+service_set_property(__unused void *target, void *refcon, IOHIDServiceClientRef service, CFStringRef key,
     CFTypeRef value)
 {
     struct service *srv = (struct service *)refcon;
     if (key && srv && srv->sensor_event_type == HID_EVENT_TYPE_TEMPERATURE &&
         CFEqual(key, CFSTR("ReportInterval"))) {
-        if (!thermal_set_report_interval(value)) {
+        if (!thermal_set_report_interval(service, value)) {
             return false;
         }
     }

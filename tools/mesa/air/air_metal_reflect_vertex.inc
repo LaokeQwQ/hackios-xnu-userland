@@ -1035,6 +1035,7 @@ struct rwa_alpha_state_entry {
    uint64_t source_serial;
    uint64_t tick;
    uint32_t ref_bits;
+   uint8_t aspect_mask;
    bool no_write;
    void *cso;
 };

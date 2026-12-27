@@ -752,6 +752,19 @@ buffer_texture_span(const struct rwa_buffer_texture *b)
    return (size_t)b->row_bytes * rows;
 }
 
+static uintptr_t
+buffer_host_memory(const struct rwa_buffer *b)
+{
+   if (!b)
+      return 0;
+   if (b->mirror)
+      return (uintptr_t)b->mirror;
+   /* rwa_buffer_from_memory imports caller pages directly (map = host_bytes, xfer = NULL). */
+   if (!b->xfer && b->map)
+      return (uintptr_t)b->map;
+   return 0;
+}
+
 static bool
 buffer_textures_alias(const struct rwa_buffer_texture *a, const struct rwa_buffer_texture *b)
 {
@@ -761,31 +774,56 @@ buffer_textures_alias(const struct rwa_buffer_texture *a, const struct rwa_buffe
    if (sa == 0 || sb == 0)
       return false;
    if (a->source == b->source)
-      return a->offset < b->offset + sb && b->offset < a->offset + sa;
-   if (a->source->mirror && b->source->mirror) {
-      uintptr_t a0 = (uintptr_t)a->source->mirror + a->offset;
-      uintptr_t b0 = (uintptr_t)b->source->mirror + b->offset;
-      return a0 < b0 + sb && b0 < a0 + sa;
+      return a->offset >= b->offset ? a->offset - b->offset < sb : b->offset - a->offset < sa;
+   uintptr_t ma = buffer_host_memory(a->source);
+   uintptr_t mb = buffer_host_memory(b->source);
+   if (ma && mb) {
+      uintptr_t a0 = ma + a->offset;
+      uintptr_t b0 = mb + b->offset;
+      return a0 >= b0 ? a0 - b0 < sb : b0 - a0 < sa;
    }
    return false;
 }
 
-/* Flush any written copy-wrapper texture that aliases t's backing memory (same buffer or
- * overlapping IOSurface mirror) before the GPU reads or partially overwrites t within the
- * same command buffer. Read-only paths exit immediately on written_buffer_textures == 0. */
+/* Flush any written copy-wrapper texture that aliases t's backing memory (same buffer,
+ * overlapping zero-copy host memory / mirror, or direct IOSurface import) before the GPU
+ * or CPU reads or overwrites t within the same command buffer. Read-only paths exit
+ * immediately on written_buffer_textures == 0. */
 static int
 buffer_texture_sync_aliases(struct rwa_texture *t, char *why, size_t why_size)
 {
-   if (!t || __atomic_load_n(&t->device->written_buffer_textures, __ATOMIC_ACQUIRE) == 0)
+   static _Thread_local bool syncing;
+   if (syncing || !t ||
+       __atomic_load_n(&t->device->written_buffer_textures, __ATOMIC_ACQUIRE) == 0)
       return 0;
    struct rwa_texture *owner = t->storage_owner ? t->storage_owner : t;
    struct rwa_buffer_texture *target = __atomic_load_n(&owner->backing, __ATOMIC_ACQUIRE);
-   if (!target || !target->source)
+   if (!target) {
+      if (!owner->imported)
+         return 0;
+      struct rwa_btex_pin stack[16], *pins = NULL;
+      unsigned n = buffer_textures_collect(t->device, NULL, true, stack, ARRAY_SIZE(stack), &pins);
+      int rc = 0;
+      syncing = true;
+      for (unsigned i = 0; i < n; i++) {
+         struct rwa_buffer_texture *b = pins[i].b;
+         if (b->written && buffer_host_memory(b->source) != 0 &&
+             buffer_texture_download(b, why, why_size) != 0) {
+            rc = -1;
+            break;
+         }
+      }
+      syncing = false;
+      buffer_textures_release(pins, n, stack);
+      return rc;
+   }
+   if (!target->source || target->written)
       return 0;
    struct rwa_btex_pin stack[16], *pins = NULL;
    unsigned n = buffer_textures_collect(t->device, NULL, true, stack, ARRAY_SIZE(stack), &pins);
    bool synced = false;
    int rc = 0;
+   syncing = true;
    for (unsigned i = 0; i < n; i++) {
       struct rwa_buffer_texture *b = pins[i].b;
       if (b->written && buffer_textures_alias(b, target)) {
@@ -806,6 +844,7 @@ buffer_texture_sync_aliases(struct rwa_texture *t, char *why, size_t why_size)
       if (buffer_texture_upload(target, why, why_size) != 0)
          rc = -1;
    }
+   syncing = false;
    buffer_textures_release(pins, n, stack);
    return rc;
 }

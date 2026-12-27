@@ -59,6 +59,7 @@ struct rwa_buffer {
     unsigned references;
     struct rwa_device *device;
     struct pipe_resource *res;
+    struct pipe_transfer *xfer;
     void *map, *mirror;
     size_t size;
     uint64_t mirror_hash;
@@ -72,6 +73,7 @@ struct rwa_texture {
     struct rwa_buffer_texture *backing;
     uint8_t *pixels;
     const char *format_name;
+    bool imported;
 };
 struct rwa_buffer_texture {
     struct rwa_buffer_texture *next;
@@ -141,11 +143,39 @@ static struct rwa_buffer_texture *make_wrapper(struct rwa_device *dev, struct rw
                                                void *mirror, size_t buf_sz, size_t off, unsigned row,
                                                unsigned w, unsigned h, struct rwa_texture *tex,
                                                struct pipe_resource *res) {
-    *buf = (struct rwa_buffer){ .references = 1, .device = dev, .map = calloc(1, buf_sz), .size = buf_sz };
+    static struct pipe_transfer fake_xfer;
+    *buf = (struct rwa_buffer){
+        .references = 1, .device = dev, .xfer = &fake_xfer,
+        .map = calloc(1, buf_sz), .size = buf_sz,
+    };
     if (mirror) {
         memcpy(buf->map, mirror, buf_sz);
         rwa_buffer_set_mirror(buf, mirror);
     }
+    *res = (struct pipe_resource){ .width0 = w, .height0 = h };
+    *tex = (struct rwa_texture){ .references = 1, .device = dev, .res = res, .pixels = calloc(w * h, 4u), .format_name = "BGRA8" };
+    struct rwa_buffer_texture *bt = calloc(1, sizeof(*bt));
+    *bt = (struct rwa_buffer_texture){
+        .next = dev->buffer_textures, .texture = tex, .source = buf, .offset = off, .row_bytes = row, .refs = 1,
+    };
+    dev->buffer_textures = bt;
+    tex->backing = bt;
+    dev->buffer_textures_count++;
+    char why[128] = {0};
+    assert(buffer_texture_upload(bt, why, sizeof(why)) == 0);
+    return bt;
+}
+
+static struct rwa_buffer_texture *make_host_wrapper(struct rwa_device *dev, struct rwa_buffer *buf,
+                                                    void *host_bytes, size_t buf_sz, size_t off,
+                                                    unsigned row, unsigned w, unsigned h,
+                                                    struct rwa_texture *tex,
+                                                    struct pipe_resource *res) {
+    /* Mirrors rwa_buffer_from_memory: xfer == NULL, mirror == NULL, map == host_bytes. */
+    *buf = (struct rwa_buffer){
+        .references = 1, .device = dev, .xfer = NULL,
+        .map = host_bytes, .mirror = NULL, .size = buf_sz,
+    };
     *res = (struct pipe_resource){ .width0 = w, .height0 = h };
     *tex = (struct rwa_texture){ .references = 1, .device = dev, .res = res, .pixels = calloc(w * h, 4u), .format_name = "BGRA8" };
     struct rwa_buffer_texture *bt = calloc(1, sizeof(*bt));
@@ -235,10 +265,73 @@ int main(void) {
     assert(g_downloads == 1u && g_uploads == 1u && !bs1.written && dev.written_buffer_textures == 0);
     assert(s2.pixels[0] == 0xcd && s2.pixels[31] == 0xcd && s2.pixels[32] == 0x00);
 
-    free(b1.map); free(b2.map); free(b3.map); free(shared_buf.map);
+    /* 6. gpu_coherent=1 rwa_buffer_from_memory (mirror == NULL, xfer == NULL, map == host_bytes):
+     * two distinct wrappers over the same IOSurface allocation_base must alias and sync. */
+    uint8_t surface_c[256];
+    memset(surface_c, 0x00, sizeof(surface_c));
+    struct rwa_buffer hc1, hc2, mc1;
+    struct rwa_texture th1, th2, tm1;
+    struct pipe_resource rh1, rh2, rm1;
+    struct rwa_buffer_texture *bth1 = make_host_wrapper(&dev, &hc1, surface_c, 256, 0, 32, 4, 4, &th1, &rh1);
+    struct rwa_buffer_texture *bth2 = make_host_wrapper(&dev, &hc2, surface_c, 256, 0, 32, 4, 4, &th2, &rh2);
+    struct rwa_buffer_texture *btm1 = make_wrapper(&dev, &mc1, surface_c, 256, 0, 32, 4, 4, &tm1, &rm1);
+
+    memset(th1.pixels, 0x6e, 64);
+    mark_written(&th1);
+    g_uploads = g_downloads = 0;
+    assert(buffer_texture_sync_aliases(&th2, why, sizeof(why)) == 0);
+    assert(g_downloads == 1u && g_uploads == 1u && !bth1->written && dev.written_buffer_textures == 0);
+    assert(th2.pixels[0] == 0x6e && th2.pixels[63] == 0x6e && surface_c[0] == 0x6e);
+
+    /* 7. Mixed host_bytes (rwa_buffer_from_memory) <-> mirror copy-buffer alias both directions. */
+    memset(th2.pixels, 0x4b, 64);
+    mark_written(&th2);
+    g_uploads = g_downloads = 0;
+    assert(buffer_texture_sync_aliases(&tm1, why, sizeof(why)) == 0);
+    assert(g_downloads == 1u && g_uploads == 1u && !bth2->written && dev.written_buffer_textures == 0);
+    assert(tm1.pixels[0] == 0x4b && tm1.pixels[63] == 0x4b && surface_c[0] == 0x4b);
+
+    memset(tm1.pixels, 0x83, 64);
+    mark_written(&tm1);
+    g_uploads = g_downloads = 0;
+    assert(buffer_texture_sync_aliases(&th1, why, sizeof(why)) == 0);
+    assert(g_downloads == 1u && g_uploads == 1u && !btm1->written && dev.written_buffer_textures == 0);
+    assert(th1.pixels[0] == 0x83 && th1.pixels[63] == 0x83 && surface_c[0] == 0x83);
+
+    /* 8. Direct IOSurface import (imported == true, backing == NULL) flushes written host-backed
+     * copy wrappers, while non-imported GPU-private textures skip the flush. */
+    struct rwa_texture direct_io = {
+        .references = 1, .device = &dev, .res = &rh1, .backing = NULL, .imported = true,
+        .format_name = "BGRA8",
+    };
+    struct rwa_texture private_tex = {
+        .references = 1, .device = &dev, .res = &rh1, .backing = NULL, .imported = false,
+        .format_name = "BGRA8",
+    };
+    memset(th1.pixels, 0xd4, 64);
+    mark_written(&th1);
+    g_uploads = g_downloads = 0;
+    assert(buffer_texture_sync_aliases(&private_tex, why, sizeof(why)) == 0);
+    assert(g_downloads == 0 && bth1->written);
+    assert(buffer_texture_sync_aliases(&direct_io, why, sizeof(why)) == 0);
+    assert(g_downloads == 1u && g_uploads == 0 && !bth1->written && dev.written_buffer_textures == 0);
+    /* row_bytes = 32, width = 4 (16 B/row) -> rows sit at offsets 0, 32, 64, 96. */
+    assert(surface_c[0] == 0xd4 && surface_c[15] == 0xd4 && surface_c[96] == 0xd4 && surface_c[111] == 0xd4);
+
+    /* 9. Staging buffer (xfer != NULL, mirror == NULL) must not falsely alias another buffer. */
+    struct pipe_transfer st_xfer = { 0 };
+    struct rwa_buffer st_buf = { .references = 1, .device = &dev, .xfer = &st_xfer, .map = surface_c, .size = 256 };
+    struct rwa_texture st_tex = { .references = 1, .device = &dev, .res = &rh1, .pixels = calloc(64, 1), .format_name = "BGRA8" };
+    struct rwa_buffer_texture bst = { .next = dev.buffer_textures, .texture = &st_tex, .source = &st_buf, .offset = 0, .row_bytes = 32, .refs = 1 };
+    st_tex.backing = &bst;
+    assert(!buffer_textures_alias(&bst, bth1));
+    free(st_tex.pixels);
+
+    free(b1.map); free(b2.map); free(b3.map); free(mc1.map); free(shared_buf.map);
     free(t1.pixels); free(t2.pixels); free(t3.pixels);
+    free(th1.pixels); free(th2.pixels); free(tm1.pixels);
     free(s1.pixels); free(s2.pixels); free(s3.pixels);
-    free(bt1); free(bt2); free(bt3);
+    free(bt1); free(bt2); free(bt3); free(bth1); free(bth2); free(btm1);
     puts("PASS: M13 IOSurface copy-wrapper same-CB alias sync & refresh order (ASan+UBSan)");
     return 0;
 }
@@ -256,6 +349,7 @@ def main() -> None:
         "static int\nbuffer_texture_upload(",
         "static int\nbuffer_texture_download(",
         "static size_t\nbuffer_texture_span(",
+        "static uintptr_t\nbuffer_host_memory(",
         "static bool\nbuffer_textures_alias(",
         "static bool\nrwa_try_retain_u(",
         "static unsigned\nbuffer_textures_collect(",

@@ -56,8 +56,11 @@ void input26_mag_set_report_interval(int64_t i) { (void)i; }
 IOHIDEventRef input26_mag_copy_event(uint32_t t) { (void)t; return NULL; }
 
 static struct annibale_thermal_snapshot_v1 wire_snap;
+static struct annibale_storage_thermal_v1 wire_storage_snap;
 static int wire_errno;
+static int wire_storage_errno = ENODATA;
 static unsigned ioctl_calls;
+static unsigned storage_ioctl_calls;
 
 static int fixture_open(const char *path, int flags, ...) {
     (void)flags;
@@ -69,17 +72,31 @@ static int fixture_close(int fd) {
     return 0;
 }
 static int fixture_ioctl(int fd, unsigned long op, ...) {
-    assert(fd == 42 && op == ANNIBALE_SENSORS_GET_THERMAL_V1);
-    ioctl_calls++;
-    if (wire_errno != 0) {
-        errno = wire_errno;
-        return -1;
-    }
+    assert(fd == 42);
     va_list ap;
     va_start(ap, op);
-    memcpy(va_arg(ap, void *), &wire_snap, sizeof(wire_snap));
+    void *arg = va_arg(ap, void *);
     va_end(ap);
-    return 0;
+    if (op == ANNIBALE_SENSORS_GET_THERMAL_V1) {
+        ioctl_calls++;
+        if (wire_errno != 0) {
+            errno = wire_errno;
+            return -1;
+        }
+        memcpy(arg, &wire_snap, sizeof(wire_snap));
+        return 0;
+    }
+    if (op == ANNIBALE_SENSORS_GET_STORAGE_THERMAL_V1) {
+        storage_ioctl_calls++;
+        if (wire_storage_errno != 0) {
+            errno = wire_storage_errno;
+            return -1;
+        }
+        memcpy(arg, &wire_storage_snap, sizeof(wire_storage_snap));
+        return 0;
+    }
+    assert(false && "unexpected ioctl");
+    return -1;
 }
 
 struct tarc_capture {
@@ -93,6 +110,7 @@ struct tarc_capture {
     double last_temp;
 };
 static struct tarc_capture tarc;
+static struct tarc_capture nand;
 
 static int dict_int(CFDictionaryRef d, CFStringRef k) {
     CFNumberRef n = CFDictionaryGetValue(d, k);
@@ -107,7 +125,10 @@ IOHIDServiceClientRef IOHIDVirtualServiceClientCreateWithCallbacks(IOHIDEventSys
 {
     (void)c;
     CFStringRef product = CFDictionaryGetValue(attrs, CFSTR("Product"));
-    assert(product != NULL && CFEqual(product, CFSTR("Tarc")));
+    assert(product != NULL);
+    bool is_tarc = CFEqual(product, CFSTR("Tarc"));
+    bool is_nand = CFEqual(product, CFSTR("NAND CH0 temp"));
+    assert(is_tarc || is_nand);
     assert(dict_int(attrs, CFSTR("PrimaryUsagePage")) == 0xff00);
     assert(dict_int(attrs, CFSTR("PrimaryUsage")) == 5);
     assert(dict_int(attrs, CFSTR("DeviceUsagePage")) == 0xff00);
@@ -121,22 +142,24 @@ IOHIDServiceClientRef IOHIDVirtualServiceClientCreateWithCallbacks(IOHIDEventSys
     assert(CFEqual(CFDictionaryGetValue(attrs, CFSTR("Transport")), CFSTR("SPI")));
     assert(CFEqual(CFDictionaryGetValue(attrs, CFSTR("Manufacturer")), CFSTR("annibale")));
 
-    tarc.cb = cb;
-    tarc.target = target;
-    tarc.refcon = ctx;
-    tarc.service = (IOHIDServiceClientRef)&tarc;
-    tarc.registrations++;
-    cb->setProperty(target, ctx, tarc.service, CFSTR("DeviceOpenedByEventSystem"), kCFBooleanTrue);
-    return tarc.service;
+    struct tarc_capture *cap = is_nand ? &nand : &tarc;
+    cap->cb = cb;
+    cap->target = target;
+    cap->refcon = ctx;
+    cap->service = (IOHIDServiceClientRef)cap;
+    cap->registrations++;
+    cb->setProperty(target, ctx, cap->service, CFSTR("DeviceOpenedByEventSystem"), kCFBooleanTrue);
+    return cap->service;
 }
 
 Boolean IOHIDVirtualServiceClientDispatchEvent(IOHIDServiceClientRef service, IOHIDEventRef ev) {
-    assert(service == tarc.service && ev != NULL);
+    struct tarc_capture *cap = (service == nand.service) ? &nand : &tarc;
+    assert(service == cap->service && ev != NULL);
     assert(IOHIDEventGetType(ev) == HID_EVENT_TYPE_TEMPERATURE);
     assert(IOHIDEventGetIntegerValue(ev, FIELD_IS_BUILT_IN) == 1);
-    tarc.last_ts = IOHIDEventGetTimeStamp(ev);
-    tarc.last_temp = IOHIDEventGetFloatValue(ev, FIELD_TEMPERATURE_LEVEL);
-    tarc.dispatches++;
+    cap->last_ts = IOHIDEventGetTimeStamp(ev);
+    cap->last_temp = IOHIDEventGetFloatValue(ev, FIELD_TEMPERATURE_LEVEL);
+    cap->dispatches++;
     return true;
 }
 
@@ -266,7 +289,50 @@ int main(void)
     poll_thermal(fake_client);
     assert(tarc.dispatches == 1);
 
-    /* 8. ENOTTY permanently disables thermal branch for this boot without retrying ioctl. */
+    /* 8. Storage thermal ("NAND CH0 temp" / TN0n): valid UFS reading registers independently from Tarc. */
+    wire_storage_errno = 0;
+    mock_ticks = ms_to_ticks(12000);
+    uint64_t ufs_ts = ms_to_ticks(11900);
+    wire_storage_snap = (struct annibale_storage_thermal_v1){
+        .version = 1, .size = 32, .captured_at = ufs_ts,
+        .temp_deci_c = 350, .raw_attr = 0x73u, .flags = ANNIBALE_STORAGE_THERMAL_VALID,
+    };
+    poll_storage_thermal(fake_client);
+    assert(nand.registrations == 1 && nand.dispatches == 0);
+
+    ev = nand.cb->copyEvent(nand.target, nand.refcon, nand.service, HID_EVENT_TYPE_TEMPERATURE, NULL, 0);
+    assert(ev != NULL && IOHIDEventGetType(ev) == 15);
+    assert(IOHIDEventGetTimeStamp(ev) == ufs_ts);
+    assert(fabs(IOHIDEventGetFloatValue(ev, 0x000f0000u) - 35.0) < 0.01);
+    CFRelease(ev);
+
+    /* Independent ReportInterval on NAND CH0 temp dispatches fresh reading without touching Tarc. */
+    int stor_us = 5000000;
+    CFNumberRef n_stor = CFNumberCreate(NULL, kCFNumberIntType, &stor_us);
+    assert(nand.cb->setProperty(nand.target, nand.refcon, nand.service, CFSTR("ReportInterval"), n_stor));
+    CFRelease(n_stor);
+    assert(atomic_load(&storage_report_interval_ms) == 5000 && atomic_load(&thermal_report_interval_ms) == 0);
+    mock_ticks = ms_to_ticks(18000);
+    wire_storage_snap.captured_at = ms_to_ticks(17950);
+    wire_storage_snap.temp_deci_c = 380;
+    wire_storage_snap.raw_attr = 0x76u;
+    poll_storage_thermal(fake_client);
+    assert(nand.dispatches == 1 && nand.last_ts == ms_to_ticks(17950) && fabs(nand.last_temp - 38.0) < 0.01);
+    assert(tarc.dispatches == 1);
+
+    /* Stale storage reading (> 15 s) returns NULL from copyEvent. */
+    mock_ticks = ms_to_ticks(34000);
+    assert(nand.cb->copyEvent(nand.target, nand.refcon, nand.service, HID_EVENT_TYPE_TEMPERATURE, NULL, 0) == NULL);
+
+    /* ENODATA disables storage branch without retry spam. */
+    wire_storage_errno = ENODATA;
+    unsigned before_enodata = storage_ioctl_calls;
+    poll_storage_thermal(fake_client);
+    assert(storage_thermal_disabled && storage_ioctl_calls == before_enodata + 1);
+    poll_storage_thermal(fake_client);
+    assert(storage_ioctl_calls == before_enodata + 1);
+
+    /* 9. ENOTTY permanently disables Tarc thermal branch for this boot without retrying ioctl. */
     wire_errno = ENOTTY;
     unsigned before_enotty = ioctl_calls;
     poll_thermal(fake_client);

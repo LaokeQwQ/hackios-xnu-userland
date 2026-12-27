@@ -563,6 +563,7 @@ render_line(const struct isp *isp, const struct annibale_camera_frame *f, const 
 	/* Sample the centre of each footprint. Keep the horizontal step in Q32
 	 * so the last column stays in phase on non-integral reductions. */
 	uint32_t cy = y0 + (uint32_t)(((uint64_t)row * ch + ch / 2) / height);
+	if (cy >= cells_h) cy = cells_h - 1;
 	const uint8_t *top = raw + (size_t)cy * 2 * f->stride;
 	uint64_t step = (((uint64_t)cw << 32) + width - 1) / width;
 	uint64_t at = ((uint64_t)x0 << 32) + step / 2;
@@ -570,6 +571,7 @@ render_line(const struct isp *isp, const struct annibale_camera_frame *f, const 
 
 	for (uint32_t x = 0; x < width; x++, at += step) {
 		uint32_t cx = (uint32_t)(at >> 32);
+		if (cx >= cells_w) cx = cells_w - 1;
 		int v[4], g = 0;
 
 		cell(top, f->stride, cx, f->black, v);

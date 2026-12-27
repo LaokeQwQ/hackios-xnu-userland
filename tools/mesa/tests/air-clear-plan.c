@@ -95,6 +95,10 @@ static void pipe_surface_init(struct pipe_context *p, struct pipe_surface *s,
 }
 static enum pipe_format texture_format(struct rwa_texture *t) { return (enum pipe_format)t->res->format; }
 static void texture_written(struct rwa_texture *t) { t->written++; }
+static unsigned g_alias_sync_calls;
+static int buffer_texture_sync_aliases(struct rwa_texture *t, char *why, size_t n) {
+ (void)t; (void)why; (void)n; g_alias_sync_calls++; return 0;
+}
 static void pipe_resource_reference(struct pipe_resource **p, struct pipe_resource *r) {
  if (r) r->refs++;
  if (*p) {
@@ -143,11 +147,15 @@ static void test_pass_without_draw(void) {
  float rgba[8] = {0,0,0,1, 1,0.5f,0.25f,0.75f};
  struct rwa_draw pass = {.color=colors, .color_count=2, .clear_color=rgba, .discard=3u<<8};
  char why[128];
+ g_alias_sync_calls = 0;
  assert(rwa_render_clear(&device, &pass, why, sizeof(why)) == 0);
+ assert(g_alias_sync_calls == 2);
  assert(pipe.calls == 2 && !memcmp(resources[0].pixel, rgba, 4*sizeof(float)));
  assert(!memcmp(resources[1].pixel, rgba+4, 4*sizeof(float)));
  rgba[0] = 0.75f; pass.discard = 1u << 8;
+ g_alias_sync_calls = 0;
  assert(rwa_render_clear(&device, &pass, why, sizeof(why)) == 0);
+ assert(g_alias_sync_calls == 2);
  assert(resources[0].pixel[0] == 0.75f && resources[1].pixel[0] == 1);
  unsigned calls = pipe.calls, written = textures[0].written; pass.clear_color = NULL;
  assert(rwa_render_clear(&device, &pass, why, sizeof(why)) == 0 && pipe.calls == calls);
@@ -175,12 +183,16 @@ static void test_depth_view_and_references(void) {
  const unsigned scissor[4] = { 1, 1, 1, 1 };
  struct rwa_draw pass = { .depth = &tex, .clear_depth = &depth, .scissor = scissor };
  char why[128];
+ g_alias_sync_calls = 0;
  assert(rwa_render_clear(&device, &pass, why, sizeof(why)) == 0);
+ assert(g_alias_sync_calls == 0);
  assert(resource.depth == 0.25 && resource.stencil == 42);
  assert(pipe.fb.zsbuf.level == 3 && pipe.fb.zsbuf.layer == 0);
  assert(pipe.fb.width == 2 && pipe.fb.height == 2 && resource.refs == 2);
  pass.clear_depth = NULL; pass.clear_stencil = &stencil;
+ g_alias_sync_calls = 0;
  assert(rwa_render_clear(&device, &pass, why, sizeof(why)) == 0);
+ assert(g_alias_sync_calls == 0);
  assert(resource.depth == 0.25 && resource.stencil == 17 && resource.refs == 2);
  state_framebuffer(&device, &(struct pipe_framebuffer_state){0});
  assert(resource.refs == 1);
@@ -233,7 +245,9 @@ test_inplace_yinvert_resolve(void)
   .clear_color = rgba, .discard = 1u << 8, .resolve_yinvert_mask = 1u,
  };
  char why[128];
+ g_alias_sync_calls = 0;
  assert(rwa_render_clear(&device, &pass, why, sizeof(why)) == 0);
+ assert(g_alias_sync_calls == 1);
  assert(pipe.blits == 2 && pipe.last_blit_src_y == 6 && pipe.last_blit_src_h == -6);
  state_framebuffer(&device, &(struct pipe_framebuffer_state){0});
  assert(res.refs == 1);

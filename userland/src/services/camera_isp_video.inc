@@ -117,7 +117,10 @@ video_init(struct video_lines *v, const struct isp *isp, const struct annibale_c
 	size_t src = f->width + 32, dst = (width + 7) & ~7u;
 	size_t maps = dst / 8 * sizeof(struct video_map);
 	v->map = video_storage(maps + (7 * src + 8 * dst) * sizeof(int16_t));
-	if (!v->map) return false;
+	if (!v->map) {
+		pipe_init(isp, &v->pipe, f->black);
+		return true;
+	}
 	int16_t *p = (int16_t *)((uint8_t *)v->map + maps);
 	for (int i = 0; i < 5; i++) {
 		v->raw_y[i] = -1;
@@ -229,14 +232,15 @@ video_raw(struct video_lines *v, const struct isp *isp, const struct annibale_ca
  * Keep both measured green sites. Interpolating the colour differences instead
  * of the red and blue levels keeps neutral edges in all three channels. */
 static void
-video_green(const int16_t *before, const int16_t *above, const int16_t *mid, const int16_t *below, const int16_t *after, int w,
-    int phase, int16_t *green, int16_t *delta)
+video_green(const int16_t *before, const int16_t *above, const int16_t *mid, const int16_t *below, const int16_t *after,
+    const int16_t *edge_g, int w, int phase, int16_t *green, int16_t *delta)
 {
+	const int16_t *dv_a = edge_g ? edge_g : above;
 	for (int x = 0; x < w; x += 8) {
 		int16x8_t here = vld1q_s16(mid + x);
 		int16x8_t left = vld1q_s16(mid + x - 1), right = vld1q_s16(mid + x + 1);
 		int16x8_t up = vld1q_s16(above + x), down = vld1q_s16(below + x);
-		int16x8_t dh = vabdq_s16(left, right), dv = vabdq_s16(up, down);
+		int16x8_t dh = vabdq_s16(left, right), dv = vabdq_s16(vld1q_s16(dv_a + x), down);
 		/* At a stripe maximum the adjacent greens can tie. Compare the same colour two sites away. */
 		dh = vqaddq_s16(dh, vabdq_s16(here, vrhaddq_s16(vld1q_s16(mid + x - 2), vld1q_s16(mid + x + 2))));
 		dv = vqaddq_s16(dv, vabdq_s16(here, vrhaddq_s16(vld1q_s16(before + x), vld1q_s16(after + x))));
@@ -249,6 +253,18 @@ video_green(const int16_t *before, const int16_t *above, const int16_t *mid, con
 		vst1q_s16(green + x, g);
 		int16x8_t d = vsubq_s16(here, g);
 		vst1_s16(delta + x / 2, vget_low_s16(phase ? vuzp2q_s16(d, d) : vuzp1q_s16(d, d)));
+	}
+	/* Mirroring mid[-1]==mid[1] and mid[w]==mid[w-2] collapses |left-right| to 0 on
+	 * outermost R/B columns. Use the nearest interior same-channel green pair there. */
+	if (w >= 4) {
+		int ex = phase == 0 ? 0 : w - 1;
+		int g0 = ex == 0 ? 1 : w - 2, g1 = ex == 0 ? 3 : w - 4, c2 = ex == 0 ? 2 : w - 3;
+		int dh = abs(mid[g0] - mid[g1]) + abs(mid[ex] - mid[c2]);
+		int dv = abs(dv_a[ex] - below[ex]) + abs(mid[ex] - ((before[ex] + after[ex] + 1) >> 1));
+		int h = mid[g0], v = (above[ex] + below[ex] + 1) >> 1;
+		int g = dh < dv ? h : dh > dv ? v : (h + v + 1) >> 1;
+		green[ex] = (int16_t)g;
+		delta[ex / 2] = (int16_t)(mid[ex] - g);
 	}
 	green[-1] = green[0];
 	green[w] = green[w - 1];
@@ -289,7 +305,12 @@ video_row(struct video_lines *v, const struct isp *isp, const struct annibale_ca
 	int16_t *mid = video_raw(v, isp, f, raw, y);
 	int16_t *below = video_raw(v, isp, f, raw, y + 1);
 	int16_t *after = video_raw(v, isp, f, raw, y + 2);
-	video_green(before, above, mid, below, after, f->width, phase, v->green, v->delta);
+	const int16_t *edge_g = NULL;
+	if (f->height >= 4) {
+		if (y == 0) edge_g = video_raw(v, isp, f, raw, 3);
+		else if (y == (int)f->height - 1) edge_g = video_raw(v, isp, f, raw, (int)f->height - 4);
+	}
+	video_green(before, above, mid, below, after, edge_g, f->width, phase, v->green, v->delta);
 	for (uint32_t x = 0; x < width; x += 8) {
 		const struct video_map *m = v->map + x / 8;
 		const int16_t *g = v->green + m->g0;

@@ -284,6 +284,10 @@ rwa_render_clear(struct rwa_device *device, const struct rwa_draw *draw, char *w
       fb.width = fb.width ? MIN2(fb.width, t->shape.width) : t->shape.width;
       fb.height = fb.height ? MIN2(fb.height, t->shape.height) : t->shape.height;
    }
+   for (unsigned i = 0; i < draw->color_count; i++) {
+      if (draw->color[i] && buffer_texture_sync_aliases(draw->color[i], why, why_size) != 0)
+         return -1;
+   }
    for (unsigned i = 0; i <= draw->color_count; i++) {
       struct rwa_texture *t = i == draw->color_count ? draw->depth : draw->color[i];
       if (!t) continue;
