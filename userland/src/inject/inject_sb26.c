@@ -947,7 +947,14 @@ install_sb26(void)
     _dyld_register_func_for_add_image(discovery_image_callback);
     Class airdrop_cls = objc_getClass("SFAirDropDiscoveryController");
     if (airdrop_cls) install_airdrop_hooks(airdrop_cls);
-    if (strcmp(prog, "SpringBoard") != 0) return;
+    if (strcmp(prog, "SpringBoard") != 0) {
+        /* Opt-in tweak loader fast-path for Preferences (1 access() when disabled). */
+        if (access("/private/var/annibale-settings/tweaks.enabled", F_OK) == 0 &&
+            access("/private/var/annibale-settings/jb.enabled", F_OK) == 0) {
+            (void)dlopen("/annibale/lib/libannibale-tweaks.dylib", RTLD_NOW | RTLD_GLOBAL);
+        }
+        return;
+    }
 
     size_t size = 0;
     uintptr_t base = (uintptr_t)_dyld_get_shared_cache_range(&size);
@@ -982,4 +989,9 @@ install_sb26(void)
         });
     }
     sb26_install_localization_hooks();
+    /* Opt-in tweak loader fast-path for SpringBoard (zero overhead when disabled). */
+    if (access("/private/var/annibale-settings/tweaks.enabled", F_OK) == 0 &&
+        access("/private/var/annibale-settings/jb.enabled", F_OK) == 0) {
+        (void)dlopen("/annibale/lib/libannibale-tweaks.dylib", RTLD_NOW | RTLD_GLOBAL);
+    }
 }

@@ -3,6 +3,7 @@
  * The archive is a sibling of the managed store, outside the wipe target. */
 #include <sys/mount.h>
 #ifdef __APPLE__
+#include <TargetConditionals.h>
 #include <sys/xattr.h>
 #endif
 
@@ -79,7 +80,23 @@ classify_directory(const char *path, struct stat *st)
 	}
 #ifdef __APPLE__
 	/* Removing an otherwise empty directory would also discard its metadata. */
-	if (ok && !seen && flistxattr(fd, NULL, 0, 0) != 0) ok = false;
+	if (ok && !seen) {
+		char xbuf[256];
+		ssize_t xn = flistxattr(fd, xbuf, sizeof(xbuf), 0);
+		if (xn < 0) {
+			ok = false;
+		} else if (xn > 0) {
+#if !TARGET_OS_IPHONE
+			/* macOS host tests inherit SIP-immutable com.apple.provenance on temp dirs. */
+			if (xn != (ssize_t)sizeof("com.apple.provenance") ||
+			    memcmp(xbuf, "com.apple.provenance", sizeof("com.apple.provenance")) != 0) {
+				ok = false;
+			}
+#else
+			ok = false;
+#endif
+		}
+	}
 #endif
 	closedir(dir);
 	if (!ok || (seen && seen != 7)) return ANN_JB_DIR_NONE;

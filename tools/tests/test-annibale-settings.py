@@ -38,6 +38,7 @@ CORE_C = APPS / "annibale_settings_core.c"
 DIAG_C = APPS / "annibale_diag_export.c"
 BUILTIN_C = APPS / "annibale_builtin_app.c"
 SAFEMODE_C = APPS / "annibale_safemode.c"
+JBD_C = APPS / "annibale_jb_daemons.c"
 DAEMON_C = APPS / "annibale_settingsd.c"
 FOD_H = APPS / "annibale_fod_render.h"
 CLIENT_M = APPS / "control_app_client.m"
@@ -812,7 +813,7 @@ def verify_iphoneos_arm64e_compile(tmpdir: Path) -> None:
     daemon_bin = tmpdir / "annibale-settingsd"
     subprocess.run(
         clang + ["-framework", "CoreFoundation", "-framework", "IOKit",
-                 str(CORE_C), str(DIAG_C), str(BUILTIN_C), str(SAFEMODE_C), str(DAEMON_C), "-o", str(daemon_bin)],
+                 str(CORE_C), str(DIAG_C), str(BUILTIN_C), str(SAFEMODE_C), str(JBD_C), str(DAEMON_C), "-o", str(daemon_bin)],
         check=True,
     )
     assert daemon_bin.stat().st_size > 16384
@@ -844,7 +845,7 @@ def main() -> None:
         subprocess.run(
             ["clang", "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
              "-fsanitize=address,undefined", "-pthread",
-             f"-I{APPS}", str(CORE_C), str(DIAG_C), str(BUILTIN_C), str(SAFEMODE_C), str(harness), "-o", str(binary)],
+             f"-I{APPS}", str(CORE_C), str(DIAG_C), str(BUILTIN_C), str(SAFEMODE_C), str(JBD_C), str(harness), "-o", str(binary)],
             check=True,
         )
         subprocess.run([str(binary), str(tmpdir), sd], check=True)

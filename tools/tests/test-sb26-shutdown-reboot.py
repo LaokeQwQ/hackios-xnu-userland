@@ -37,9 +37,11 @@ def main():
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #include <assert.h>
+#include <dlfcn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 @interface SBPowerDownViewController : NSObject
 - (void)powerDownViewRequestPowerDown:(id)arg;

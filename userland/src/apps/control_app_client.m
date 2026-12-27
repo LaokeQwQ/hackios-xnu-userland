@@ -158,6 +158,18 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 }
 @end
 
+@implementation AnnibaleJBDaemonEntry
+- (instancetype)init
+{
+	self = [super init];
+	if (self != nil) {
+		_label = @"";
+		_program = @"";
+	}
+	return self;
+}
+@end
+
 @implementation AnnibaleSettingsClient {
 	dispatch_queue_t _ioQueue;
 	struct ann_settings_state _state;
@@ -930,6 +942,68 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 - (void)restoreJBDirectoryWithCompletion:(AnnibaleActionCompletion)completion
 {
 	[self managePackages:@"RESTORE_JB" completion:completion];
+}
+
+- (void)fetchJBDaemonsWithCompletion:(AnnibaleJBDaemonListCompletion)completion
+{
+	dispatch_async(_ioQueue, ^{
+		NSString *err = nil;
+		NSString *resp = [self sendCommandLocked:@"LIST_JB_DAEMONS" errorOut:&err];
+		NSMutableArray<AnnibaleJBDaemonEntry *> *list = [NSMutableArray array];
+		if (resp != nil && [resp hasPrefix:@"OK\n"]) {
+			for (NSString *line in [resp componentsSeparatedByString:@"\n"]) {
+				if (![line hasPrefix:@"DAEMON "]) continue;
+				NSArray<NSString *> *parts = [line componentsSeparatedByString:@" "];
+				if (parts.count < 6) continue;
+				AnnibaleJBDaemonEntry *e = [[AnnibaleJBDaemonEntry alloc] init];
+				e.label = parts[1];
+				e.enabled = (parts[2].intValue != 0);
+				e.running = (parts[3].intValue != 0);
+				e.pid = (int32_t)parts[4].intValue;
+				e.program = parts[5];
+				[list addObject:e];
+			}
+			err = nil;
+		}
+		if (completion != nil) {
+			dispatch_async(dispatch_get_main_queue(), ^{
+				completion(list, err);
+			});
+		}
+	});
+}
+
+- (void)setJBDaemonLabel:(NSString *)label
+                 enabled:(BOOL)enabled
+              completion:(AnnibaleActionCompletion)completion
+{
+	NSString *cmd = [NSString stringWithFormat:@"SET_JB_DAEMON %@ %d", label ?: @"", enabled ? 1 : 0];
+	dispatch_async(_ioQueue, ^{
+		NSString *err = nil;
+		NSString *resp = [self sendCommandLocked:cmd errorOut:&err];
+		BOOL ok = (resp != nil && [resp hasPrefix:@"OK "]);
+		NSString *msg = ok ? nil : (err ?: (resp ?: @"更新后台服务状态失败"));
+		if (completion != nil) {
+			dispatch_async(dispatch_get_main_queue(), ^{
+				completion(ok, ok, NO, msg);
+			});
+		}
+	});
+}
+
+- (void)respringWithCompletion:(AnnibaleActionCompletion)completion
+{
+	dispatch_async(_ioQueue, ^{
+		NSString *err = nil;
+		NSString *resp = [self sendCommandLocked:@"RESPRING" errorOut:&err];
+		BOOL ok = (resp != nil && [resp hasPrefix:@"OK "]);
+		NSString *msg = ok ? nil : (err ?: (resp ?: @"重新载入主屏幕失败"));
+		if (completion != nil) {
+			dispatch_async(dispatch_get_main_queue(), ^{
+				completion(ok, ok, NO, msg);
+			});
+		}
+	});
 }
 
 - (void)fetchDeviceInfoWithCompletion:(AnnibaleDeviceInfoCompletion)completion

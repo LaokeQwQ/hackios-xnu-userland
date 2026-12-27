@@ -21,6 +21,7 @@ CORE_C = APPS / "annibale_settings_core.c"
 DIAG_C = APPS / "annibale_diag_export.c"
 BUILTIN_C = APPS / "annibale_builtin_app.c"
 SAFEMODE_C = APPS / "annibale_safemode.c"
+JBD_C = APPS / "annibale_jb_daemons.c"
 TWEAKS_C = INJECT / "inject_tweaks.c"
 
 HARNESS_C = r'''
@@ -591,7 +592,7 @@ def main() -> None:
         subprocess.run(
             ["clang", "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
              "-fsanitize=address,undefined", "-pthread",
-             f"-I{APPS}", str(CORE_C), str(DIAG_C), str(BUILTIN_C), str(SAFEMODE_C),
+             f"-I{APPS}", str(CORE_C), str(DIAG_C), str(BUILTIN_C), str(SAFEMODE_C), str(JBD_C),
              str(harness), "-o", str(binary)],
             check=True,
         )

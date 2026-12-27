@@ -152,9 +152,26 @@ iris_avc_skip_scaling(struct iris_bits *b, unsigned count)
 struct iris_avc_sps_info {
 	uint32_t coded_w, coded_h;
 	uint32_t crop_l, crop_r, crop_t, crop_b;
+	bool     has_crop;
 	bool     full_range;
 	bool     has_color_signal;
 };
+
+static bool
+iris_sps_geometry_ok(int32_t width, int32_t height, uint32_t coded_w, uint32_t coded_h,
+    bool has_crop, uint32_t crop_l, uint32_t crop_r, uint32_t crop_t, uint32_t crop_b)
+{
+	if (coded_w == 0u || coded_h == 0u) return true;
+	uint32_t w = (uint32_t)width, h = (uint32_t)height;
+	if (crop_l != 0u || crop_t != 0u || coded_w < w || coded_h < h) return false;
+	if (has_crop && (coded_w - w != crop_r || coded_h - h != crop_b)) return false;
+	uint32_t y_stride = (w + 127u) & ~127u;
+	uint32_t y_scanlines = (h + 31u) & ~31u;
+	uint32_t uv_scanlines = (h / 2u + 15u) & ~15u;
+	return ((coded_w + 127u) & ~127u) == y_stride &&
+	    ((coded_h + 31u) & ~31u) == y_scanlines &&
+	    ((coded_h / 2u + 15u) & ~15u) == uv_scanlines;
+}
 
 static enum iris_cfg_status
 iris_avc_inspect_sps(const uint8_t *nal, size_t n, struct iris_avc_sps_info *out)
@@ -222,6 +239,7 @@ iris_avc_inspect_sps(const uint8_t *nal, size_t n, struct iris_avc_sps_info *out
 	out->coded_h = mbh * 16u;
 	(void)iris_bits_read(&b, 1u); /* direct_8x8_inference_flag */
 	if (iris_bits_read(&b, 1u)) {
+		out->has_crop = true;
 		out->crop_l = iris_bits_ue(&b, 4096u) * 2u;
 		out->crop_r = iris_bits_ue(&b, 4096u) * 2u;
 		out->crop_t = iris_bits_ue(&b, 4096u) * 2u;
@@ -252,8 +270,8 @@ iris_avc_inspect_sps(const uint8_t *nal, size_t n, struct iris_avc_sps_info *out
 }
 
 static enum iris_cfg_status
-iris_validate_avcc(const uint8_t *data, size_t len, struct iris_parsed_format *fmt,
-    uint8_t *out_annexb, size_t cap, size_t *out_annexb_len)
+iris_validate_avcc(const uint8_t *data, size_t len, int32_t width, int32_t height,
+    struct iris_parsed_format *fmt, uint8_t *out_annexb, size_t cap, size_t *out_annexb_len)
 {
 	if (data == NULL || len < 7u || data[0] != 1u) return IRIS_CFG_BAD_DATA;
 	uint8_t profile = data[1];
@@ -310,6 +328,11 @@ iris_validate_avcc(const uint8_t *data, size_t len, struct iris_parsed_format *f
 		if ((data[off] & 3u) != 1u || (data[off + 1u] & 7u) != 0u || (data[off + 2u] & 7u) != 0u) {
 			return IRIS_CFG_UNSUPPORTED;
 		}
+	}
+
+	if (have_geom && !iris_sps_geometry_ok(width, height, first_sps.coded_w, first_sps.coded_h,
+	    first_sps.has_crop, first_sps.crop_l, first_sps.crop_r, first_sps.crop_t, first_sps.crop_b)) {
+		return IRIS_CFG_UNSUPPORTED;
 	}
 
 	fmt->nal_len_size = nls;
@@ -379,6 +402,7 @@ struct iris_hevc_sps_info {
 	uint32_t crop_l, crop_r, crop_t, crop_b;
 	uint32_t sub_layers;
 	uint8_t  bit_depth;
+	bool     has_crop;
 	bool     nested;
 	bool     full_range;
 	bool     has_color_signal;
@@ -412,6 +436,7 @@ iris_hevc_inspect_sps(const uint8_t *nal, size_t n, struct iris_hevc_sps_info *o
 	out->coded_h = iris_bits_ue(&b, 8192u);
 	if (!b.good || out->coded_w == 0u || out->coded_h == 0u) return IRIS_CFG_BAD_DATA;
 	if (iris_bits_read(&b, 1u)) {
+		out->has_crop = true;
 		out->crop_l = iris_bits_ue(&b, 8192u) * 2u;
 		out->crop_r = iris_bits_ue(&b, 8192u) * 2u;
 		out->crop_t = iris_bits_ue(&b, 8192u) * 2u;
@@ -522,8 +547,8 @@ iris_hevc_inspect_sps(const uint8_t *nal, size_t n, struct iris_hevc_sps_info *o
 }
 
 static enum iris_cfg_status
-iris_validate_hvcc(const uint8_t *data, size_t len, struct iris_parsed_format *fmt,
-    uint8_t *out_annexb, size_t cap, size_t *out_annexb_len)
+iris_validate_hvcc(const uint8_t *data, size_t len, int32_t width, int32_t height,
+    struct iris_parsed_format *fmt, uint8_t *out_annexb, size_t cap, size_t *out_annexb_len)
 {
 	if (data == NULL || len < 23u || data[0] != 1u) return IRIS_CFG_BAD_DATA;
 	uint8_t nls = (uint8_t)((data[21] & 0x03u) + 1u);
@@ -548,17 +573,10 @@ iris_validate_hvcc(const uint8_t *data, size_t len, struct iris_parsed_format *f
 
 	uint8_t num_arrays = data[22];
 	size_t off = 23u;
-	size_t arr_off[3] = {0, 0, 0};
-	uint16_t arr_cnt[3] = {0, 0, 0};
 	for (uint8_t a = 0; a < num_arrays; a++) {
 		if (off + 3u > len) return IRIS_CFG_BAD_DATA;
-		uint8_t ntype = data[off] & 63u;
 		uint16_t ncnt = (uint16_t)(((uint16_t)data[off + 1u] << 8) | data[off + 2u]);
 		off += 3u;
-		if (ntype >= 32u && ntype <= 34u && arr_cnt[ntype - 32u] == 0u) {
-			arr_off[ntype - 32u] = off;
-			arr_cnt[ntype - 32u] = ncnt;
-		}
 		for (uint16_t i = 0; i < ncnt; i++) {
 			if (off + 2u > len) return IRIS_CFG_BAD_DATA;
 			uint16_t nlen = (uint16_t)(((uint16_t)data[off] << 8) | data[off + 1u]);
@@ -568,37 +586,45 @@ iris_validate_hvcc(const uint8_t *data, size_t len, struct iris_parsed_format *f
 		}
 	}
 
-	/* Emit ALL VPS, then ALL SPS, then ALL PPS in Annex-B order. */
+	/* Emit ALL VPS, then ALL SPS, then ALL PPS across every matching NAL array. */
 	size_t out_len = 0u;
 	struct iris_hevc_sps_info first_sps;
 	memset(&first_sps, 0, sizeof(first_sps));
 	uint32_t max_sub_layers = 0u;
 	bool all_nested = true, have_sps = false;
 	for (unsigned k = 0; k < 3u; k++) {
-		size_t cur_off = arr_off[k];
-		for (uint16_t i = 0; i < arr_cnt[k]; i++) {
-			uint16_t nlen = (uint16_t)(((uint16_t)data[cur_off] << 8) | data[cur_off + 1u]);
-			cur_off += 2u;
-			if (k == 1u) {
-				struct iris_hevc_sps_info s;
-				enum iris_cfg_status st = iris_hevc_inspect_sps(data + cur_off, nlen, &s);
-				if (st != IRIS_CFG_OK) return st;
-				if (s.bit_depth != depth) return IRIS_CFG_UNSUPPORTED;
-				if (!have_sps) {
-					first_sps = s;
-					have_sps = true;
-				} else if (s.coded_w != first_sps.coded_w || s.coded_h != first_sps.coded_h ||
-				    s.crop_l != first_sps.crop_l || s.crop_r != first_sps.crop_r ||
-				    s.crop_t != first_sps.crop_t || s.crop_b != first_sps.crop_b) {
-					return IRIS_CFG_UNSUPPORTED;
+		uint8_t want_type = (uint8_t)(32u + k);
+		size_t cur_off = 23u;
+		for (uint8_t a = 0; a < num_arrays; a++) {
+			uint8_t ntype = data[cur_off] & 63u;
+			uint16_t ncnt = (uint16_t)(((uint16_t)data[cur_off + 1u] << 8) | data[cur_off + 2u]);
+			cur_off += 3u;
+			for (uint16_t i = 0; i < ncnt; i++) {
+				uint16_t nlen = (uint16_t)(((uint16_t)data[cur_off] << 8) | data[cur_off + 1u]);
+				cur_off += 2u;
+				if (ntype == want_type) {
+					if (k == 1u) {
+						struct iris_hevc_sps_info s;
+						enum iris_cfg_status st = iris_hevc_inspect_sps(data + cur_off, nlen, &s);
+						if (st != IRIS_CFG_OK) return st;
+						if (s.bit_depth != depth) return IRIS_CFG_UNSUPPORTED;
+						if (!have_sps) {
+							first_sps = s;
+							have_sps = true;
+						} else if (s.coded_w != first_sps.coded_w || s.coded_h != first_sps.coded_h ||
+						    s.crop_l != first_sps.crop_l || s.crop_r != first_sps.crop_r ||
+						    s.crop_t != first_sps.crop_t || s.crop_b != first_sps.crop_b) {
+							return IRIS_CFG_UNSUPPORTED;
+						}
+						if (s.sub_layers > max_sub_layers) max_sub_layers = s.sub_layers;
+						all_nested = all_nested && s.nested;
+					}
+					if (!iris_append_annexb_nal(out_annexb, cap, &out_len, data + cur_off, nlen)) {
+						return IRIS_CFG_BAD_DATA;
+					}
 				}
-				if (s.sub_layers > max_sub_layers) max_sub_layers = s.sub_layers;
-				all_nested = all_nested && s.nested;
+				cur_off += nlen;
 			}
-			if (!iris_append_annexb_nal(out_annexb, cap, &out_len, data + cur_off, nlen)) {
-				return IRIS_CFG_BAD_DATA;
-			}
-			cur_off += nlen;
 		}
 	}
 
@@ -608,6 +634,10 @@ iris_validate_hvcc(const uint8_t *data, size_t len, struct iris_parsed_format *f
 		bool hv_nested = (data[21] & 4u) != 0u;
 		if (hv_sub > max_sub_layers || (hv_nested && !all_nested)) {
 			return IRIS_CFG_BAD_DATA;
+		}
+		if (!iris_sps_geometry_ok(width, height, first_sps.coded_w, first_sps.coded_h,
+		    first_sps.has_crop, first_sps.crop_l, first_sps.crop_r, first_sps.crop_t, first_sps.crop_b)) {
+			return IRIS_CFG_UNSUPPORTED;
 		}
 	}
 

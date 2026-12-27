@@ -72,7 +72,9 @@ route_package_request(struct ann_daemon_ctx *ctx, int fd, const char *req)
 	for (size_t i = 0; i < sizeof(actions) / sizeof(actions[0]); ++i) {
 		if (!strcmp(args[0], actions[i])) action = actions[i];
 	}
-	bool toggle = !strcmp(args[0], "SET_JB") || !strcmp(args[0], "SET_TWEAKS");
+	bool toggle = !strcmp(args[0], "SET_JB") || !strcmp(args[0], "SET_TWEAKS") ||
+	    !strcmp(args[0], "LIST_JB_DAEMONS") || !strcmp(args[0], "SET_JB_DAEMON") ||
+	    !strcmp(args[0], "RESPRING");
 	if (!action && !toggle) return false;
 	if (!package_peer_allowed(fd)) {
 		const char denied[] = "ERR 13 permission_denied\n";

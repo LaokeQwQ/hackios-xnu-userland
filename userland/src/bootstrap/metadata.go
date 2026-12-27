@@ -143,8 +143,18 @@ func installMetadata(root *os.Root, version, control string, paths []string) err
 	if err = writeNew(root, infoDir+"org.coolstar.sileo.list", "/.\n/var\n/var/jb\n"+strings.Join(paths, "\n")+"\n"); err != nil {
 		return err
 	}
-	for _, dir := range []string{"Library/dpkg/updates", "Library/dpkg/triggers", "var/lib/apt/lists/partial", "var/cache/apt/archives/partial", "var/log/apt"} {
+	for _, dir := range []string{"Library/dpkg/updates", "Library/dpkg/triggers", "Library/LaunchDaemons", "Library/MobileSubstrate", "usr/lib/TweakInject", "var/lib/apt/lists/partial", "var/cache/apt/archives/partial", "var/log/apt", "etc/apt/sources.list.d"} {
 		if err = root.MkdirAll(dir, 0755); err != nil {
+			return err
+		}
+	}
+	if _, err = root.Lstat("Library/MobileSubstrate/DynamicLibraries"); errors.Is(err, fs.ErrNotExist) {
+		if err = root.Symlink("../../usr/lib/TweakInject", "Library/MobileSubstrate/DynamicLibraries"); err != nil {
+			return err
+		}
+	}
+	if _, err = root.Lstat("etc/apt/sources.list.d/ellekit.sources"); errors.Is(err, fs.ErrNotExist) {
+		if err = writeNew(root, "etc/apt/sources.list.d/ellekit.sources", "Types: deb\nURIs: https://ellekit.space/\nSuites: ./\nComponents:\n"); err != nil {
 			return err
 		}
 	}

@@ -132,6 +132,7 @@ TARGETS = [
             "src/apps/annibale_diag_export.c",
             "src/apps/annibale_builtin_app.c",
             "src/apps/annibale_safemode.c",
+            "src/apps/annibale_jb_daemons.c",
             "src/apps/annibale_settingsd.c",
         ],
         "flags": ["-O1", "-Wall", "-Wextra", "-Werror", "-framework", "CoreFoundation", "-framework", "IOKit"],

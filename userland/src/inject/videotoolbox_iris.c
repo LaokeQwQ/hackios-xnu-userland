@@ -496,9 +496,9 @@ iris_parse_format_config(uint32_t iris_codec, CMVideoFormatDescriptionRef format
 	size_t len = cfg != NULL ? (size_t)CFDataGetLength(cfg) : 0u;
 	enum iris_cfg_status st = IRIS_CFG_OK;
 	if (iris_codec == IRIS_CODEC_H264) {
-		if (cfg != NULL) st = iris_validate_avcc(ptr, len, parsed, out_params, cap, out_len);
+		if (cfg != NULL) st = iris_validate_avcc(ptr, len, dims.width, dims.height, parsed, out_params, cap, out_len);
 	} else if (iris_codec == IRIS_CODEC_HEVC) {
-		if (cfg != NULL) st = iris_validate_hvcc(ptr, len, parsed, out_params, cap, out_len);
+		if (cfg != NULL) st = iris_validate_hvcc(ptr, len, dims.width, dims.height, parsed, out_params, cap, out_len);
 	} else if (iris_codec == IRIS_CODEC_VP9) {
 		st = iris_validate_vpcc(ptr, len, dims.width, dims.height, parsed);
 	} else if (iris_codec == IRIS_CODEC_AV1) {
@@ -521,28 +521,31 @@ iris_configure_session_Locked(struct iris_vt_decoder *dec, VTDecoderSessionRef s
 		return paramErr;
 	}
 	CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(format_desc);
-	if (dec->param_annexb == NULL) {
-		dec->param_annexb = (uint8_t *)malloc(IRIS_VT_PARAM_CAP);
-		if (dec->param_annexb == NULL) {
-			return memFullErr;
-		}
+	uint8_t *new_params = (uint8_t *)malloc(IRIS_VT_PARAM_CAP);
+	if (new_params == NULL) {
+		return memFullErr;
 	}
 	struct iris_parsed_format parsed;
 	size_t parsed_param_len = 0u;
 	enum iris_cfg_status cfg_st = iris_parse_format_config(dec->iris_codec, format_desc, dims,
-	    &parsed, dec->param_annexb, IRIS_VT_PARAM_CAP, &parsed_param_len);
-	if (cfg_st == IRIS_CFG_UNSUPPORTED) return kVTVideoDecoderUnsupportedDataFormatErr;
-	if (cfg_st != IRIS_CFG_OK) return kVTVideoDecoderBadDataErr;
-	dec->param_annexb_len = parsed_param_len;
-	dec->nal_len_size = parsed.nal_len_size;
+	    &parsed, new_params, IRIS_VT_PARAM_CAP, &parsed_param_len);
+	if (cfg_st != IRIS_CFG_OK) {
+		free(new_params);
+		return cfg_st == IRIS_CFG_UNSUPPORTED ? kVTVideoDecoderUnsupportedDataFormatErr : kVTVideoDecoderBadDataErr;
+	}
 
 	if (dec->annexb_buf == NULL) {
 		dec->annexb_cap = 512u * 1024u;
 		dec->annexb_buf = (uint8_t *)malloc(dec->annexb_cap);
 		if (dec->annexb_buf == NULL) {
+			free(new_params);
 			return memFullErr;
 		}
 	}
+	free(dec->param_annexb);
+	dec->param_annexb = new_params;
+	dec->param_annexb_len = parsed_param_len;
+	dec->nal_len_size = parsed.nal_len_size;
 
 	iris_close_hw_session(dec);
 	dec->fd = iris_sys_open("/dev/annibale-iris", O_RDWR | O_CLOEXEC);
@@ -659,13 +662,12 @@ iris_vt_can_accept_format(CFTypeRef decoder, CMFormatDescriptionRef new_format)
 		return false;
 	}
 	CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions((CMVideoFormatDescriptionRef)new_format);
-	/* AVC and HEVC reuse the session's NAL length and Annex B prefix on sync samples.
+	/* AVC, HEVC, and AV1 reuse the session's parameter-set / configOBU prefix on sync samples.
 	 * Parse into separate storage so a format query cannot change the running decoder. */
-	uint8_t *params = NULL;
-	if (dec->iris_codec == IRIS_CODEC_H264 || dec->iris_codec == IRIS_CODEC_HEVC) {
-		params = malloc(IRIS_VT_PARAM_CAP);
-		if (params == NULL) return false;
-	}
+	bool has_params = dec->iris_codec == IRIS_CODEC_H264 || dec->iris_codec == IRIS_CODEC_HEVC ||
+	    dec->iris_codec == IRIS_CODEC_AV1;
+	uint8_t *params = has_params ? (uint8_t *)malloc(IRIS_VT_PARAM_CAP) : NULL;
+	if (has_params && params == NULL) return false;
 	struct iris_parsed_format parsed;
 	size_t param_len = 0u;
 	if (iris_parse_format_config(dec->iris_codec, (CMVideoFormatDescriptionRef)new_format,
@@ -673,16 +675,17 @@ iris_vt_can_accept_format(CFTypeRef decoder, CMFormatDescriptionRef new_format)
 		free(params);
 		return false;
 	}
-	if (params != NULL) pthread_mutex_lock(&dec->lock);
+	pthread_mutex_lock(&dec->lock);
 	bool compatible = (uint32_t)dims.width == dec->width && (uint32_t)dims.height == dec->height &&
-	    parsed.bit_depth == dec->bit_depth && parsed.full_range == dec->full_range;
-	if (params != NULL) {
+	    parsed.bit_depth == dec->bit_depth && parsed.full_range == dec->full_range &&
+	    parsed.reduced_still == dec->av1_reduced_still;
+	if (has_params) {
 		compatible = compatible && parsed.nal_len_size == dec->nal_len_size &&
 		    param_len == dec->param_annexb_len &&
-		    (param_len == 0 || memcmp(params, dec->param_annexb, param_len) == 0);
-		pthread_mutex_unlock(&dec->lock);
-		free(params);
+		    (param_len == 0 || (dec->param_annexb != NULL && memcmp(params, dec->param_annexb, param_len) == 0));
 	}
+	pthread_mutex_unlock(&dec->lock);
+	free(params);
 	return compatible;
 }
 

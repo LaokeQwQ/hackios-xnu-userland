@@ -805,9 +805,10 @@ SearchValue(const struct ann_setting_desc *d, int32_t value)
 		}]];
 	}
 	if (sm.crashSafeMode) {
-		[ac addAction:[UIAlertAction actionWithTitle:@"退出崩溃安全模式" style:UIAlertActionStyleDefault
+		[ac addAction:[UIAlertAction actionWithTitle:@"退出崩溃安全模式并重载主屏幕" style:UIAlertActionStyleDefault
 		    handler:^(__unused UIAlertAction *a) {
-			[client clearSafeModeWithCompletion:^(__unused BOOL ok, __unused BOOL ap, __unused BOOL rb, __unused NSString *m) {
+			[client clearSafeModeWithCompletion:^(BOOL ok, __unused BOOL ap, __unused BOOL rb, __unused NSString *m) {
+				if (ok) [client respringWithCompletion:nil];
 				[self manualRefresh];
 			}];
 		}]];

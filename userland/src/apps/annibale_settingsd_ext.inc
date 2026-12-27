@@ -28,6 +28,13 @@ darwin_manage_packages(void *opaque, bool install)
 }
 
 static int
+darwin_respring(void *opaque)
+{
+	(void)opaque;
+	return ann_respring_springboard();
+}
+
+static int
 darwin_read_serial(void *opaque, char *buf, size_t cap)
 {
 	(void)opaque;
@@ -86,6 +93,8 @@ ann_settingsd_load_and_apply_boot(struct ann_daemon_ctx *ctx)
 		if (args_rc == 0 && rc == 0) rc = set_next_safemode(ctx, "");
 	} else {
 		ann_settingsd_apply_all(ctx, true, ANN_GROUP_COUNT, &ctx->last_boot);
+		bool crash_sm = ann_sm_read_active(ctx->sm_active_path, NULL);
+		(void)ann_jbd_boot_start(&ctx->jbd, &ctx->jb_paths, false, crash_sm, NULL);
 	}
 	if (args_rc != 0 || rc != 0) {
 		fprintf(stderr, "annibale-settingsd: bootargs=%d safe=%d reconcile=%d\n", args_rc, ctx->boot_safemode, rc);
@@ -318,8 +327,13 @@ ann_settingsd_handle_ext_request(struct ann_daemon_ctx *ctx, int argc, char **ar
 			snprintf(resp, resp_cap, "ERR %d %s\n", rc, reason);
 			return true;
 		}
-		struct ann_jb_state jb;
 		bool crash_sm = ann_sm_read_active(ctx->sm_active_path, NULL);
+		if (!v) {
+			ann_jbd_stop_all(&ctx->jbd);
+		} else {
+			(void)ann_jbd_boot_start(&ctx->jbd, &ctx->jb_paths, ctx->boot_safemode, crash_sm, NULL);
+		}
+		struct ann_jb_state jb;
 		ann_jb_query_state(&ctx->jb_paths, ctx->boot_safemode, crash_sm, &jb);
 		snprintf(resp, resp_cap, "OK jb_enabled=%d jb_present=%d jb_linked=%d tweaks_enabled=%d\n",
 		    jb.jb_enabled ? 1 : 0, jb.jb_present ? 1 : 0,
@@ -359,6 +373,8 @@ ann_settingsd_handle_ext_request(struct ann_daemon_ctx *ctx, int argc, char **ar
 	}
 
 	if (strcmp(argv[0], "WIPE_JB") == 0 && argc == 1) {
+		ann_jbd_stop_all(&ctx->jbd);
+		(void)unlink(ctx->jbd.allow_file);
 		int rc = ann_jb_set_enabled(&ctx->jb_paths, false, false);
 		if (rc == 0 && (!ctx->ops.manage_packages || ctx->ops.manage_packages(ctx->ops.opaque, false) != 0)) {
 			snprintf(resp, resp_cap, "ERR %d package_remove_failed\n", EIO);
@@ -371,6 +387,71 @@ ann_settingsd_handle_ext_request(struct ann_daemon_ctx *ctx, int argc, char **ar
 			return true;
 		}
 		snprintf(resp, resp_cap, "OK wiped=1\n");
+		return true;
+	}
+
+	if (strcmp(argv[0], "LIST_JB_DAEMONS") == 0 && argc == 1) {
+		struct ann_jbd_entry entries[ANN_JBD_MAX_DAEMONS];
+		size_t count = 0;
+		(void)ann_jbd_list(&ctx->jbd, &ctx->jb_paths, entries, ANN_JBD_MAX_DAEMONS, &count);
+		size_t pos = 0;
+		int n = snprintf(resp, resp_cap, "OK\n");
+		if (n < 0 || (size_t)n >= resp_cap) {
+			return true;
+		}
+		pos = (size_t)n;
+		for (size_t i = 0; i < count; i++) {
+			n = snprintf(resp + pos, resp_cap - pos, "DAEMON %s %d %d %d %s\n",
+			    entries[i].label, entries[i].enabled ? 1 : 0,
+			    entries[i].running ? 1 : 0, entries[i].pid, entries[i].program);
+			if (n < 0 || pos + (size_t)n >= resp_cap) {
+				break;
+			}
+			pos += (size_t)n;
+		}
+		(void)snprintf(resp + pos, resp_cap - pos, "END\n");
+		return true;
+	}
+
+	if (strcmp(argv[0], "SET_JB_DAEMON") == 0 && argc == 3) {
+		int32_t v = -1;
+		if (!ann_jbd_label_valid(argv[1]) || !ann_parse_int32(argv[2], &v) || (v != 0 && v != 1)) {
+			snprintf(resp, resp_cap, "ERR %d invalid_daemon_args\n", EINVAL);
+			return true;
+		}
+		bool crash_sm = ann_sm_read_active(ctx->sm_active_path, NULL);
+		if (v && (ctx->boot_safemode || crash_sm)) {
+			snprintf(resp, resp_cap, "ERR %d safemode_active\n", EPERM);
+			return true;
+		}
+		struct ann_jb_state jb;
+		ann_jb_query_state(&ctx->jb_paths, ctx->boot_safemode, crash_sm, &jb);
+		if (v && (!jb.jb_enabled || !jb.jb_linked || jb.jb_conflict)) {
+			snprintf(resp, resp_cap, "ERR %d jb_not_enabled\n", EPERM);
+			return true;
+		}
+		int32_t pid = 0;
+		int rc = ann_jbd_set_enabled(&ctx->jbd, &ctx->jb_paths, argv[1], v != 0,
+		    v != 0 && jb.jb_linked && !ctx->boot_safemode && !crash_sm, &pid);
+		if (rc != 0) {
+			snprintf(resp, resp_cap, "ERR %d daemon_toggle_failed\n", rc);
+			return true;
+		}
+		snprintf(resp, resp_cap, "OK label=%s enabled=%d pid=%d\n", argv[1], v, pid);
+		return true;
+	}
+
+	if (strcmp(argv[0], "RESPRING") == 0 && argc == 1) {
+		if (ctx->ops.respring == NULL) {
+			snprintf(resp, resp_cap, "ERR %d unsupported\n", ENOTSUP);
+			return true;
+		}
+		int rc = ctx->ops.respring(ctx->ops.opaque);
+		if (rc != 0) {
+			snprintf(resp, resp_cap, "ERR %d respring_failed\n", rc);
+			return true;
+		}
+		snprintf(resp, resp_cap, "OK respring=1\n");
 		return true;
 	}
 

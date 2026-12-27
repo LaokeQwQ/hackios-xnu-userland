@@ -15,6 +15,7 @@
 #include "annibale_diag_export.h"
 #include "annibale_builtin_app.h"
 #include "annibale_safemode.h"
+#include "annibale_jb_daemons.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -54,6 +55,7 @@ struct ann_backend_ops {
 	int (*mescal_set_enabled)(void *opaque, const char *flag_path, bool enabled);
 	int (*read_serial)(void *opaque, char *buf, size_t cap);
 	int (*manage_packages)(void *opaque, bool install);
+	int (*respring)(void *opaque);
 	int64_t (*now_epoch_sec)(void *opaque);
 	void *opaque;
 };
@@ -76,6 +78,7 @@ struct ann_daemon_ctx {
 	char sm_state_path[512];
 	char sm_active_path[512];
 	struct ann_jb_paths jb_paths;
+	struct ann_jbd_mgr jbd;
 	bool boot_safemode;
 	bool boot_safe_gfx;
 	pthread_t package_thread;
@@ -266,6 +269,7 @@ darwin_nvram_set_str(void *opaque, const char *key, const char *val)
 
 static int darwin_read_serial(void *opaque, char *buf, size_t cap);
 static int darwin_manage_packages(void *opaque, bool install);
+static int darwin_respring(void *opaque);
 
 #endif /* !ANN_SETTINGSD_NO_DARWIN_IO */
 
@@ -325,6 +329,7 @@ ann_daemon_ctx_init(struct ann_daemon_ctx *ctx)
 	snprintf(ctx->sm_state_path, sizeof(ctx->sm_state_path), "%s", ANN_SM_STATE_FILE_DEFAULT);
 	snprintf(ctx->sm_active_path, sizeof(ctx->sm_active_path), "%s", ANN_SM_ACTIVE_FILE_DEFAULT);
 	ann_jb_paths_init_default(&ctx->jb_paths);
+	ann_jbd_mgr_init(&ctx->jbd);
 	ctx->enforce_peercred = true;
 	ann_settings_init_defaults(&ctx->state);
 #ifndef ANN_SETTINGSD_NO_DARWIN_IO
@@ -337,6 +342,7 @@ ann_daemon_ctx_init(struct ann_daemon_ctx *ctx)
 	ctx->ops.nvram_set_str = darwin_nvram_set_str;
 	ctx->ops.read_serial = darwin_read_serial;
 	ctx->ops.manage_packages = darwin_manage_packages;
+	ctx->ops.respring = darwin_respring;
 #endif
 	ctx->ops.mescal_set_enabled = default_mescal_set_enabled;
 }
@@ -1076,6 +1082,7 @@ main(int argc, char **argv)
 		if (sync_started) {
 			(void)pthread_join(sync_tid, NULL);
 		}
+		ann_jbd_stop_all(&ctx.jbd);
 		close(sfd);
 		(void)unlink(ctx.sock_path);
 		return 0;

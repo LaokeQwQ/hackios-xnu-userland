@@ -5,6 +5,7 @@
 @implementation AnnibaleRootlessViewController {
 	AnnibaleSafeModeState *_sm;
 	AnnibaleJBState *_jb;
+	NSArray<AnnibaleJBDaemonEntry *> *_daemons;
 	AnnibalePackageDownload *_download;
 	NSString *_activity;
 	BOOL _ready;
@@ -24,6 +25,7 @@
 	    initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh target:self action:@selector(reloadState)];
 	_sm = [AnnibaleSettingsClient sharedClient].safeModeState;
 	_jb = [AnnibaleSettingsClient sharedClient].jbState;
+	_daemons = @[];
 }
 
 - (void)viewWillAppear:(BOOL)animated
@@ -37,12 +39,21 @@
 	if (_activity) return;
 	_ready = NO;
 	self.navigationItem.rightBarButtonItem.enabled = NO;
-	[[AnnibaleSettingsClient sharedClient] refreshExtendedStateWithCompletion:^(BOOL ok) {
+	AnnibaleSettingsClient *client = [AnnibaleSettingsClient sharedClient];
+	[client refreshExtendedStateWithCompletion:^(BOOL ok) {
 		self->_ready = ok;
 		self.navigationItem.rightBarButtonItem.enabled = YES;
-		self->_sm = [AnnibaleSettingsClient sharedClient].safeModeState;
-		self->_jb = [AnnibaleSettingsClient sharedClient].jbState;
-		[self.tableView reloadData];
+		self->_sm = client.safeModeState;
+		self->_jb = client.jbState;
+		if (ok && self->_jb.jbLinked) {
+			[client fetchJBDaemonsWithCompletion:^(NSArray<AnnibaleJBDaemonEntry *> *entries, __unused NSString *err) {
+				self->_daemons = entries ?: @[];
+				[self.tableView reloadData];
+			}];
+		} else {
+			self->_daemons = @[];
+			[self.tableView reloadData];
+		}
 	}];
 }
 
@@ -208,11 +219,80 @@
 
 - (void)confirmClearSafeMode
 {
-	[[AnnibaleSettingsClient sharedClient] clearSafeModeWithCompletion:^(BOOL ok, __unused BOOL ap, __unused BOOL rb, NSString *msg) {
-		[self reloadState];
-		[self showAlertTitle:(ok ? @"已清除崩溃安全模式" : @"清除失败")
-		             message:(ok ? @"重新载入主屏幕或重启后生效。" : (msg ?: @""))];
-	}];
+	UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"退出崩溃安全模式？"
+	    message:@"清除异常退出保护标记后，可立即重新载入主屏幕或稍后手动重启生效。"
+	    preferredStyle:UIAlertControllerStyleActionSheet];
+	[ac addAction:[UIAlertAction actionWithTitle:@"退出并重新载入主屏幕" style:UIAlertActionStyleDefault
+	    handler:^(__unused UIAlertAction *a) {
+		AnnibaleSettingsClient *client = [AnnibaleSettingsClient sharedClient];
+		[client clearSafeModeWithCompletion:^(BOOL ok, __unused BOOL ap, __unused BOOL rb, NSString *msg) {
+			if (!ok) {
+				[self reloadState];
+				[self showAlertTitle:@"清除失败" message:(msg ?: @"")];
+				return;
+			}
+			[client respringWithCompletion:^(BOOL rok, __unused BOOL rap, __unused BOOL rrb, NSString *rmsg) {
+				[self reloadState];
+				if (!rok) [self showAlertTitle:@"已清除安全模式" message:(rmsg ?: @"请手动重启使设置生效。")];
+			}];
+		}];
+	}]];
+	[ac addAction:[UIAlertAction actionWithTitle:@"仅清除标记（稍后重启）" style:UIAlertActionStyleDefault
+	    handler:^(__unused UIAlertAction *a) {
+		[[AnnibaleSettingsClient sharedClient] clearSafeModeWithCompletion:^(BOOL ok, __unused BOOL ap, __unused BOOL rb, NSString *msg) {
+			[self reloadState];
+			[self showAlertTitle:(ok ? @"已清除崩溃安全模式" : @"清除失败")
+			             message:(ok ? @"重新载入主屏幕或重启后生效。" : (msg ?: @""))];
+		}];
+	}]];
+	[ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+	[self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)confirmRespring
+{
+	UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"重新载入主屏幕？"
+	    message:@"将向 SpringBoard 发送重启信号以使插件或安全模式变更立即生效，未保存的前台页面状态会重置。"
+	    preferredStyle:UIAlertControllerStyleAlert];
+	[ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+	[ac addAction:[UIAlertAction actionWithTitle:@"重新载入" style:UIAlertActionStyleDestructive
+	    handler:^(__unused UIAlertAction *a) {
+		[[AnnibaleSettingsClient sharedClient] respringWithCompletion:^(BOOL ok, __unused BOOL ap, __unused BOOL rb, NSString *msg) {
+			if (!ok) [self showAlertTitle:@"重载失败" message:(msg ?: @"")];
+		}];
+	}]];
+	[self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)daemonSwitchChanged:(UISwitch *)sw
+{
+	NSInteger idx = sw.tag;
+	if (idx < 0 || (NSUInteger)idx >= _daemons.count) return;
+	AnnibaleJBDaemonEntry *d = _daemons[(NSUInteger)idx];
+	BOOL target = sw.isOn;
+	if (!target) {
+		[[AnnibaleSettingsClient sharedClient] setJBDaemonLabel:d.label enabled:NO
+		    completion:^(BOOL ok, __unused BOOL ap, __unused BOOL rb, NSString *msg) {
+			[self reloadState];
+			if (!ok) [self showAlertTitle:@"停用失败" message:(msg ?: @"")];
+		}];
+		return;
+	}
+	UIAlertController *ac = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"启用后台服务「%@」？", d.label]
+	    message:[NSString stringWithFormat:@"将立即运行 %@ 并在正常启动时随无根环境拉起；进入安全模式或停用无根环境时会自动跳过并停止。", d.program]
+	    preferredStyle:UIAlertControllerStyleAlert];
+	[ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:^(__unused UIAlertAction *a) {
+		sw.on = NO;
+	}]];
+	[ac addAction:[UIAlertAction actionWithTitle:@"确认启用" style:UIAlertActionStyleDefault
+	    handler:^(__unused UIAlertAction *a) {
+		[[AnnibaleSettingsClient sharedClient] setJBDaemonLabel:d.label enabled:YES
+		    completion:^(BOOL ok, __unused BOOL ap, __unused BOOL rb, NSString *msg) {
+			[self reloadState];
+			if (!ok) [self showAlertTitle:@"启用失败" message:(msg ?: @"")];
+		}];
+	}]];
+	[self presentViewController:ac animated:YES completion:nil];
 }
 
 - (BOOL)offersDirectoryMaintenance
@@ -282,23 +362,40 @@
 
 #pragma mark - UITableViewDataSource
 
+- (BOOL)showsDaemonsSection
+{
+	return _jb.jbLinked && _daemons.count > 0;
+}
+
+- (NSInteger)maintenanceSectionIndex
+{
+	return [self showsDaemonsSection] ? 3 : 2;
+}
+
+- (BOOL)offersRespring
+{
+	return _jb.jbLinked || _sm.crashSafeMode;
+}
+
 - (NSInteger)numberOfSectionsInTableView:(__unused UITableView *)tableView
 {
-	return 3;
+	return [self showsDaemonsSection] ? 4 : 3;
 }
 
 - (NSString *)tableView:(__unused UITableView *)tableView titleForHeaderInSection:(NSInteger)section
 {
-	switch (section) {
-	case 0: return @"当前状态";
-	case 1: return @"无根环境与插件";
-	default: return @"安全模式与维护";
-	}
+	if (section == 0) return @"当前状态";
+	if (section == 1) return @"无根环境与插件";
+	if ([self showsDaemonsSection] && section == 2) return @"可选后台服务";
+	return @"安全模式与维护";
 }
 
 - (NSString *)tableView:(__unused UITableView *)tableView titleForFooterInSection:(NSInteger)section
 {
-	if (section == 2 && _ready && _jb.directory == AnnibaleJBDirectoryArchived) {
+	if ([self showsDaemonsSection] && section == 2) {
+		return @"仅列出程序位于无根目录内的服务，默认全部关闭，安全模式下自动跳过。";
+	}
+	if (section == [self maintenanceSectionIndex] && _ready && _jb.directory == AnnibaleJBDirectoryArchived) {
 		return @"清除无根环境不会删除旧目录备份。原位置空闲且未安装无根环境时，可在正常模式下恢复。";
 	}
 	if (section == 1) {
@@ -318,11 +415,11 @@
 
 - (NSInteger)tableView:(__unused UITableView *)tableView numberOfRowsInSection:(NSInteger)section
 {
-	switch (section) {
-	case 0: return 4;
-	case 1: return (_download || _jb.jbLinked) ? 3 : 2;
-	default: return (_sm.crashSafeMode ? 1 : 0) + [self offersDirectoryMaintenance] + [self offersWipe];
-	}
+	if (section == 0) return 4;
+	if (section == 1) return (_download || _jb.jbLinked) ? 3 : 2;
+	if ([self showsDaemonsSection] && section == 2) return (NSInteger)_daemons.count;
+	return (_sm.crashSafeMode ? 1 : 0) + ([self offersRespring] ? 1 : 0) +
+	    ([self offersDirectoryMaintenance] ? 1 : 0) + ([self offersWipe] ? 1 : 0);
 }
 
 - (UITableViewCell *)tableView:(__unused UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath
@@ -387,12 +484,36 @@
 		return cell;
 	}
 
+	if ([self showsDaemonsSection] && indexPath.section == 2) {
+		AnnibaleJBDaemonEntry *d = _daemons[(NSUInteger)indexPath.row];
+		UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+		cell.selectionStyle = UITableViewCellSelectionStyleNone;
+		UIListContentConfiguration *cfg = [cell defaultContentConfiguration];
+		cfg.text = d.label;
+		cfg.secondaryText = d.running
+		    ? [NSString stringWithFormat:@"运行中 (PID %d) · %@", d.pid, d.program]
+		    : [NSString stringWithFormat:@"未运行 · %@", d.program];
+		cfg.secondaryTextProperties.color = UIColor.secondaryLabelColor;
+		cell.contentConfiguration = cfg;
+		UISwitch *sw = [[UISwitch alloc] init];
+		sw.tag = indexPath.row;
+		sw.on = d.enabled;
+		sw.enabled = _ready && !_activity && (!_sm.active || d.enabled);
+		[sw addTarget:self action:@selector(daemonSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+		cell.accessoryView = sw;
+		return cell;
+	}
+
 	UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
 	UIListContentConfiguration *cfg = [cell defaultContentConfiguration];
-	if (_sm.crashSafeMode && indexPath.row == 0) {
+	NSInteger row = indexPath.row;
+	if (_sm.crashSafeMode && row-- == 0) {
 		cfg.text = @"退出崩溃安全模式";
 		cfg.textProperties.color = UIColor.systemOrangeColor;
-	} else if ([self offersDirectoryMaintenance] && indexPath.row == (_sm.crashSafeMode ? 1 : 0)) {
+	} else if ([self offersRespring] && row-- == 0) {
+		cfg.text = @"重新载入主屏幕";
+		cfg.textProperties.color = UIColor.systemBlueColor;
+	} else if ([self offersDirectoryMaintenance] && row-- == 0) {
 		cfg.text = _jb.directory == AnnibaleJBDirectoryArchivable ? @"备份旧目录" : @"恢复旧目录";
 		cell.userInteractionEnabled = _ready && !_activity && !_sm.active;
 		cfg.textProperties.color = cell.userInteractionEnabled ? UIColor.systemBlueColor : UIColor.tertiaryLabelColor;
@@ -413,10 +534,13 @@
 		else if (_jb.jbLinked && _ready && !_activity) [self openSileo];
 		return;
 	}
-	if (indexPath.section != 2 || !_ready || _activity) return;
-	if (_sm.crashSafeMode && indexPath.row == 0) {
+	if (indexPath.section != [self maintenanceSectionIndex] || !_ready || _activity) return;
+	NSInteger row = indexPath.row;
+	if (_sm.crashSafeMode && row-- == 0) {
 		[self confirmClearSafeMode];
-	} else if ([self offersDirectoryMaintenance] && indexPath.row == (_sm.crashSafeMode ? 1 : 0)) {
+	} else if ([self offersRespring] && row-- == 0) {
+		[self confirmRespring];
+	} else if ([self offersDirectoryMaintenance] && row-- == 0) {
 		[self confirmDirectoryMaintenance];
 	} else if ([self offersWipe]) {
 		[self confirmWipeJB];

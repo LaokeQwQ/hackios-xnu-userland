@@ -96,11 +96,20 @@ typedef NS_ENUM(NSInteger, AnnibaleJBDirectory) {
 @property (nonatomic, assign) int64_t mtime;
 @end
 
+@interface AnnibaleJBDaemonEntry : NSObject
+@property (nonatomic, copy) NSString *label;
+@property (nonatomic, copy) NSString *program;
+@property (nonatomic, assign) BOOL enabled;
+@property (nonatomic, assign) BOOL running;
+@property (nonatomic, assign) int32_t pid;
+@end
+
 typedef void (^AnnibaleActionCompletion)(BOOL ok, BOOL appliedNow, BOOL needsReboot, NSString * _Nullable message);
 typedef void (^AnnibaleDiagCompletion)(AnnibaleDiagExportResult *result);
 typedef void (^AnnibaleDeviceInfoCompletion)(AnnibaleDeviceInfo * _Nullable info, NSString * _Nullable errorMessage);
 typedef void (^AnnibaleCrashListCompletion)(NSArray<AnnibaleCrashEntry *> *entries, NSString * _Nullable errorMessage);
 typedef void (^AnnibaleCrashReadCompletion)(BOOL ok, uint32_t redactedCount, NSString * _Nullable content, NSString * _Nullable errorMessage);
+typedef void (^AnnibaleJBDaemonListCompletion)(NSArray<AnnibaleJBDaemonEntry *> *entries, NSString * _Nullable errorMessage);
 
 @interface AnnibaleSettingsClient : NSObject
 
@@ -144,6 +153,11 @@ typedef void (^AnnibaleCrashReadCompletion)(BOOL ok, uint32_t redactedCount, NSS
 - (void)wipeJBWithCompletion:(nullable AnnibaleActionCompletion)completion;
 - (void)archiveJBDirectoryWithCompletion:(nullable AnnibaleActionCompletion)completion;
 - (void)restoreJBDirectoryWithCompletion:(nullable AnnibaleActionCompletion)completion;
+- (void)fetchJBDaemonsWithCompletion:(nullable AnnibaleJBDaemonListCompletion)completion;
+- (void)setJBDaemonLabel:(NSString *)label
+                 enabled:(BOOL)enabled
+              completion:(nullable AnnibaleActionCompletion)completion;
+- (void)respringWithCompletion:(nullable AnnibaleActionCompletion)completion;
 - (void)fetchDeviceInfoWithCompletion:(nullable AnnibaleDeviceInfoCompletion)completion;
 - (void)fetchCrashListWithCompletion:(nullable AnnibaleCrashListCompletion)completion;
 - (void)fetchCrashPreviewForSource:(NSString *)source

@@ -272,7 +272,8 @@ tweaks_allowed_for_process(const char *name)
 			return false;
 		}
 	}
-	if (access(ANN_TWEAKS_FLAG_DEFAULT, F_OK) != 0) {
+	if (access(ANN_JB_FLAG_DEFAULT, F_OK) != 0 ||
+	    access(ANN_TWEAKS_FLAG_DEFAULT, F_OK) != 0) {
 		return false;
 	}
 	if (access("/var/jb/" ANN_JB_INJECTOR_REL, R_OK) != 0) {
@@ -294,15 +295,7 @@ load_the_tweaks(void)
 		return;
 	}
 	bool is_sb = (name != NULL && strcmp(name, "SpringBoard") == 0);
-	if (is_sb) {
-		char cmd[64], reply[256];
-		snprintf(cmd, sizeof(cmd), "SM_SB_BOOT %ld", (long)getpid());
-		if (settingsd_rpc(cmd, reply, sizeof(reply)) &&
-		    (strstr(reply, "tripped=1") != NULL || strstr(reply, "active=1") != NULL)) {
-			say("annibale: tweaks: SpringBoard crash-loop safemode engaged\n");
-			return;
-		}
-	}
+	bool sb_boot_recorded = false;
 	const char *who = bundle_identifier(identifier, sizeof(identifier)) ? identifier : NULL;
 	int opened = 0, tried = 0;
 
@@ -332,6 +325,17 @@ load_the_tweaks(void)
 			if (!wanted_here(plist, name, who)) {
 				continue;
 			}
+			if (is_sb && !sb_boot_recorded) {
+				char cmd[64], reply[256];
+				sb_boot_recorded = true;
+				snprintf(cmd, sizeof(cmd), "SM_SB_BOOT %ld", (long)getpid());
+				if (settingsd_rpc(cmd, reply, sizeof(reply)) &&
+				    (strstr(reply, "tripped=1") != NULL || strstr(reply, "active=1") != NULL)) {
+					say("annibale: tweaks: SpringBoard crash-loop safemode engaged\n");
+					closedir(dir);
+					return;
+				}
+			}
 			tried++;
 			if (is_sb) {
 				char cmd[256];
@@ -350,7 +354,7 @@ load_the_tweaks(void)
 		}
 		closedir(dir);
 	}
-	if (is_sb) {
+	if (is_sb && sb_boot_recorded) {
 		pid_t sb_pid = getpid();
 		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)ANN_SM_STABLE_UPTIME_SEC * NSEC_PER_SEC),
 		    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{

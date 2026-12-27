@@ -305,3 +305,35 @@ func TestRealDistribution(t *testing.T) {
 		t.Fatal("managed app still installed", err)
 	}
 }
+
+func TestInstallMetadataLayout(t *testing.T) {
+	root := fixtureRoot(t)
+	for _, dir := range []string{"Library/dpkg/info", "etc/apt/apt.conf.d", "etc/ssl/certs", "usr/bin", "usr/sbin", "tmp", appDir} {
+		if err := root.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	status := "Package: apt\nStatus: install ok installed\n\nPackage: dpkg\nStatus: install ok installed\n\nPackage: coreutils\nStatus: install ok installed\n\nPackage: libzstd1\nStatus: install ok installed\n\nPackage: ca-certificates\nStatus: install ok installed\n"
+	if err := writeNew(root, statusFile, status); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"usr/bin/apt", "usr/bin/dpkg", "usr/sbin/pwd_mkdb", "etc/master.passwd", "etc/ssl/certs/cacert.pem", appDir + "/Info.plist", appDir + "/Sileo"} {
+		if err := writeNew(root, name, "stub"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := installMetadata(root, "26.6.2", "Package: org.coolstar.sileo\nVersion: 2.5.1\nArchitecture: iphoneos-arm64", []string{"/var/jb/Applications/Sileo.app/Sileo"}); err != nil {
+		t.Fatal(err)
+	}
+	src, err := root.ReadFile("etc/apt/sources.list.d/ellekit.sources")
+	if err != nil || !strings.Contains(string(src), "https://ellekit.space/") {
+		t.Fatalf("ellekit.sources: %q %v", string(src), err)
+	}
+	target, err := os.Readlink(filepath.Join(root.Name(), "Library/MobileSubstrate/DynamicLibraries"))
+	if err != nil || target != "../../usr/lib/TweakInject" {
+		t.Fatalf("MobileSubstrate symlink: %q %v", target, err)
+	}
+	if st, err := root.Lstat("Library/LaunchDaemons"); err != nil || !st.IsDir() {
+		t.Fatalf("Library/LaunchDaemons missing: %v", err)
+	}
+}
