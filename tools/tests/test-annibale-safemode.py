@@ -37,6 +37,9 @@ HARNESS_C = r'''
 #include <unistd.h>
 
 #include "annibale_settingsd.c"
+#ifdef __APPLE__
+#include <sys/xattr.h>
+#endif
 
 struct mock_env {
 	char bootargs[512];
@@ -457,12 +460,102 @@ static void test_safemode_boot_and_rpc(const char *tmp) {
 	puts("  [PASS] Safe Mode boot/NVRAM/crash-loop, rootless /var/jb, device info & sanitized .ips RPC");
 }
 
+#ifdef __APPLE__
+static void test_legacy_directory(const char *tmp) {
+	struct ann_daemon_ctx ctx;
+	struct mock_env env = { .package_rc = 12 };
+	ann_daemon_ctx_init(&ctx);
+	ctx.ops.opaque = &env;
+	ctx.ops.manage_packages = m_packages;
+	struct ann_jb_paths *paths = &ctx.jb_paths;
+	snprintf(paths->store_dir, sizeof(paths->store_dir), "%s/preserve/procursus", tmp);
+	snprintf(paths->jb_link, sizeof(paths->jb_link), "%s/old", tmp);
+	snprintf(paths->jb_flag, sizeof(paths->jb_flag), "%s/old.enabled", tmp);
+	snprintf(paths->tweaks_flag, sizeof(paths->tweaks_flag), "%s/old.tweaks", tmp);
+	snprintf(ctx.sm_active_path, sizeof(ctx.sm_active_path), "%s/old.safe", tmp);
+	char resp[4096], old[640], saved[640], file[680];
+	snprintf(old, sizeof(old), "%s/old", tmp);
+	snprintf(saved, sizeof(saved), "%s/preserve/previous", tmp);
+	assert(mkdir(old, 0755) == 0);
+	struct ann_jb_state state;
+	ann_jb_query_state(paths, false, false, &state);
+	assert(state.directory == ANN_JB_DIR_EMPTY && !state.jb_conflict);
+	assert(setxattr(old, "org.test.keep", "1", 1, 0, 0) == 0);
+	assert(ann_jb_remove_empty_directory(paths) != 0);
+	assert(removexattr(old, "org.test.keep", 0) == 0);
+	assert(ann_jb_reconcile_boot(paths, false) == 0 && access(old, F_OK) == 0);
+	ctx.boot_safemode = true;
+	ann_settingsd_handle_request(&ctx, "INSTALL_JB", resp, sizeof(resp));
+	assert(strstr(resp, "safemode_active") && !env.installs && access(old, F_OK) == 0);
+	ctx.boot_safemode = false;
+	ann_settingsd_handle_request(&ctx, "INSTALL_JB", resp, sizeof(resp));
+	assert(strstr(resp, "stage=12") && env.installs == 1);
+	assert(mkdir(old, 0755) == 0);
+	snprintf(file, sizeof(file), "%s/document", old);
+	write_file(file, "keep");
+	assert(ann_jb_remove_empty_directory(paths) != 0 && access(file, F_OK) == 0);
+	assert(ann_jb_archive_directory(paths, false) != 0 && unlink(file) == 0);
+	const char *children[] = {"usr", "etc", "var"};
+	for (unsigned i = 0; i < 3; i++) {
+		snprintf(file, sizeof(file), "%s/%s", old, children[i]);
+		assert(mkdir(file, 0755) == 0);
+	}
+	snprintf(file, sizeof(file), "%s/etc/apt", old);
+	assert(mkdir(file, 0755) == 0);
+	assert(ann_jb_archive_directory(paths, false) != 0 && rmdir(file) == 0);
+	snprintf(file, sizeof(file), "%s/usr/kept", old);
+	write_file(file, "unrelated item");
+	struct stat original, moved;
+	assert(lstat(file, &original) == 0);
+	ann_settingsd_handle_request(&ctx, "GET_STATE", resp, sizeof(resp));
+	assert(strstr(resp, "jb_directory=2") && strstr(resp, "jb_conflict=1"));
+	ann_settingsd_handle_request(&ctx, "INSTALL_JB", resp, sizeof(resp));
+	assert(strstr(resp, "jb_conflict") && env.installs == 1);
+	ctx.boot_safemode = true;
+	ann_settingsd_handle_request(&ctx, "ARCHIVE_JB", resp, sizeof(resp));
+	assert(strstr(resp, "safemode_active") && access(file, F_OK) == 0);
+	ctx.boot_safemode = false;
+	int pair[2];
+	assert(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+	assert(route_package_request(&ctx, pair[1], "ARCHIVE_JB"));
+	assert(pthread_join(ctx.package_thread, NULL) == 0);
+	ctx.package_joinable = false;
+	ssize_t n = read(pair[0], resp, sizeof(resp)-1);
+	assert(n > 0); resp[n] = 0;
+	assert(strstr(resp, "OK directory_saved=1") && !ctx.package_busy);
+	close(pair[0]); close(pair[1]);
+	assert(access(old, F_OK) < 0 && errno == ENOENT);
+	ann_jb_query_state(paths, false, false, &state);
+	assert(state.directory == ANN_JB_DIR_SAVED && !state.jb_conflict && !state.jb_enabled);
+	assert(ann_jb_wipe(paths) == 0 && access(saved, F_OK) == 0);
+	char stage[640];
+	snprintf(stage, sizeof(stage), "%s/preserve/procursus.new", tmp);
+	assert(mkdir(stage, 0700) == 0);
+	ann_jb_query_state(paths, false, false, &state);
+	assert(state.directory == ANN_JB_DIR_NONE && ann_jb_archive_directory(paths, true) == EBUSY);
+	assert(rmdir(stage) == 0);
+	assert(mkdir(old, 0755) == 0);
+	assert(ann_jb_archive_directory(paths, true) != 0 && access(saved, F_OK) == 0);
+	assert(rmdir(old) == 0);
+	ann_settingsd_handle_request(&ctx, "RESTORE_JB", resp, sizeof(resp));
+	assert(strstr(resp, "OK directory_saved=0"));
+	assert(lstat(file, &moved) == 0 && original.st_ino == moved.st_ino && moved.st_size == original.st_size);
+	assert(mkdir(saved, 0700) == 0);
+	assert(ann_jb_archive_directory(paths, false) != 0 && access(file, F_OK) == 0);
+	assert(ann_jb_archive_directory(paths, true) != 0);
+	puts("  [PASS] preserve and restore an old directory without replacing either side");
+}
+#endif
+
 int main(int argc, char **argv) {
 	assert(argc == 2);
 	(void)ann_settingsd_bind_socket;
 	(void)ann_settingsd_serve_fd;
 	test_bootargs_and_denylist();
 	test_safemode_boot_and_rpc(argv[1]);
+#ifdef __APPLE__
+	test_legacy_directory(argv[1]);
+#endif
 	return 0;
 }
 '''

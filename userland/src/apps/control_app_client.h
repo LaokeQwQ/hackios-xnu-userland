@@ -61,11 +61,19 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy) NSString *candidates;
 @end
 
+typedef NS_ENUM(NSInteger, AnnibaleJBDirectory) {
+	AnnibaleJBDirectoryNone = 0,
+	AnnibaleJBDirectoryEmpty = 1,
+	AnnibaleJBDirectoryArchivable = 2,
+	AnnibaleJBDirectoryArchived = 3,
+};
+
 @interface AnnibaleJBState : NSObject
 @property (nonatomic, assign) BOOL jbEnabled;
 @property (nonatomic, assign) BOOL jbPresent;
 @property (nonatomic, assign) BOOL jbLinked;
 @property (nonatomic, assign) BOOL prefixInUse;
+@property (nonatomic, assign) AnnibaleJBDirectory directory;
 @property (nonatomic, assign) BOOL installerAvailable;
 @property (nonatomic, assign) BOOL injectorInstalled;
 @property (nonatomic, assign) BOOL tweaksEnabled;
@@ -134,6 +142,8 @@ typedef void (^AnnibaleCrashReadCompletion)(BOOL ok, uint32_t redactedCount, NSS
 - (void)installJBWithCompletion:(nullable AnnibaleActionCompletion)completion;
 - (void)setTweaksEnabled:(BOOL)enabled completion:(nullable AnnibaleActionCompletion)completion;
 - (void)wipeJBWithCompletion:(nullable AnnibaleActionCompletion)completion;
+- (void)archiveJBDirectoryWithCompletion:(nullable AnnibaleActionCompletion)completion;
+- (void)restoreJBDirectoryWithCompletion:(nullable AnnibaleActionCompletion)completion;
 - (void)fetchDeviceInfoWithCompletion:(nullable AnnibaleDeviceInfoCompletion)completion;
 - (void)fetchCrashListWithCompletion:(nullable AnnibaleCrashListCompletion)completion;
 - (void)fetchCrashPreviewForSource:(NSString *)source

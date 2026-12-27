@@ -4,6 +4,7 @@
  * Licenses screens with on-demand network and release checks.
  */
 #import "control_app_client.h"
+#include <math.h>
 
 #pragma mark - Sanitized Crash Detail View Controller
 
@@ -211,6 +212,146 @@
 	                                     animated:YES];
 }
 
+@end
+
+#pragma mark - Screen center check
+
+/* Keep one pixel grid across the entire display, including the two columns
+ * adjacent to the center. Only the diagonal pattern varies between rows. */
+static void AnnPanelPixels(uint32_t *pixels, int width, int height, int mode, int shift)
+{
+	for (int y = 0; y < height; y++) {
+		uint32_t *row = pixels + (size_t)y * width;
+		if (y && mode != 3) {
+			memcpy(row, pixels, (size_t)width * sizeof(*pixels));
+			continue;
+		}
+		for (int x = 0; x < width; x++) {
+			int u = x - shift;
+			int value = mode == 0 ? 128 : 48;
+			if (mode == 2) value = (int)lround(128 + 84 * sin(2 * M_PI * u / width));
+			if (mode == 3) value = ((u + y) & 31) < 5 ? 216 : 76;
+			row[x] = 0xff000000u | (uint32_t)value * 0x010101u;
+		}
+	}
+}
+
+@interface AnnibalePanelCheckController : UIViewController
+@end
+
+@implementation AnnibalePanelCheckController {
+	UIImageView *_canvas;
+	UIStackView *_controls;
+	UIStackView *_choices;
+	int _mode, _shift;
+}
+
+- (BOOL)prefersStatusBarHidden { return YES; }
+- (BOOL)prefersHomeIndicatorAutoHidden { return YES; }
+- (void)closeCheck { [self dismissViewControllerAnimated:NO completion:nil]; }
+- (BOOL)accessibilityPerformEscape { [self closeCheck]; return YES; }
+
+- (void)viewDidLoad
+{
+	[super viewDidLoad];
+	_canvas = [[UIImageView alloc] initWithFrame:self.view.bounds];
+	_canvas.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+	_canvas.userInteractionEnabled = YES;
+	_canvas.isAccessibilityElement = YES;
+	_canvas.accessibilityHint = @"轻点可隐藏或显示操作按钮。";
+	[_canvas addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(toggleControls)]];
+	[_canvas addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(movePattern:)]];
+	[self.view addSubview:_canvas];
+
+	UILabel *help = [[UILabel alloc] init];
+	help.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+	help.numberOfLines = 0;
+	help.textColor = UIColor.whiteColor;
+	help.text = @"轻点画面隐藏或显示按钮。左右滑动后松手，观察竖线是否跟着渐变或斜线移动。";
+	_choices = [[UIStackView alloc] init];
+	_choices.distribution = UIStackViewDistributionFillEqually;
+	_choices.spacing = 8;
+	for (NSString *name in @[@"中灰", @"深灰", @"渐变", @"斜线"]) {
+		UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+		button.tag = _choices.arrangedSubviews.count;
+		[button setTitle:name forState:UIControlStateNormal];
+		[button setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+		button.layer.cornerRadius = 10;
+		[button addTarget:self action:@selector(selectPattern:) forControlEvents:UIControlEventTouchUpInside];
+		[_choices addArrangedSubview:button];
+	}
+	UIButton *back = [UIButton buttonWithType:UIButtonTypeSystem];
+	[back setTitle:@"返回" forState:UIControlStateNormal];
+	[back setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+	[back addTarget:self action:@selector(closeCheck) forControlEvents:UIControlEventTouchUpInside];
+	_controls = [[UIStackView alloc] initWithArrangedSubviews:@[help, _choices, back]];
+	_controls.translatesAutoresizingMaskIntoConstraints = NO;
+	_controls.axis = UILayoutConstraintAxisVertical;
+	_controls.spacing = 10;
+	_controls.backgroundColor = [UIColor colorWithWhite:0.09 alpha:1];
+	_controls.layer.cornerRadius = 16;
+	_controls.layoutMarginsRelativeArrangement = YES;
+	_controls.layoutMargins = UIEdgeInsetsMake(14, 14, 4, 14);
+	[self.view addSubview:_controls];
+	UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+	[NSLayoutConstraint activateConstraints:@[
+		[_controls.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:12],
+		[_controls.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-12],
+		[_controls.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-10],
+		[_choices.heightAnchor constraintGreaterThanOrEqualToConstant:44],
+		[back.heightAnchor constraintGreaterThanOrEqualToConstant:44],
+	]];
+}
+
+- (void)viewDidLayoutSubviews
+{
+	[super viewDidLayoutSubviews];
+	CGFloat scale = _canvas.traitCollection.displayScale;
+	CGImageRef image = _canvas.image.CGImage;
+	if (!image || _canvas.image.scale != scale ||
+	    CGImageGetWidth(image) != (size_t)lround(_canvas.bounds.size.width * scale) ||
+	    CGImageGetHeight(image) != (size_t)lround(_canvas.bounds.size.height * scale)) [self drawPattern];
+}
+
+- (void)toggleControls { _controls.hidden = !_controls.hidden; }
+
+- (void)selectPattern:(UIButton *)button
+{
+	_mode = (int)button.tag;
+	_shift = 0;
+	[self drawPattern];
+}
+
+- (void)movePattern:(UIPanGestureRecognizer *)gesture
+{
+	if (gesture.state != UIGestureRecognizerStateEnded || _mode < 2 || !_canvas.image) return;
+	int period = _mode == 3 ? 32 : (int)CGImageGetWidth(_canvas.image.CGImage);
+	_shift = (_shift + (int)lround([gesture translationInView:_canvas].x * _canvas.image.scale)) % period;
+	[self drawPattern];
+}
+
+- (void)drawPattern
+{
+	CGFloat scale = _canvas.traitCollection.displayScale;
+	int w = (int)lround(_canvas.bounds.size.width * scale), h = (int)lround(_canvas.bounds.size.height * scale);
+	if (w <= 0 || h <= 0) return;
+	NSMutableData *data = [NSMutableData dataWithLength:(size_t)w * h * 4];
+	AnnPanelPixels(data.mutableBytes, w, h, _mode, _shift);
+	CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)data);
+	CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+	CGImageRef image = CGImageCreate(w, h, 8, 32, w * 4, space,
+	    kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst, provider, NULL, false, kCGRenderingIntentDefault);
+	_canvas.image = [UIImage imageWithCGImage:image scale:scale orientation:UIImageOrientationUp];
+	CGImageRelease(image);
+	CGColorSpaceRelease(space);
+	CGDataProviderRelease(provider);
+	for (UIButton *button in _choices.arrangedSubviews) {
+		BOOL active = button.tag == _mode;
+		button.backgroundColor = active ? UIColor.systemBlueColor : [UIColor colorWithWhite:0.21 alpha:1];
+		button.accessibilityTraits = UIAccessibilityTraitButton | (active ? UIAccessibilityTraitSelected : 0);
+		if (active) _canvas.accessibilityLabel = button.currentTitle;
+	}
+}
 @end
 
 #pragma mark - Manual network and release checks
@@ -463,7 +604,7 @@ static void AnnCheckHEAD(NSURLSession *session, NSURL *url, BOOL release, void (
 
 - (NSInteger)numberOfSectionsInTableView:(__unused UITableView *)tableView
 {
-	return 4;
+	return 5;
 }
 
 - (NSString *)tableView:(__unused UITableView *)tableView titleForHeaderInSection:(NSInteger)section
@@ -472,6 +613,7 @@ static void AnnCheckHEAD(NSURLSession *session, NSURL *url, BOOL release, void (
 	case 0: return @"设备标识与系统版本（只读）";
 	case 1: return @"单次安全模式启动";
 	case 3: return @"网络与更新";
+	case 4: return @"显示检查";
 	default: return @"关于与开源许可";
 	}
 }
@@ -496,12 +638,22 @@ static void AnnCheckHEAD(NSURLSession *session, NSURL *url, BOOL release, void (
 	case 0: return 5;
 	case 1: return 1;
 	case 3: return 2 + (NSInteger)_networkStatus.count;
+	case 4: return 1;
 	default: return 3;
 	}
 }
 
 - (UITableViewCell *)tableView:(__unused UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath
 {
+	if (indexPath.section == 4) {
+		UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+		UIListContentConfiguration *cfg = [cell defaultContentConfiguration];
+		cfg.text = @"屏幕中线检查";
+		cfg.image = [UIImage systemImageNamed:@"rectangle.inset.filled"];
+		cell.contentConfiguration = cfg;
+		cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+		return cell;
+	}
 	if (indexPath.section == 3) {
 		UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
 		UIListContentConfiguration *cfg = [cell defaultContentConfiguration];
@@ -624,6 +776,10 @@ static void AnnCheckHEAD(NSURLSession *session, NSURL *url, BOOL release, void (
 		[self.navigationController pushViewController:vc animated:YES];
 	} else if (indexPath.section == 3 && indexPath.row < 2) {
 		[self startCheckForRelease:indexPath.row == 1];
+	} else if (indexPath.section == 4) {
+		UIViewController *check = [[AnnibalePanelCheckController alloc] init];
+		check.modalPresentationStyle = UIModalPresentationFullScreen;
+		[self presentViewController:check animated:NO completion:nil];
 	}
 }
 

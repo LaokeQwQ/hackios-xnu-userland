@@ -659,16 +659,31 @@ iris_vt_can_accept_format(CFTypeRef decoder, CMFormatDescriptionRef new_format)
 		return false;
 	}
 	CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions((CMVideoFormatDescriptionRef)new_format);
-	if ((uint32_t)dims.width != dec->width || (uint32_t)dims.height != dec->height) {
-		return false;
+	/* AVC and HEVC reuse the session's NAL length and Annex B prefix on sync samples.
+	 * Parse into separate storage so a format query cannot change the running decoder. */
+	uint8_t *params = NULL;
+	if (dec->iris_codec == IRIS_CODEC_H264 || dec->iris_codec == IRIS_CODEC_HEVC) {
+		params = malloc(IRIS_VT_PARAM_CAP);
+		if (params == NULL) return false;
 	}
 	struct iris_parsed_format parsed;
-	size_t dummy_len = 0u;
+	size_t param_len = 0u;
 	if (iris_parse_format_config(dec->iris_codec, (CMVideoFormatDescriptionRef)new_format,
-	    dims, &parsed, NULL, IRIS_VT_PARAM_CAP, &dummy_len) != IRIS_CFG_OK) {
+	    dims, &parsed, params, IRIS_VT_PARAM_CAP, &param_len) != IRIS_CFG_OK) {
+		free(params);
 		return false;
 	}
-	return parsed.bit_depth == dec->bit_depth && parsed.full_range == dec->full_range;
+	if (params != NULL) pthread_mutex_lock(&dec->lock);
+	bool compatible = (uint32_t)dims.width == dec->width && (uint32_t)dims.height == dec->height &&
+	    parsed.bit_depth == dec->bit_depth && parsed.full_range == dec->full_range;
+	if (params != NULL) {
+		compatible = compatible && parsed.nal_len_size == dec->nal_len_size &&
+		    param_len == dec->param_annexb_len &&
+		    (param_len == 0 || memcmp(params, dec->param_annexb, param_len) == 0);
+		pthread_mutex_unlock(&dec->lock);
+		free(params);
+	}
+	return compatible;
 }
 
 static OSStatus

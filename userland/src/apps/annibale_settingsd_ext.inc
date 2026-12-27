@@ -144,6 +144,7 @@ ann_settingsd_handle_ext_request(struct ann_daemon_ctx *ctx, int argc, char **ar
 		    "jb_present=%d\n"
 		    "jb_linked=%d\n"
 		    "jb_conflict=%d\n"
+		    "jb_directory=%d\n"
 		    "jb_installer=%d\n"
 		    "injector_installed=%d\n"
 		    "tweaks_enabled=%d\n"
@@ -161,6 +162,7 @@ ann_settingsd_handle_ext_request(struct ann_daemon_ctx *ctx, int argc, char **ar
 		    jb.jb_present ? 1 : 0,
 		    jb.jb_linked ? 1 : 0,
 		    jb.jb_conflict ? 1 : 0,
+		    (int)jb.directory,
 		    ctx->ops.manage_packages != NULL && access("/annibale/bin/annibale-bootstrap", X_OK) == 0,
 		    jb.injector_installed ? 1 : 0,
 		    jb.tweaks_enabled ? 1 : 0,
@@ -253,10 +255,25 @@ ann_settingsd_handle_ext_request(struct ann_daemon_ctx *ctx, int argc, char **ar
 		return true;
 	}
 
+	if (argc == 1 && (!strcmp(argv[0], "ARCHIVE_JB") || !strcmp(argv[0], "RESTORE_JB"))) {
+		if (ctx->boot_safemode || ann_sm_read_active(ctx->sm_active_path, NULL)) {
+			snprintf(resp, resp_cap, "ERR %d safemode_active\n", EPERM);
+			return true;
+		}
+		bool restore = !strcmp(argv[0], "RESTORE_JB");
+		int rc = ann_jb_archive_directory(&ctx->jb_paths, restore);
+		if (rc) snprintf(resp, resp_cap, "ERR %d %s\n", rc,
+		    rc == EBUSY || rc == EEXIST ? "directory_busy" : "directory_failed");
+		else snprintf(resp, resp_cap, "OK directory_saved=%d\n", !restore);
+		return true;
+	}
+
+	bool empty_directory = false;
 	if (argc == 1 && (!strcmp(argv[0], "INSTALL_JB") || !strcmp(argv[0], "WIPE_JB"))) {
 		struct ann_jb_state jb;
 		ann_jb_query_state(&ctx->jb_paths, ctx->boot_safemode, false, &jb);
-		if (jb.jb_conflict) {
+		empty_directory = jb.directory == ANN_JB_DIR_EMPTY;
+		if (jb.jb_conflict || (empty_directory && !strcmp(argv[0], "WIPE_JB"))) {
 			snprintf(resp, resp_cap, "ERR %d jb_conflict\n", EEXIST);
 			return true;
 		}
@@ -265,6 +282,11 @@ ann_settingsd_handle_ext_request(struct ann_daemon_ctx *ctx, int argc, char **ar
 	if (strcmp(argv[0], "INSTALL_JB") == 0 && argc == 1) {
 		if (ctx->boot_safemode || ann_sm_read_active(ctx->sm_active_path, NULL)) {
 			snprintf(resp, resp_cap, "ERR %d safemode_active\n", EPERM);
+			return true;
+		}
+		if (ctx->ops.manage_packages && empty_directory &&
+		    ann_jb_remove_empty_directory(&ctx->jb_paths) != 0) {
+			snprintf(resp, resp_cap, "ERR %d jb_conflict\n", EEXIST);
 			return true;
 		}
 		int result = ctx->ops.manage_packages ? ctx->ops.manage_packages(ctx->ops.opaque, true) : -1;

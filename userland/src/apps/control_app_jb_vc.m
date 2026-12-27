@@ -140,7 +140,7 @@
 	sw.on = _jb.jbEnabled;
 	if (!_ready || _activity || (target && _sm.active)) return;
 	if (target && _jb.prefixInUse) {
-		[self showAlertTitle:@"已有其他目录" message:@"无根环境需要的目录已被占用。请先确认原有内容的来源，本次未下载或改动文件。"];
+		[self showAlertTitle:@"目录已占用" message:@"目标位置已有内容，来源尚未确认。原有文件会保留。"];
 		return;
 	}
 	BOOL install = target && !_jb.jbPresent;
@@ -215,10 +215,56 @@
 	}];
 }
 
+- (BOOL)offersDirectoryMaintenance
+{
+	if (_jb.jbPresent || _jb.jbEnabled || _jb.jbLinked) return NO;
+	return _jb.prefixInUse ? _jb.directory == AnnibaleJBDirectoryArchivable :
+	    _jb.directory == AnnibaleJBDirectoryArchived;
+}
+
+- (BOOL)offersWipe
+{
+	return !_jb.prefixInUse && _jb.directory != AnnibaleJBDirectoryEmpty;
+}
+
+- (void)confirmDirectoryMaintenance
+{
+	if (!_ready || _activity || _sm.active || ![self offersDirectoryMaintenance]) return;
+	AnnibaleJBDirectory directory = _jb.directory;
+	BOOL archive = directory == AnnibaleJBDirectoryArchivable;
+	NSString *message = archive ?
+	    @"旧目录会完整移到同一数据卷的保留位置。依赖原路径的工具可能暂时无法使用。\n\n不会删除文件，也不会自动下载、安装或启用无根环境。" :
+	    @"备份会完整移回原位置，不再另存副本。恢复后，旧目录会重新占用这个位置。";
+	UIAlertController *alert = [UIAlertController alertControllerWithTitle:archive ? @"备份旧目录？" : @"恢复旧目录？"
+	    message:message preferredStyle:UIAlertControllerStyleAlert];
+	[alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+	[alert addAction:[UIAlertAction actionWithTitle:archive ? @"确认备份" : @"确认恢复"
+	    style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+		if (!self->_ready || self->_activity || self->_sm.active || self->_jb.directory != directory ||
+		    ![self offersDirectoryMaintenance]) return;
+		[self setActivity:archive ? @"正在备份旧目录…" : @"正在恢复旧目录…"];
+		AnnibaleActionCompletion finish = ^(BOOL ok, __unused BOOL applied, __unused BOOL reboot, NSString *error) {
+			[self setActivity:nil];
+			[self reloadState];
+			if (!self.view.window) return;
+			if (ok) {
+				[self showAlertTitle:archive ? @"旧目录已备份" : @"旧目录已恢复"
+				    message:archive ? @"如需安装，请手动打开无根环境开关。清除无根环境时会保留这份备份。" : @"旧目录已移回原位置。"];
+			} else {
+				[self showAlertTitle:archive ? @"备份失败" : @"恢复失败" message:error ?: @"请刷新后查看目录状态。"];
+			}
+		};
+		AnnibaleSettingsClient *client = [AnnibaleSettingsClient sharedClient];
+		if (archive) [client archiveJBDirectoryWithCompletion:finish];
+		else [client restoreJBDirectoryWithCompletion:finish];
+	}]];
+	[self presentViewController:alert animated:YES completion:nil];
+}
+
 - (void)confirmWipeJB
 {
 	UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"彻底清除无根环境？"
-	    message:@"将关闭两个开关，永久删除无根环境中的软件包、插件、配置和下载文件，并移除由本应用安装的 Sileo。单独安装的应用会保留。"
+	    message:@"将关闭两个开关，永久删除无根环境中的软件包、插件、配置和下载文件，并移除由本应用安装的 Sileo。单独安装的应用和旧目录备份会保留。"
 	    preferredStyle:UIAlertControllerStyleActionSheet];
 	[ac addAction:[UIAlertAction actionWithTitle:@"彻底清除无根环境" style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *a) {
 		[self setActivity:@"正在清除…"];
@@ -252,9 +298,19 @@
 
 - (NSString *)tableView:(__unused UITableView *)tableView titleForFooterInSection:(NSInteger)section
 {
+	if (section == 2 && _ready && _jb.directory == AnnibaleJBDirectoryArchived) {
+		return @"清除无根环境不会删除旧目录备份。原位置空闲且未安装无根环境时，可在正常模式下恢复。";
+	}
 	if (section == 1) {
 		if (!_ready) return @"请刷新以获取当前状态。";
 		if (_sm.active) return @"安全模式下只能停用。";
+		if (_jb.prefixInUse) {
+			if ([self offersDirectoryMaintenance])
+				return @"发现非空旧目录。旧版调试组件也可能留下文件，仅凭目录无法判断来源。确认不再依赖原路径后，可在下方备份旧目录。";
+			return @"目标位置已有内容，来源尚未确认。为保留原有文件，暂时无法启用。";
+		}
+		if (_jb.directory == AnnibaleJBDirectoryEmpty)
+			return @"检测到空目录。确认安装后会自动处理，无需手动清理。";
 		return @"无根环境和插件注入默认关闭。可单独使用包管理功能。";
 	}
 	return nil;
@@ -265,7 +321,7 @@
 	switch (section) {
 	case 0: return 4;
 	case 1: return (_download || _jb.jbLinked) ? 3 : 2;
-	default: return (_sm.crashSafeMode ? 1 : 0) + (_jb.prefixInUse ? 0 : 1);
+	default: return (_sm.crashSafeMode ? 1 : 0) + [self offersDirectoryMaintenance] + [self offersWipe];
 	}
 }
 
@@ -336,12 +392,15 @@
 	if (_sm.crashSafeMode && indexPath.row == 0) {
 		cfg.text = @"退出崩溃安全模式";
 		cfg.textProperties.color = UIColor.systemOrangeColor;
-		cfg.textProperties.alignment = UIListContentTextAlignmentCenter;
+	} else if ([self offersDirectoryMaintenance] && indexPath.row == (_sm.crashSafeMode ? 1 : 0)) {
+		cfg.text = _jb.directory == AnnibaleJBDirectoryArchivable ? @"备份旧目录" : @"恢复旧目录";
+		cell.userInteractionEnabled = _ready && !_activity && !_sm.active;
+		cfg.textProperties.color = cell.userInteractionEnabled ? UIColor.systemBlueColor : UIColor.tertiaryLabelColor;
 	} else {
 		cfg.text = @"彻底清除无根环境";
 		cfg.textProperties.color = UIColor.systemRedColor;
-		cfg.textProperties.alignment = UIListContentTextAlignmentCenter;
 	}
+	cfg.textProperties.alignment = UIListContentTextAlignmentCenter;
 	cell.contentConfiguration = cfg;
 	return cell;
 }
@@ -357,7 +416,9 @@
 	if (indexPath.section != 2 || !_ready || _activity) return;
 	if (_sm.crashSafeMode && indexPath.row == 0) {
 		[self confirmClearSafeMode];
-	} else {
+	} else if ([self offersDirectoryMaintenance] && indexPath.row == (_sm.crashSafeMode ? 1 : 0)) {
+		[self confirmDirectoryMaintenance];
+	} else if ([self offersWipe]) {
 		[self confirmWipeJB];
 	}
 }

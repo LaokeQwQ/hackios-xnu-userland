@@ -740,6 +740,8 @@ link_jb_symlink(const struct ann_jb_paths *paths, bool *created)
 	return 0;
 }
 
+#include "annibale_directory.inc"
+
 void
 ann_jb_query_state(const struct ann_jb_paths *paths, bool boot_safemode,
     bool crash_safemode, struct ann_jb_state *out)
@@ -757,6 +759,8 @@ ann_jb_query_state(const struct ann_jb_paths *paths, bool boot_safemode,
 	int link_status = jb_link_status(paths);
 	out->jb_linked = out->jb_present && link_status == 0;
 	out->jb_conflict = (link_status != ENOENT && !out->jb_linked) || (status != 0 && status != ENOENT);
+	out->directory = directory_state(paths);
+	if (out->directory == ANN_JB_DIR_EMPTY) out->jb_conflict = false;
 	out->injector_installed = out->jb_present && injector_readable(paths);
 	out->tweaks_enabled = out->jb_enabled && is_regular_file(paths->tweaks_flag);
 	out->tweaks_effective = out->jb_linked && out->tweaks_enabled &&

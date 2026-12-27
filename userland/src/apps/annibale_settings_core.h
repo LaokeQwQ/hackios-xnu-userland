@@ -46,7 +46,7 @@ extern "C" {
 #define ANN_FOD_STYLE_HIDDEN            3
 #define ANN_FOD_STYLE_LIQUID_GLASS      4
 #define ANN_FOD_STYLE_COUNT             5
-#define ANN_FOD_STYLE_DEF               ANN_FOD_STYLE_MINIMAL_RING
+#define ANN_FOD_STYLE_DEF               ANN_FOD_STYLE_LIQUID_GLASS
 
 #define ANN_FOD_COLOR_CYAN              0
 #define ANN_FOD_COLOR_WHITE             1

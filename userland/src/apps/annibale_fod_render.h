@@ -219,10 +219,10 @@ ann_fod_style_title(uint32_t style)
 {
 	switch (style) {
 	case ANN_FOD_STYLE_CLASSIC:      return "经典指纹纹路";
-	default:
 	case ANN_FOD_STYLE_MINIMAL_RING: return "极简液态玻璃环";
 	case ANN_FOD_STYLE_SOFT_HALO:    return "柔光定位点";
 	case ANN_FOD_STYLE_HIDDEN:       return "隐藏图标";
+	default:
 	case ANN_FOD_STYLE_LIQUID_GLASS: return "液态玻璃";
 	}
 }
@@ -232,10 +232,10 @@ ann_fod_style_subtitle(uint32_t style)
 {
 	switch (style) {
 	case ANN_FOD_STYLE_CLASSIC:      return "同心指纹脊线与超声波扩散脉冲";
-	default:
 	case ANN_FOD_STYLE_MINIMAL_RING: return "通透磨砂光环配细微高光描边";
 	case ANN_FOD_STYLE_SOFT_HALO:    return "柔和中心光点与双层羽化外晕";
 	case ANN_FOD_STYLE_HIDDEN:       return "不显示界面图标，指纹解锁仍保持可用";
+	default:
 	case ANN_FOD_STYLE_LIQUID_GLASS: return "通透中心与细薄亮边，按压时高光增强";
 	}
 }

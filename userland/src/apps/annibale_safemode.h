@@ -55,11 +55,16 @@ struct ann_jb_paths {
 	char tweaks_flag[512];
 };
 
+enum ann_jb_directory {
+	ANN_JB_DIR_NONE, ANN_JB_DIR_EMPTY, ANN_JB_DIR_ARCHIVABLE, ANN_JB_DIR_SAVED
+};
+
 struct ann_jb_state {
 	bool jb_enabled;
 	bool jb_present;
 	bool jb_linked;
 	bool jb_conflict;
+	enum ann_jb_directory directory;
 	bool injector_installed;
 	bool tweaks_enabled;
 	bool tweaks_effective;
@@ -90,6 +95,8 @@ int  ann_sm_clear_active(const char *active_path, const char *state_path);
 
 /* Opt-in rootless /var/jb and separate tweaks_enabled management. */
 void ann_jb_paths_init_default(struct ann_jb_paths *paths);
+int  ann_jb_archive_directory(const struct ann_jb_paths *paths, bool restore);
+int  ann_jb_remove_empty_directory(const struct ann_jb_paths *paths);
 void ann_jb_query_state(const struct ann_jb_paths *paths, bool boot_safemode,
     bool crash_safemode, struct ann_jb_state *out);
 int  ann_jb_reconcile_boot(const struct ann_jb_paths *paths, bool boot_safemode);

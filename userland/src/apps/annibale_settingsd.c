@@ -80,7 +80,8 @@ struct ann_daemon_ctx {
 	bool boot_safe_gfx;
 	pthread_t package_thread;
 	int package_fd;
-	bool package_busy, package_joinable, package_install;
+	bool package_busy, package_joinable;
+	const char *package_action;
 	uid_t extra_allowed_uid; /* 0 on device (allows 0 & 501 only); test uid in host tests */
 	bool enforce_peercred;
 	struct ann_settings_state state;

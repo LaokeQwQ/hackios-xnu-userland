@@ -53,7 +53,7 @@ package_job(void *arg)
 {
 	struct ann_daemon_ctx *ctx = arg;
 	char response[256];
-	ann_settingsd_handle_request(ctx, ctx->package_install ? "INSTALL_JB" : "WIPE_JB", response, sizeof(response));
+	ann_settingsd_handle_request(ctx, ctx->package_action, response, sizeof(response));
 	(void)write_all(ctx->package_fd, response, strlen(response));
 	close(ctx->package_fd);
 	__atomic_store_n(&ctx->package_busy, false, __ATOMIC_RELEASE);
@@ -67,10 +67,13 @@ route_package_request(struct ann_daemon_ctx *ctx, int fd, const char *req)
 	memcpy(line, req, strlen(req) + 1);
 	int argc = split_tokens(line, args, 3);
 	if (!argc) return false;
-	bool install = !strcmp(args[0], "INSTALL_JB");
-	bool wipe = !strcmp(args[0], "WIPE_JB");
+	static const char *const actions[] = { "INSTALL_JB", "WIPE_JB", "ARCHIVE_JB", "RESTORE_JB" };
+	const char *action = NULL;
+	for (size_t i = 0; i < sizeof(actions) / sizeof(actions[0]); ++i) {
+		if (!strcmp(args[0], actions[i])) action = actions[i];
+	}
 	bool toggle = !strcmp(args[0], "SET_JB") || !strcmp(args[0], "SET_TWEAKS");
-	if (!install && !wipe && !toggle) return false;
+	if (!action && !toggle) return false;
 	if (!package_peer_allowed(fd)) {
 		const char denied[] = "ERR 13 permission_denied\n";
 		(void)write_all(fd, denied, sizeof(denied) - 1);
@@ -87,7 +90,7 @@ route_package_request(struct ann_daemon_ctx *ctx, int fd, const char *req)
 		ctx->package_joinable = false;
 	}
 	ctx->package_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
-	ctx->package_install = install;
+	ctx->package_action = action;
 	__atomic_store_n(&ctx->package_busy, true, __ATOMIC_RELEASE);
 	if (ctx->package_fd >= 0 && pthread_create(&ctx->package_thread, NULL, package_job, ctx) == 0) {
 		ctx->package_joinable = true;

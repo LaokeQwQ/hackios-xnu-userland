@@ -275,7 +275,7 @@ static void test_fod_packing(void) {
                    ANN_FOD_STYLE_SOFT_HALO == 2 && ANN_FOD_STYLE_HIDDEN == 3 &&
                    ANN_FOD_STYLE_LIQUID_GLASS == 4, "preserve stored FOD style identifiers");
     const struct ann_setting_desc *style = ann_settings_desc(ANN_SET_FOD_STYLE);
-    assert(style->min_val == 0 && style->max_val == 4 && style->default_val == 1);
+    assert(style->min_val == 0 && style->max_val == 4 && style->default_val == ANN_FOD_STYLE_LIQUID_GLASS);
     struct ann_settings_state settings = {0};
     assert(ann_settings_set_value(&settings, ANN_SET_FOD_STYLE, 4));
     assert(!ann_settings_set_value(&settings, ANN_SET_FOD_STYLE, 5));
@@ -285,7 +285,7 @@ static void test_fod_packing(void) {
     uint64_t words[] = { 0, 0xdeadbeef0ULL, 0x0f6464f5ULL, 0x01646455ULL, ann_fod_pack(NULL), ann_fod_pack(&invalid) };
     for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
         ann_fod_unpack(words[i], &out);
-        assert(out.style == ANN_FOD_STYLE_MINIMAL_RING && out.color_preset == ANN_FOD_COLOR_WHITE);
+        assert(out.style == ANN_FOD_STYLE_LIQUID_GLASS && out.color_preset == ANN_FOD_COLOR_WHITE);
         assert(out.scale_pct == 100 && out.opacity_pct == 100);
     }
 
@@ -361,14 +361,19 @@ static void test_plist_persistence(const char *tmpdir) {
     const char *partial = "<dict><key>fod_scale_pct</key><integer>120</integer>"
                           "<key>fod_color_preset</key><integer>99</integer></dict>";
     assert(ann_settings_parse_plist(partial, strlen(partial), &loaded));
-    assert(loaded.values[ANN_SET_FOD_STYLE] == ANN_FOD_STYLE_MINIMAL_RING);
+    assert(loaded.values[ANN_SET_FOD_STYLE] == ANN_FOD_STYLE_LIQUID_GLASS);
     assert(loaded.values[ANN_SET_FOD_COLOR_PRESET] == ANN_FOD_COLOR_WHITE);
     assert(loaded.values[ANN_SET_FB_OVERLAY_ITEMS] == 0);
     assert(loaded.values[ANN_SET_LAUNCH_BOOST] == 0);
     assert(loaded.values[ANN_SET_FB_FRAMEPHASE] == 0);
     assert(loaded.values[ANN_SET_FB_PCC] == 0);
     assert(loaded.values[ANN_SET_FOD_SCALE_PCT] == 120);
+    /* An explicit choice from the previous release survives a default change. */
+    const char *ring = "<dict><key>fod_style</key><integer>1</integer></dict>";
+    assert(ann_settings_parse_plist(ring, strlen(ring), &loaded));
+    assert(loaded.values[ANN_SET_FOD_STYLE] == ANN_FOD_STYLE_MINIMAL_RING);
     ann_settings_init_defaults(&st);
+    assert(st.values[ANN_SET_FOD_STYLE] == ANN_FOD_STYLE_LIQUID_GLASS);
     assert(ann_settings_set_value(&st, ANN_SET_FB_OVERLAY, 2));
     assert(ann_settings_set_value(&st, ANN_SET_FB_OVERLAY_ITEMS, 5));
     assert(ann_settings_set_value(&st, ANN_SET_LAUNCH_BOOST, 1));
@@ -508,7 +513,7 @@ static void test_daemon_socket_rpc(const char *tmpdir, const char *sockdir) {
     /* Fresh boot makes ZERO sysctl writes and ZERO NVRAM writes (only in-memory notifyd + MESCAL check) */
     (void)ann_settingsd_load_and_apply_boot(&ctx);
     assert(ctx.last_boot.applied_ok == 2); /* notifyd FOD + MESCAL reconcile */
-    assert(mock.last_fod_packed == 0x01646415ULL);
+    assert(mock.last_fod_packed == 0x01646445ULL);
     assert(ctx.last_boot.applied_skipped == 0);
     assert(ctx.last_boot.applied_err == 0);
     assert(mock.sysctl_int_calls == 0);
@@ -632,10 +637,10 @@ static void test_daemon_socket_rpc(const char *tmpdir, const char *sockdir) {
     assert(mock.sysctl_str_calls == sc_str_before);
     assert(mock.nvram_calls == nv_before);
     assert(mock.notify_calls == not_before + 1);
-    assert(mock.last_fod_packed == 0x01646415ULL);
+    assert(mock.last_fod_packed == 0x01646445ULL);
     assert(mock.live_battery_only == 1);
     rpc_call(ctx.sock_path, "GET_ALL\n", resp, sizeof(resp));
-    assert(strstr(resp, "SET fod_style=1\n") != NULL);
+    assert(strstr(resp, "SET fod_style=4\n") != NULL);
     assert(strstr(resp, "SET fod_color_preset=1\n") != NULL);
     assert(strstr(resp, "SET fb_overlay=2\n") != NULL);
     assert(strstr(resp, "SET battery_only=1\n") != NULL);
@@ -712,9 +717,9 @@ static void test_daemon_socket_rpc(const char *tmpdir, const char *sockdir) {
     rpc_call(ctx.sock_path, "GET_ALL\n", resp, sizeof(resp));
     assert(strstr(resp, "SET fb_overlay=0\n") != NULL);
     assert(strstr(resp, "SET fb_island_x=415\n") != NULL);
-    assert(strstr(resp, "SET fod_style=1\n") != NULL);
+    assert(strstr(resp, "SET fod_style=4\n") != NULL);
     assert(strstr(resp, "SET fod_color_preset=1\n") != NULL);
-    assert(mock.last_fod_packed == 0x01646415ULL);
+    assert(mock.last_fod_packed == 0x01646445ULL);
     assert(strstr(resp, "BOOTARGS \nEND\n") != NULL);
 
     /* Stop server cleanly without racing server exit against accept() */

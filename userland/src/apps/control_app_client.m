@@ -243,6 +243,7 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 		j.jbPresent = self->_jbState.jbPresent;
 		j.jbLinked = self->_jbState.jbLinked;
 		j.prefixInUse = self->_jbState.prefixInUse;
+		j.directory = self->_jbState.directory;
 		j.installerAvailable = self->_jbState.installerAvailable;
 		j.injectorInstalled = self->_jbState.injectorInstalled;
 		j.tweaksEnabled = self->_jbState.tweaksEnabled;
@@ -754,6 +755,8 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 		else if ([k isEqualToString:@"jb_present"]) jb.jbPresent = (v.intValue != 0);
 		else if ([k isEqualToString:@"jb_linked"]) jb.jbLinked = (v.intValue != 0);
 		else if ([k isEqualToString:@"jb_conflict"]) jb.prefixInUse = (v.intValue != 0);
+		else if ([k isEqualToString:@"jb_directory"] && v.length == 1 && v.intValue >= 1 && v.intValue <= 3)
+			jb.directory = (AnnibaleJBDirectory)v.intValue;
 		else if ([k isEqualToString:@"jb_installer"]) jb.installerAvailable = (v.intValue != 0);
 		else if ([k isEqualToString:@"injector_installed"]) jb.injectorInstalled = (v.intValue != 0);
 		else if ([k isEqualToString:@"tweaks_enabled"]) jb.tweaksEnabled = (v.intValue != 0);
@@ -837,7 +840,7 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 		if (!ok) {
 			if ([resp containsString:@"jb_missing"]) msg = @"尚未安装无根环境，开关保持关闭。";
 			else if ([resp containsString:@"safemode_active"]) msg = @"请在正常启动后开启无根环境。";
-			else if ([resp containsString:@"jb_conflict"]) msg = @"无根目录已被其他安装占用，原有内容已保留。";
+			else if ([resp containsString:@"jb_conflict"]) msg = @"目标位置已有内容，原有文件已保留。请刷新后查看目录状态。";
 			else msg = err ?: @"切换无根环境失败";
 		}
 		if (completion != nil) {
@@ -878,16 +881,18 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 	});
 }
 
-- (void)managePackages:(BOOL)install completion:(AnnibaleActionCompletion)completion
+- (void)managePackages:(NSString *)command completion:(AnnibaleActionCompletion)completion
 {
 	// Keep the settings queue free while the service validates and expands the two archives.
 	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
 		NSString *err = nil;
-		NSString *resp = [AnnibaleSettingsClient request:(install ? @"INSTALL_JB" : @"WIPE_JB") timeout:300 errorOut:&err];
+		NSString *resp = [AnnibaleSettingsClient request:command timeout:300 errorOut:&err];
 		BOOL ok = [resp hasPrefix:@"OK "];
 		NSString *msg = nil;
 		if (!ok) {
-			if ([resp containsString:@"package_busy"]) msg = @"另一项安装或清理操作正在进行。";
+			if ([resp containsString:@"package_busy"]) msg = @"另一项维护操作正在进行，请稍后重试。";
+			else if ([resp containsString:@"directory_busy"]) msg = @"目录正在使用或位置已变化。请刷新后确认目录状态。";
+			else if ([resp containsString:@"directory_failed"]) msg = @"未能移动旧目录。请刷新后检查原目录和备份的状态。";
 			else if ([resp containsString:@"safemode_active"]) msg = @"请在正常启动后重试。";
 			else if ([resp containsString:@"permission_denied"]) msg = @"控制服务无法确认请求来自本应用。";
 			else if ([resp containsString:@"package_activation_failed"]) msg = @"文件已安装，开启失败。请检查目录状态。";
@@ -896,8 +901,10 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 			else if ([resp containsString:@"stage=12"]) msg = @"下载文件未通过校验，请重新下载。";
 			else if ([resp containsString:@"stage=13"]) msg = @"软件包的用户数据库初始化失败。";
 			else if ([resp containsString:@"stage=14"]) msg = @"Sileo 安装失败，请检查应用安装服务。";
-			else if ([resp containsString:@"unknown_command"]) msg = @"需要使用包含安装服务的新版固件。";
-			else msg = err ?: (install ? @"安装未完成，请检查可用空间和固件版本。" : @"清除未完成，请检查应用和目录状态。");
+			else if ([resp containsString:@"unknown_command"]) msg = @"请更新固件后再使用此功能。";
+			else if ([command isEqualToString:@"INSTALL_JB"]) msg = err ?: @"安装未完成，请检查可用空间和固件版本。";
+			else if ([command isEqualToString:@"WIPE_JB"]) msg = err ?: @"清除未完成，请检查应用和目录状态。";
+			else msg = err ?: @"未能确认目录操作结果，请刷新后查看。";
 		}
 		[self refreshExtendedStateWithCompletion:^(__unused BOOL refreshed) {
 			if (completion != nil) completion(ok, ok, NO, msg);
@@ -907,12 +914,22 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 
 - (void)installJBWithCompletion:(AnnibaleActionCompletion)completion
 {
-	[self managePackages:YES completion:completion];
+	[self managePackages:@"INSTALL_JB" completion:completion];
 }
 
 - (void)wipeJBWithCompletion:(AnnibaleActionCompletion)completion
 {
-	[self managePackages:NO completion:completion];
+	[self managePackages:@"WIPE_JB" completion:completion];
+}
+
+- (void)archiveJBDirectoryWithCompletion:(AnnibaleActionCompletion)completion
+{
+	[self managePackages:@"ARCHIVE_JB" completion:completion];
+}
+
+- (void)restoreJBDirectoryWithCompletion:(AnnibaleActionCompletion)completion
+{
+	[self managePackages:@"RESTORE_JB" completion:completion];
 }
 
 - (void)fetchDeviceInfoWithCompletion:(AnnibaleDeviceInfoCompletion)completion

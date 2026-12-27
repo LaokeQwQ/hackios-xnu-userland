@@ -280,6 +280,10 @@ static void check_liquid_glass(void) {
     }
     g_notify_style_state = ann_fod_pack(NULL);
     fod_sync_style_from_notify();
+    assert(fod_built_style == ANN_FOD_STYLE_LIQUID_GLASS && root.contents);
+    struct ann_fod_config ring = { ANN_FOD_STYLE_MINIMAL_RING, 100, 100, ANN_FOD_COLOR_WHITE };
+    g_notify_style_state = ann_fod_pack(&ring);
+    fod_sync_style_from_notify();
     assert(fod_built_style == ANN_FOD_STYLE_MINIMAL_RING && !root.contents);
     assert(halo.hasPath && detail.hasPath);
 }
@@ -289,16 +293,17 @@ int main(void) {
         fod_notify_tok = 101;
         fod_style_tok = 102;
 
-        assert(fod_cfg.style == ANN_FOD_STYLE_MINIMAL_RING && fod_cfg.color_preset == ANN_FOD_COLOR_WHITE);
+        assert(fod_cfg.style == ANN_FOD_STYLE_LIQUID_GLASS && fod_cfg.color_preset == ANN_FOD_COLOR_WHITE);
         g_notify_style_state = 0;
         g_notify_hud_state = 1;   /* ready */
         fod_sync_style_from_notify();
         fod_sync_from_notify();
-        assert(fod_built_style == ANN_FOD_STYLE_MINIMAL_RING && fod_cfg.color_preset == ANN_FOD_COLOR_WHITE);
+        assert(fod_built_style == ANN_FOD_STYLE_LIQUID_GLASS && fod_cfg.color_preset == ANN_FOD_COLOR_WHITE);
         struct ann_fod_palette preview = ann_fod_palette_for(ANN_FOD_COLOR_WHITE);
         struct fod_palette lock = fod_palette_for(fod_cfg.color_preset);
         assert(preview.accent.r == lock.accent.r && preview.accent.g == lock.accent.g && preview.accent.b == lock.accent.b);
-        assert(strcmp(ann_fod_style_title(UINT32_MAX), ann_fod_style_title(ANN_FOD_STYLE_MINIMAL_RING)) == 0);
+        assert(strcmp(ann_fod_style_title(UINT32_MAX), "液态玻璃") == 0);
+        assert(strcmp(ann_fod_style_subtitle(UINT32_MAX), ann_fod_style_subtitle(ANN_FOD_STYLE_LIQUID_GLASS)) == 0);
         assert(strcmp(ann_fod_color_title(UINT32_MAX), ann_fod_color_title(ANN_FOD_COLOR_WHITE)) == 0);
         assert(g_last_root_hidden == 0);
         assert(g_fp_target_val == 1);
@@ -309,7 +314,7 @@ int main(void) {
         assert(fod_built_style == ANN_FOD_STYLE_CLASSIC && fod_cfg.color_preset == ANN_FOD_COLOR_CYAN);
         g_notify_style_state = 0x0f6464f5ULL;
         fod_sync_style_from_notify();
-        assert(fod_built_style == ANN_FOD_STYLE_MINIMAL_RING && fod_cfg.color_preset == ANN_FOD_COLOR_WHITE);
+        assert(fod_built_style == ANN_FOD_STYLE_LIQUID_GLASS && fod_cfg.color_preset == ANN_FOD_COLOR_WHITE);
 
         /* 2. Switch live to Minimal Ring (1) at 120% scale, 80% opacity, Blue (2) */
         struct ann_fod_config cfg = { ANN_FOD_STYLE_MINIMAL_RING, 120, 80, ANN_FOD_COLOR_BLUE };
