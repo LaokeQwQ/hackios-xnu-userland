@@ -23,8 +23,11 @@ PRELUDE = r'''
 #include <sys/wait.h>
 #include <unistd.h>
 #define RB_HALT 8
+#define MNT_RDONLY 1
 #define reboot fake_reboot
 static int mount_error, checks, failures, skeleton_reads, restores, processes, rc_runs, halts;
+static int camera_error;
+static char report[81];
 static int var_apfs, var_on_flash, apfs_mounts, ramfs_mounts, raw_open, cam_vol_unlinks, mg_cache_unlinks;
 static unsigned long long var_bytes = 104ULL << 30;
 static int unexpected(void) { assert(!"unexpected host filesystem/process operation"); return -1; }
@@ -32,6 +35,11 @@ static const char *package_source;
 static int prefix_type, backing_type = S_IFDIR, fail_mount, fail_link, fail_graft;
 static int package_mounts, package_links, grafts, mobile_writes;
 static int fake_mount(const char *type, const char *path, int flags, void *data) {
+    if (!strcmp(type, "bindfs")) {
+        assert(strstr(path, "CMCapture.framework/V57") && flags == MNT_RDONLY && data);
+        errno = camera_error;
+        return camera_error ? -1 : 0;
+    }
     if (!strcmp(path, "/private/preboot/jb-rw")) {
         assert(!strcmp(type, "ramfs") && !data && !flags);
         package_mounts++;
@@ -117,6 +125,13 @@ static unsigned long parse_number(const char *s, int base) { return strtoul(s, N
 /* init reads its switches from the kernel command line; this run enables the self-tests */
 static const char *kernel_bootargs = "debug=0x10e init_selftest=1";
 static int fake_sysctlbyname(const char *name, void *old, size_t *oldlen, void *new, size_t newlen) {
+    if (!strcmp(name, "kern.annibale.say")) {
+        assert(!old && !oldlen && !report[0] && newlen && newlen < sizeof(report));
+        memcpy(report, new, newlen);
+        report[newlen] = 0;
+        errno = EPERM;
+        return -1;
+    }
     assert(old && oldlen && !new && !newlen);
     if (!strcmp(name, "kern.annibale.darwin_var_bytes")) {
         assert(*oldlen == sizeof(var_bytes)); memcpy(old, &var_bytes, sizeof(var_bytes)); return 0;
@@ -179,20 +194,29 @@ static int reboot(int flags) { assert(flags == RB_HALT); halts++; return -1; }
 SCENARIOS = r'''
 int main(void) {
     const int errors[] = { EIO, ENXIO, ENOSPC, 0 };
+    camera_error = ENOENT;
+    assert(startup() == 1 && halts == 1 && !apfs_mounts && !ramfs_mounts && !rc_runs);
+    assert(!strcmp(report, "boot failure init.camera errno=2"));
+    camera_error = 0;
     /* 1. darwin_var present and formatted as APFS: mounts APFS or halts on mount error */
     var_bytes = 104ULL << 30;
     var_apfs = 1;
     for (unsigned i = 0; i < sizeof(errors)/sizeof(errors[0]); i++) {
+        report[0] = 0;
         mount_error = errors[i]; checks = failures = skeleton_reads = restores = processes = rc_runs = halts = 0;
         apfs_mounts = ramfs_mounts = cam_vol_unlinks = mg_cache_unlinks = 0;
         int result = startup();
         assert(halts == 1 && !raw_open);
         assert(apfs_mounts == 1 && ramfs_mounts == 0);
         if (mount_error) {
+            char expected[81];
+            snprintf(expected, sizeof(expected), "boot failure init.data.apfs errno=%d", mount_error);
+            assert(!strcmp(report, expected));
             assert(result == 1 && failures == 1);
             assert(!skeleton_reads && !restores && !processes && !rc_runs);
             assert(!cam_vol_unlinks && !mg_cache_unlinks);
         } else {
+            assert(!report[0]);
             assert(result == 0 && failures == 0);
             assert(skeleton_reads == 1 && restores == 1 && processes == 1 && rc_runs == 1);
             assert(cam_vol_unlinks == 2 && mg_cache_unlinks == 1);
@@ -204,6 +228,8 @@ int main(void) {
     mount_error = 0; checks = failures = skeleton_reads = restores = processes = rc_runs = halts = 0;
     apfs_mounts = ramfs_mounts = 0;
     assert(startup() == 1 && halts == 1 && !raw_open);
+    assert(!strcmp(report, "boot failure init.data.header failures=1"));
+    report[0] = 0;
     assert(apfs_mounts == 0 && ramfs_mounts == 0 && failures == 1);
     assert(!skeleton_reads && !restores && !processes && !rc_runs);
 
@@ -212,6 +238,7 @@ int main(void) {
     checks = failures = skeleton_reads = restores = processes = rc_runs = halts = 0;
     apfs_mounts = ramfs_mounts = cam_vol_unlinks = mg_cache_unlinks = 0;
     assert(startup() == 0 && halts == 1 && !raw_open);
+    assert(!report[0]);
     assert(ramfs_mounts == 1 && apfs_mounts == 0 && failures == 0);
     assert(skeleton_reads == 1 && restores == 1 && processes == 1 && rc_runs == 1);
     assert(cam_vol_unlinks == 2 && mg_cache_unlinks == 1);
@@ -226,6 +253,8 @@ int main(void) {
     checks = failures = skeleton_reads = restores = processes = rc_runs = halts = 0;
     apfs_mounts = ramfs_mounts = 0;
     assert(startup() == 1 && halts == 1 && !raw_open);
+    assert(!strcmp(report, "boot failure init.data.unavailable failures=1"));
+    report[0] = 0;
     assert(apfs_mounts == 0 && ramfs_mounts == 0 && failures == 1);
     assert(!skeleton_reads && !restores && !processes && !rc_runs);
 
@@ -325,9 +354,11 @@ def main():
     mount_function = (function(init, 'static const char *\nboot_arg(const char *name)')
                       + function(mounts, 'static int\nvar_is_apfs(void)')
                       + function(mounts, 'static int\nmount_writable(void)'))
-    startup = init[init.index('\tshow_system();'):]
+    startup = init[init.index('\tif (mount("bindfs",', init.index('\nmain(')):]
     boot_args = (ROOT / 'userland/src/annibale_boot_args.h').read_text()
-    source = PRELUDE + boot_args + mount_function + STUBS + '\nstatic int startup(void) {\nvar_on_flash = 0;\n' + startup + SCENARIOS
+    diagnostics = (ROOT / 'userland/src/boot/boot_failure.h').read_text()
+    source = (PRELUDE + boot_args + diagnostics + mount_function + STUBS
+              + '\nstatic int startup(void) {\nvar_on_flash = 0;\n' + startup + SCENARIOS)
     compiler = shlex.split(os.environ.get('CC', 'clang'))
     mutations = {
         'mount failure falls through to seed': ('\tif (!ok) {\n\t\treturn 0;\n\t}', ''),

@@ -575,7 +575,10 @@ dump_ex(const char *filter, int below_limit, int full)
     FILE *fp = NULL;
     if (below_limit < 0) below_limit = LAYER_BELOW;
     int hosts_only = !full && !below_limit && filter && !strcmp(filter, host_view_class);
-    if (hosts_only && (!getprogname() || strcmp(getprogname(), "SpringBoard"))) return;
+    const char *process = getprogname();
+    int poster = process && !strcmp(process, "PosterBoard");
+    if (poster && !hosts_only) return;
+    if (hosts_only && !poster && (!process || strcmp(process, "SpringBoard"))) return;
     if (full) {
         fp = fopen("/private/var/tmp/layers-dump.txt", "w");
         if (!fp) fp = fopen("/tmp/layers-dump.txt", "w");
@@ -587,6 +590,10 @@ dump_ex(const char *filter, int below_limit, int full)
         ? ((id (*)(id, SEL, BOOL, BOOL))objc_msgSend)((id)window_class, all, YES, NO) : nil;
     unsigned long count = windows ? ((unsigned long (*)(id, SEL))objc_msgSend)(windows,
         sel_registerName("count")) : 0;
+    if (poster) {
+        describe_poster_windows(windows, count);
+        return;
+    }
     lines = 0;
     unsigned max_lines = line_limit(full, hosts_only);
     if (hosts_only) out("sb26 hosts begin\n");
@@ -630,6 +637,13 @@ dump_from_query_file(void)
     int failed = ferror(fp);
     fclose(fp);
     if (failed || n == sizeof(buf) || memchr(buf, 0, n) || strspn(buf, " \t\r\n\v\f") == n) return;
+    if (getprogname() && !strcmp(getprogname(), "PosterBoard")) {
+        /* Only the exact anonymous query is meaningful in the remote process. */
+        while (n && strchr(" \t\r\n", buf[n - 1])) buf[--n] = 0;
+        if (!strcmp(buf, "filter=_UISceneLayerHostContainerView below=0 full=0"))
+            dump_ex(host_view_class, 0, 0);
+        return;
+    }
     char *rest = NULL;
     for (char *tok = strtok_r(buf, " \t\r\n", &rest); tok != NULL; tok = strtok_r(NULL, " \t\r\n", &rest)) {
         if (strncmp(tok, "filter=", 7) == 0) {
@@ -1079,6 +1093,18 @@ install_idle_log(void)
         idle_propose_original != NULL, idle_disable_original != NULL);
 }
 
+static void
+register_layer_query(void)
+{
+    int token;
+    notify_register_dispatch("com.annibale.layers.query", &token, dispatch_get_main_queue(), ^(int t) {
+        static dispatch_once_t once;
+        (void)t;
+        dispatch_once_f(&once, NULL, resolve);
+        dump_from_query_file();
+    });
+}
+
 void
 sb26_install_layer_dump(void)
 {
@@ -1104,12 +1130,7 @@ sb26_install_layer_dump(void)
         dispatch_once_f(&once, NULL, resolve);
         dump(NULL, 1);
     });
-    notify_register_dispatch("com.annibale.layers.query", &token, dispatch_get_main_queue(), ^(int t) {
-        static dispatch_once_t once;
-        (void)t;
-        dispatch_once_f(&once, NULL, resolve);
-        dump_from_query_file();
-    });
+    register_layer_query();
     notify_register_dispatch("com.annibale.battery.nofx", &token, dispatch_get_main_queue(), ^(int t) {
         (void)t;
         clear_battery_filters();
@@ -1125,6 +1146,10 @@ __attribute__((constructor)) static void
 install_poster_dump(void)
 {
     const char *prog = getprogname();
+    if (prog && !strcmp(prog, "PosterBoard")) {
+        register_layer_query();
+        return;
+    }
     if (!prog || (strcmp(prog, "MercuryPosterExtension") &&
         strcmp(prog, "WidgetRenderer_Default") &&
         strcmp(prog, "SharingUIService") &&

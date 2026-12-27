@@ -9,14 +9,15 @@
  *   - com.annibale.fp.hud     (from biometrickitd): 0=hidden, 1=ready, 2=pressed
  *   - com.annibale.fod.style  (from annibale-settingsd): packed 64-bit style/scale/opacity/color
  *
- * Supports 4 visual styles matching annibale_fod_render.h:
+ * Visual styles matching annibale_fod_render.h:
  *   0: Classic Fingerprint Glyph (concentric ridges + ultrasonic wave ring)
  *   1: Minimal Ring / Liquid Glass (frosted glass ring + specular rim)
  *   2: Soft Halo Dot (luminous center core + feathered dual halo)
  *   3: Hidden / Off (visual layers hidden; kern.annibale.fp_lock_target remains active)
+ *   4: Liquid Glass (translucent lens with directional highlights)
  */
 
-#include "annibale_settings_core.h"
+#include "annibale_fod_render.h"
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
@@ -60,6 +61,10 @@ static void *(*cg_path_mutable)(void);
 static void  (*cg_path_move)(void *, const void *, double, double);
 static void  (*cg_path_line)(void *, const void *, double, double);
 static void  (*cg_path_add_ellipse)(void *, const void *, struct fod_rect);
+static __typeof__(CGColorSpaceCreateDeviceRGB) *cg_device_rgb;
+static __typeof__(CGBitmapContextCreate) *cg_bitmap_create;
+static __typeof__(CGBitmapContextGetData) *cg_bitmap_data;
+static __typeof__(CGBitmapContextCreateImage) *cg_bitmap_image;
 
 static id fod_root;
 static id fod_wave;
@@ -169,6 +174,10 @@ fod_resolve_cg(void)
 	*(void **)&cg_path_move        = dlsym(cg, "CGPathMoveToPoint");
 	*(void **)&cg_path_line        = dlsym(cg, "CGPathAddLineToPoint");
 	*(void **)&cg_path_add_ellipse = dlsym(cg, "CGPathAddEllipseInRect");
+	*(void **)&cg_device_rgb       = dlsym(cg, "CGColorSpaceCreateDeviceRGB");
+	*(void **)&cg_bitmap_create    = dlsym(cg, "CGBitmapContextCreate");
+	*(void **)&cg_bitmap_data      = dlsym(cg, "CGBitmapContextGetData");
+	*(void **)&cg_bitmap_image     = dlsym(cg, "CGBitmapContextCreateImage");
 	return cg_color_srgb && cg_path_ellipse && cg_path_mutable &&
 	    cg_path_move && cg_path_line && cg_path_add_ellipse;
 }
@@ -326,6 +335,27 @@ fod_ensure_layers(void)
 	return true;
 }
 
+/* The display library uses the host's already loaded CoreGraphics framework. */
+static CGImageRef
+fod_create_liquid_glass(uint32_t preset, bool pressed)
+{
+	if (!cg_device_rgb || !cg_bitmap_create || !cg_bitmap_data || !cg_bitmap_image) return NULL;
+	CGColorSpaceRef rgb = cg_device_rgb();
+	if (!rgb) return NULL;
+	CGContextRef ctx = cg_bitmap_create(NULL, ANN_FOD_GLASS_PX, ANN_FOD_GLASS_PX, 8,
+	    ANN_FOD_GLASS_PX * 4, rgb, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+	CFRelease(rgb);
+	if (!ctx) return NULL;
+	uint8_t *rgba = cg_bitmap_data(ctx);
+	CGImageRef image = NULL;
+	if (rgba) {
+		ann_fod_draw_liquid_glass(rgba, preset, pressed);
+		image = cg_bitmap_image(ctx);
+	}
+	CFRelease(ctx);
+	return image;
+}
+
 static void
 fod_configure_geometry_for_style(uint32_t style)
 {
@@ -348,8 +378,13 @@ fod_configure_geometry_for_style(uint32_t style)
 		wave_path = fod_build_disc_path(26.0);
 		halo_path = fod_build_disc_path(18.0);
 		detail_path = fod_build_disc_path(7.5);
+	} else if (style == ANN_FOD_STYLE_LIQUID_GLASS) {
+		wave_path = fod_build_disc_path(28.0);
 	}
 
+	if (fod_built_style == ANN_FOD_STYLE_LIQUID_GLASS) {
+		((void (*)(id, SEL, CGImageRef))objc_msgSend)(fod_root, sel_registerName("setContents:"), NULL);
+	}
 	((void (*)(id, SEL, void *))objc_msgSend)(fod_wave, sel_registerName("setPath:"), wave_path);
 	((void (*)(id, SEL, void *))objc_msgSend)(fod_halo, sel_registerName("setPath:"), halo_path);
 	((void (*)(id, SEL, void *))objc_msgSend)(fod_detail, sel_registerName("setPath:"), detail_path);
@@ -370,9 +405,10 @@ fod_start_wave_anim(uint32_t style, bool pressed)
 	if (style == ANN_FOD_STYLE_HIDDEN) {
 		return;
 	}
-	double dur = pressed ? 0.65 : (style == ANN_FOD_STYLE_MINIMAL_RING ? 2.2 : 1.85);
+	bool glass = style == ANN_FOD_STYLE_MINIMAL_RING || style == ANN_FOD_STYLE_LIQUID_GLASS;
+	double dur = pressed ? 0.65 : (glass ? 2.2 : 1.85);
 	double from_scale = (style == ANN_FOD_STYLE_SOFT_HALO) ? 0.86 : 0.96;
-	double to_scale = pressed ? 1.50 : (style == ANN_FOD_STYLE_MINIMAL_RING ? 1.12 : 1.18);
+	double to_scale = pressed ? 1.50 : (glass ? 1.12 : 1.18);
 	double from_alpha = pressed ? 0.90 : (style == ANN_FOD_STYLE_SOFT_HALO ? 0.45 : 0.55);
 
 	id scale = ((id (*)(id, SEL, id))objc_msgSend)((id)bcls,
@@ -448,6 +484,7 @@ fod_apply_state_internal(uint32_t state, bool force_style)
 	struct fod_palette pal = fod_palette_for(fod_cfg.color_preset);
 	struct fod_rgba base = pressed ? pal.highlight : pal.accent;
 
+	bool style_changed = fod_built_style != fod_cfg.style;
 	fod_configure_geometry_for_style(fod_cfg.style);
 	((void (*)(id, SEL, id, id))objc_msgSend)(fod_root, sel_registerName("setValue:forKeyPath:"),
 	    fod_nsnum_d((double)fod_cfg.scale_pct / 100.0), fod_nsstr("transform.scale"));
@@ -499,6 +536,16 @@ fod_apply_state_internal(uint32_t state, bool force_style)
 		if (rim_stroke) CFRelease(rim_stroke);
 		if (wave_stroke) CFRelease(wave_stroke);
 		if (inner_stroke) CFRelease(inner_stroke);
+	} else if (fod_cfg.style == ANN_FOD_STYLE_LIQUID_GLASS) {
+		if (style_changed || force_style || fod_cur_state != state) {
+			CGImageRef image = fod_create_liquid_glass(fod_cfg.color_preset, pressed);
+			((void (*)(id, SEL, CGImageRef))objc_msgSend)(fod_root, sel_registerName("setContents:"), image);
+			if (image) CFRelease(image);
+		}
+		void *wave_stroke = cg_color_srgb(1.0, 1.0, 1.0, pressed ? 0.48 : 0.22);
+		((void (*)(id, SEL, void *))objc_msgSend)(fod_wave, sel_registerName("setStrokeColor:"), wave_stroke);
+		((void (*)(id, SEL, double))objc_msgSend)(fod_wave, sel_registerName("setLineWidth:"), 0.8);
+		if (wave_stroke) CFRelease(wave_stroke);
 	} else {
 		/* ANN_FOD_STYLE_SOFT_HALO */
 		void *mid_fill    = cg_color_srgb(base.r, base.g, base.b, pressed ? 0.34 : 0.20);

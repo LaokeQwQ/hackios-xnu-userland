@@ -1,13 +1,13 @@
 /*
  * annibale_fod_render.h - Shared CoreGraphics / CoreAnimation visual style geometry
- * and palette helpers for the 4 Touch ID under-display indicator styles:
+ * and palette helpers for the under-display indicator styles:
  *   0: Classic Fingerprint Glyph (K90 ultrasonic wave ring + 7 concentric ridges)
  *   1: Minimal Ring / Liquid Glass (iOS 26 specular frosted glass ring + inner hairline)
  *   2: Soft Halo Dot (ambient core dot + dual feathered radial halo rings)
  *   3: Hidden / Off (visual layers hidden; biometric sensor target remains active)
+ *   4: Liquid Glass (translucent lens with directional highlights)
  *
- * Designed to be shared directly by AnnibaleControl.app's interactive preview and
- * SpringBoard's inject_sb26_fod.c (Phase 2).
+ * The control app and the lock-screen indicator share the lens pixels.
  */
 #ifndef ANNIBALE_FOD_RENDER_H
 #define ANNIBALE_FOD_RENDER_H
@@ -18,6 +18,7 @@
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 
 #define ANN_FOD_BASE_BOX_PT     88.0
 #define ANN_FOD_BASE_CENTER_PT  44.0
@@ -136,6 +137,83 @@ ann_fod_create_disc_path(double radius)
 	return CGPathCreateWithEllipseInRect(CGRectMake(c - radius, c - radius, radius * 2.0, radius * 2.0), NULL);
 }
 
+#define ANN_FOD_GLASS_PX 264
+
+static inline float
+ann_fod_glass_band(float distance, float width)
+{
+	float u = distance / width;
+	float weight = fmaxf(0.0f, 1.0f - u * u);
+	return weight * weight;
+}
+
+/* Top-down premultiplied RGBA. Shade the rim in points so the preview and the
+ * lock screen share the same optical center and highlight widths. */
+static inline void
+ann_fod_draw_liquid_glass(uint8_t *rgba, uint32_t preset, bool pressed)
+{
+	const struct ann_fod_palette pal = ann_fod_palette_for(preset);
+	const float tint[3] = { (float)pal.accent.r, (float)pal.accent.g, (float)pal.accent.b };
+	const float depth[3] = { (float)pal.shadow.r, (float)pal.shadow.g, (float)pal.shadow.b };
+	const float radius = 28.0f;
+	memset(rgba, 0, ANN_FOD_GLASS_PX * ANN_FOD_GLASS_PX * 4);
+	for (int y = 0; y < ANN_FOD_GLASS_PX; y++) {
+		float dy = (y + 0.5f) / 3.0f - ANN_FOD_BASE_CENTER_PT;
+		for (int x = 0; x < ANN_FOD_GLASS_PX; x++) {
+			float dx = (x + 0.5f) / 3.0f - ANN_FOD_BASE_CENTER_PT;
+			float r2 = dx * dx + dy * dy;
+			if (r2 > 35.0f * 35.0f) continue;
+			float edge = radius - sqrtf(r2);
+			float inside = fminf(1.0f, fmaxf(0.0f, 0.5f + 3.0f * edge));
+			float light = (-0.6f * dx - 0.8f * dy) / radius;
+			float key = fmaxf(0.0f, light);
+			float bounce = fmaxf(0.0f, (0.32f * dx + 0.94f * dy) / radius);
+			float shine = key * key * key * key;
+			float glint = bounce * bounce * bounce * bounce;
+
+			float shade = 0.14f * ann_fod_glass_band(edge + 0.7f - 1.6f * light, 4.7f)
+			            + (0.28f + 0.17f * shine) * ann_fod_glass_band(edge + 0.13f, 0.66f);
+			float body = inside * ((pressed ? 0.080f : 0.028f) + 0.09f * key * key
+			           + (pressed ? 0.49f : 0.29f) * ann_fod_glass_band(edge - 1.2f, 2.0f + 3.5f * glint));
+			float dark = inside * (0.13f + 0.45f * shine) * ann_fod_glass_band(edge - 2.0f, 2.8f);
+			float rim = (0.22f + 0.94f * shine + 0.62f * glint)
+			          * ann_fod_glass_band(edge - 0.43f - 0.24f * shine, 0.43f + 0.88f * shine);
+			float inner = (0.045f + 0.95f * glint) * ann_fod_glass_band(edge - 1.2f - 2.7f * glint, 0.57f + 0.95f * glint);
+			float arc = (-0.25f * dx - dy - 0.017f * dx * dx) / radius;
+			float gleam = inside * key * key * ann_fod_glass_band(edge - 3.1f, 1.0f) * 0.36f;
+			gleam += inside * (pressed ? 0.16f : 0.085f) * ann_fod_glass_band(arc - 0.72f, 0.57f);
+			/* The reflected highlight shifts toward the center under pressure. */
+			float caustic = ann_fod_glass_band(dx - (pressed ? 2.0f : 8.0f), 8.0f);
+			gleam += inside * caustic * glint * ann_fod_glass_band(edge - 4.7f + 0.03f * dx, 2.5f) * 0.65f;
+			gleam += inside * shine * shine * ann_fod_glass_band(edge - 1.4f, 1.5f) * 0.38f;
+			float white = fminf(1.0f, (rim + inner + gleam) * (pressed ? 1.24f : 1.0f));
+			float color = (1.0f - white) * (1.0f - dark) * body;
+			float shadow = (1.0f - white) * (dark + (1.0f - dark) * (1.0f - body) * shade);
+			uint8_t *p = rgba + 4 * (y * ANN_FOD_GLASS_PX + x);
+			for (int i = 0; i < 3; i++) {
+				float component = white + tint[i] * color + depth[i] * 0.16f * shadow;
+				p[i] = (uint8_t)(component * 255.0f + 0.5f);
+			}
+			p[3] = (uint8_t)((white + color + shadow) * 255.0f + 0.5f);
+		}
+	}
+}
+
+static inline CGImageRef
+ann_fod_create_liquid_glass(uint32_t preset, bool pressed)
+{
+	CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+	if (!space) return NULL;
+	CGContextRef context = CGBitmapContextCreate(NULL, ANN_FOD_GLASS_PX, ANN_FOD_GLASS_PX,
+	    8, ANN_FOD_GLASS_PX * 4, space, kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast);
+	CGColorSpaceRelease(space);
+	if (!context) return NULL;
+	ann_fod_draw_liquid_glass((uint8_t *)CGBitmapContextGetData(context), preset, pressed);
+	CGImageRef image = CGBitmapContextCreateImage(context);
+	CGContextRelease(context);
+	return image;
+}
+
 static inline const char *
 ann_fod_style_title(uint32_t style)
 {
@@ -145,6 +223,7 @@ ann_fod_style_title(uint32_t style)
 	case ANN_FOD_STYLE_MINIMAL_RING: return "极简液态玻璃环";
 	case ANN_FOD_STYLE_SOFT_HALO:    return "柔光定位点";
 	case ANN_FOD_STYLE_HIDDEN:       return "隐藏图标";
+	case ANN_FOD_STYLE_LIQUID_GLASS: return "液态玻璃";
 	}
 }
 
@@ -157,6 +236,7 @@ ann_fod_style_subtitle(uint32_t style)
 	case ANN_FOD_STYLE_MINIMAL_RING: return "通透磨砂光环配细微高光描边";
 	case ANN_FOD_STYLE_SOFT_HALO:    return "柔和中心光点与双层羽化外晕";
 	case ANN_FOD_STYLE_HIDDEN:       return "不显示界面图标，指纹解锁仍保持可用";
+	case ANN_FOD_STYLE_LIQUID_GLASS: return "通透中心与细薄亮边，按压时高光增强";
 	}
 }
 

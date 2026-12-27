@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Host ASan+UBSan & real iPhoneOS arm64e regression tests for SpringBoard's
-4-style Touch ID indicator (userland/src/inject/inject_sb26_fod.c).
+Touch ID indicator (userland/src/inject/inject_sb26_fod.c).
 
 Verifies:
-  1. Style unpacking matches ann_fod_pack() across all 4 styles, 5 colors, scale/opacity.
-  2. Switching between Classic (0), Minimal Ring (1), Soft Halo (2), and Hidden (3)
-     updates geometry, scale, opacity, and visibility cleanly without leaks or crashes.
+  1. Style unpacking matches ann_fod_pack() across all styles and colors.
+  2. Liquid Glass (4) matches the preview and clears its bitmap on return to a vector style.
   3. Hidden style (3) hides fod_root AND removes animations while STILL keeping
      fod_cur_state active and publishing kern.annibale.fp_lock_target = 1 on lock screen
      (and 0 behind passcode keypad or when hud state == 0).
@@ -57,6 +56,9 @@ static int g_wave_remove_count = 0;
 @property (nonatomic, strong) NSMutableArray *subs;
 @property (nonatomic, assign) double lastScale;
 @property (nonatomic, assign) double lineWidth;
+@property (nonatomic, strong) id contents;
+@property (nonatomic, assign) BOOL hasPath;
+@property (nonatomic, assign) double strokeAlpha;
 @property (nonatomic, assign) int anims;
 - (void)addSublayer:(MockLayer *)l;
 - (void)removeFromSuperlayer;
@@ -91,9 +93,9 @@ static int g_wave_remove_count = 0;
 }
 - (void)removeAllAnimations { _anims = 0; g_wave_remove_count++; }
 - (void)addAnimation:(id)anim forKey:(NSString *)key { (void)anim; (void)key; _anims++; g_wave_anim_count++; }
-- (void)setPath:(void *)p { (void)p; }
+- (void)setPath:(void *)p { _hasPath = p != NULL; }
 - (void)setFillColor:(void *)c { (void)c; }
-- (void)setStrokeColor:(void *)c { (void)c; }
+- (void)setStrokeColor:(void *)c { _strokeAlpha = c ? CGColorGetAlpha(c) : 0; }
 - (void)setLineCap:(id)v { (void)v; }
 - (void)setLineJoin:(id)v { (void)v; }
 - (void)setShadowColor:(void *)c { (void)c; }
@@ -180,8 +182,7 @@ static Class mock_objc_getClass(const char *name) {
     return objc_getClass(name);
 }
 static void *mock_cg_color(double r, double g, double b, double a) {
-    (void)r; (void)g; (void)b; (void)a;
-    return (void *)CFRetain(CFSTR("col"));
+    return CGColorCreateSRGB(r, g, b, a);
 }
 static void *mock_cg_path_ellipse(struct { struct { double x, y; } o; struct { double w, h; } s; } r, const void *m) {
     (void)r; (void)m;
@@ -196,6 +197,10 @@ static void mock_cg_path_add_ell(void *p, const void *m, struct { struct { doubl
 static void *mock_dlopen(const char *p, int m) { (void)p; (void)m; return (void *)0x1; }
 static void *mock_dlsym(void *h, const char *s) {
     (void)h;
+    if (strcmp(s, "CGColorSpaceCreateDeviceRGB") == 0) return (void *)CGColorSpaceCreateDeviceRGB;
+    if (strcmp(s, "CGBitmapContextCreate") == 0) return (void *)CGBitmapContextCreate;
+    if (strcmp(s, "CGBitmapContextGetData") == 0) return (void *)CGBitmapContextGetData;
+    if (strcmp(s, "CGBitmapContextCreateImage") == 0) return (void *)CGBitmapContextCreateImage;
     if (strcmp(s, "CGColorCreateSRGB") == 0) return (void *)mock_cg_color;
     if (strcmp(s, "CGPathCreateWithEllipseInRect") == 0) return (void *)mock_cg_path_ellipse;
     if (strcmp(s, "CGPathCreateMutable") == 0) return (void *)mock_cg_path_mutable;
@@ -212,6 +217,72 @@ static void *mock_dlsym(void *h, const char *s) {
 #define dlsym mock_dlsym
 
 #include "inject_sb26_fod.c"
+
+enum { SIDE = 88 * 3, PIXELS = SIDE * SIDE };
+struct pixel { uint8_t r, g, b, a; };
+
+static NSData *glass_pixels(CGImageRef image) {
+    assert(image && CGImageGetWidth(image) == SIDE && CGImageGetHeight(image) == SIDE);
+    assert(CGImageGetBytesPerRow(image) == SIDE * 4 && CGImageGetBitsPerComponent(image) == 8);
+    assert(CGImageGetAlphaInfo(image) == kCGImageAlphaPremultipliedLast);
+    NSData *rgba = CFBridgingRelease(CGDataProviderCopyData(CGImageGetDataProvider(image)));
+    assert(rgba.length == PIXELS * sizeof(struct pixel));
+    return rgba;
+}
+
+static void check_glass_contrast(NSData *rgba) {
+    const struct pixel *pixels = rgba.bytes;
+    assert(pixels[(SIDE / 2) * SIDE + SIDE / 2].a < 32);
+    unsigned on_dark = 0, on_light = 0, asymmetric = 0;
+    for (int i = 0; i < PIXELS; i++) {
+        struct pixel p = pixels[i], opposite = pixels[PIXELS - 1 - i];
+        assert(p.r <= p.a && p.g <= p.a && p.b <= p.a);
+        if (i % SIDE == 0 || i % SIDE == SIDE - 1 || i < SIDE || i >= PIXELS - SIDE) assert(p.a == 0);
+        /* Premultiplied luminance differs from black by Y and from white by alpha - Y. */
+        int y = (p.r + 2 * p.g + p.b) / 4;
+        on_dark += y >= 48;
+        on_light += p.a - y >= 32;
+        asymmetric += abs(y - (opposite.r + 2 * opposite.g + opposite.b) / 4) >= 32;
+    }
+    assert(on_dark > SIDE && on_light > SIDE && asymmetric > SIDE);
+}
+
+static void check_liquid_glass(void) {
+    assert(!strcmp(ann_fod_style_title(ANN_FOD_STYLE_LIQUID_GLASS), "液态玻璃"));
+    assert(strcmp(ann_fod_style_title(ANN_FOD_STYLE_LIQUID_GLASS), ann_fod_style_title(ANN_FOD_STYLE_MINIMAL_RING)));
+    MockLayer *root = fod_root, *wave = fod_wave, *halo = fod_halo, *detail = fod_detail;
+    assert(!root.contents && halo.hasPath && detail.hasPath);
+    NSData *images[2][ANN_FOD_COLOR_COUNT];
+    for (uint32_t preset = 0; preset < ANN_FOD_COLOR_COUNT; preset++) {
+        struct ann_fod_config cfg = { ANN_FOD_STYLE_LIQUID_GLASS, 120, 80, preset };
+        g_notify_style_state = ann_fod_pack(&cfg);
+        fod_sync_style_from_notify();
+        for (int pressed = 0; pressed <= 1; pressed++) {
+            fod_apply_state_internal(pressed ? 2 : 1, false);
+            assert(fod_built_style == ANN_FOD_STYLE_LIQUID_GLASS && !root.hidden);
+            assert(fabs(root.lastScale - 1.2) < 0.01 && fabs(root.opacity - 0.8) < 0.01);
+            assert(wave.hasPath && !halo.hasPath && !detail.hasPath);
+            assert(fabs(wave.lineWidth - 0.8) < 0.01 && fabs(wave.strokeAlpha - (pressed ? 0.48 : 0.22)) < 0.01);
+            NSData *pixels = glass_pixels((__bridge CGImageRef)root.contents);
+            id frame = root.contents;
+            fod_apply_state_internal(pressed ? 2 : 1, false);
+            assert(root.contents == frame);
+            CGImageRef preview = ann_fod_create_liquid_glass(preset, pressed);
+            assert([pixels isEqualToData:glass_pixels(preview)]);
+            CGImageRelease(preview);
+            check_glass_contrast(pixels);
+            for (uint32_t other = 0; other < preset; other++) {
+                assert(![pixels isEqualToData:images[pressed][other]]);
+            }
+            if (pressed) assert(![pixels isEqualToData:images[0][preset]]);
+            images[pressed][preset] = pixels;
+        }
+    }
+    g_notify_style_state = ann_fod_pack(NULL);
+    fod_sync_style_from_notify();
+    assert(fod_built_style == ANN_FOD_STYLE_MINIMAL_RING && !root.contents);
+    assert(halo.hasPath && detail.hasPath);
+}
 
 int main(void) {
     @autoreleasepool {
@@ -250,6 +321,8 @@ int main(void) {
         assert(fabs(g_last_root_scale - 1.20) < 0.01);
         assert(fabsf(g_last_root_opacity - 0.80f) < 0.01f);
         assert(g_fp_target_val == 1);
+
+        check_liquid_glass();
 
         /* 3. Switch live to Soft Halo (2) + Pressed state (2) */
         cfg.style = ANN_FOD_STYLE_SOFT_HALO;
@@ -292,7 +365,7 @@ int main(void) {
         fod_sync_from_notify();
         assert(g_fp_target_val == 0);
     }
-    puts("  [PASS] SpringBoard FOD 4-style switch & Hidden fp_lock_target contract");
+    puts("  [PASS] SpringBoard FOD style switching and visibility");
     return 0;
 }
 '''
@@ -323,13 +396,13 @@ def main() -> None:
             ["clang", "-O1", "-g", "-fobjc-arc", "-Wall", "-Wextra",
              "-fsanitize=address,undefined",
              f"-I{INJECT}", f"-I{APPS}",
-             "-framework", "Foundation",
+             "-framework", "Foundation", "-framework", "CoreGraphics",
              str(APPS / "annibale_settings_core.c"), str(mfile), "-o", str(binary)],
             check=True,
         )
         subprocess.run([str(binary)], check=True)
     verify_arm64e_syntax()
-    print("PASS: all SpringBoard FOD 4-style & MESCAL flag tests passed")
+    print("PASS: SpringBoard FOD styles")
 
 
 if __name__ == "__main__":

@@ -157,7 +157,7 @@ graft_tree(const char *from, const char *to, int top, int *made, int *linked)
  * The length, or -1 if there is no such file.
  */
 static ssize_t
-read_whole(const char *path, char *buf, size_t size)
+read_config(const char *path, char *buf, size_t size, int *read_error)
 {
 	int fd = open(path, O_RDONLY, 0);
 	size_t got = 0;
@@ -170,6 +170,9 @@ read_whole(const char *path, char *buf, size_t size)
 	while (got < size - 1 && (n = read(fd, buf + got, size - 1 - got)) > 0) {
 		got += (size_t)n;
 	}
+	if (got < size - 1 && n < 0 && read_error) {
+		*read_error = errno;
+	}
 	/* one byte left to read means the buffer ended, not the file */
 	if (got == size - 1 && read(fd, &over, 1) > 0) {
 		printf("init: %s does not fit in %zu bytes: the rest of it is not used\n", path, size - 1);
@@ -177,6 +180,12 @@ read_whole(const char *path, char *buf, size_t size)
 	close(fd);
 	buf[got] = 0;
 	return (ssize_t)got;
+}
+
+static ssize_t
+read_whole(const char *path, char *buf, size_t size)
+{
+	return read_config(path, buf, size, NULL);
 }
 
 /*
@@ -194,12 +203,24 @@ var_is_apfs(void)
 	int fd, is = 0;
 
 	if (sysctlbyname("kern.annibale.darwin_var_bytes", &var_bytes, &len, NULL, 0) != 0 || var_bytes == 0) {
-		return boot_arg("root_apfs") != NULL ? -1 : 0;
+		if (boot_arg("root_apfs") == NULL) {
+			return 0;
+		}
+		BOOT_FAILURES("init.data.unavailable", 1);
+		return -1;
 	}
 	fd = open("/dev/rdisk1s2", O_RDONLY, 0);
 	if (fd >= 0) {
-		is = pread(fd, blk, sizeof(blk), 0) == (ssize_t)sizeof(blk) && memcmp(blk + 32, "NXSB", 4) == 0;
+		ssize_t n = pread(fd, blk, sizeof(blk), 0);
+		is = n == (ssize_t)sizeof(blk) && memcmp(blk + 32, "NXSB", 4) == 0;
+		if (n < 0) {
+			BOOT_ERRNO("init.data.read", errno);
+		} else if (!is) {
+			BOOT_FAILURES("init.data.header", 1);
+		}
 		close(fd);
+	} else {
+		BOOT_ERRNO("init.data.open", errno);
 	}
 	return is ? 1 : -1;
 }
@@ -300,11 +321,13 @@ mount_writable(void)
 		if (ok) {
 			printf("  mounted the APFS data volume on /private/var (/dev/disk1s2)\n");
 		} else {
+			BOOT_ERRNO("init.data.apfs", errno);
 			printf("  mount of the APFS data volume (/dev/disk1s2): %s\n", strerror(errno));
 		}
 	} else if (kind == 0) {
 		ok = mount("ramfs", "/private/var", 0, NULL) == 0;
 		if (!ok) {
+			BOOT_ERRNO("init.data.ramfs", errno);
 			printf("  mount: %s\n", strerror(errno));
 		}
 	} else {
@@ -374,7 +397,9 @@ mount_writable(void)
 		}
 	}
 	printf("  %d directories, %d files\n", made, files);
-	check(ok && made > 50, "create the directories of the data volume");
+	int prepared = ok && made > 50;
+	check(prepared, "create the directories of the data volume");
+	BOOT_FAILURES("init.data.prepare", !prepared);
 	/* Clear cached camera source backings so mounted V57 changes take effect on every boot. */
 	(void)unlink("/private/var/mobile/Library/Preferences/com.apple.cameracapture.volatile.plist");
 	(void)unlink("/private/var/root/Library/Preferences/com.apple.cameracapture.volatile.plist");
@@ -635,13 +660,20 @@ mount_cryptex(const char *name, const char *container, const char *flashdev)
 		}
 		strcpy(spec, join(flashdev, container, ""));
 		if (attach_cryptex(at, spec, &how) != 0) {
+			int attach_error = errno;
+
 			if (lstat(join("/System/Cryptexes/", name, ""), &st) == 0 &&
 			    (st.st_mode & S_IFMT) == S_IFDIR) {
 				strcpy(what, join("the ", name, " cryptex is in /System/Cryptexes"));
 				check(1, what);
 				return;
 			}
-			printf("  the %s cryptex from %s: %s\n", name, spec, strerror(errno));
+			if (strcmp(name, "OS") == 0) {
+				BOOT_ERRNO("init.flash.cryptex.os", attach_error);
+			} else {
+				BOOT_ERRNO("init.flash.cryptex.app", attach_error);
+			}
+			printf("  the %s cryptex from %s: %s\n", name, spec, strerror(attach_error));
 			strcpy(what, join("the ", name, " cryptex: in neither md0 nor the flash"));
 			check(0, what);
 			return;
@@ -664,11 +696,13 @@ flash_root(const char *dev)
 	off_t pos = 0;
 	ssize_t n;
 	int fd, ok, apps = 0, bound = 0, before = failures;
+	int checked;
 
 	printf("\n-- the iOS root volume on /dev/%s as the root --\n", dev);
 	strcpy(devpath, join("/dev/", dev, ""));
 	ok = mount("apfs", "/flash", MNT_RDONLY, devpath) == 0;
 	if (!ok) {
+		BOOT_ERRNO("init.flash.mount", errno);
 		printf("  mount %s: %s\n", devpath, strerror(errno));
 	}
 	check(ok, "mount the iOS volume read only");
@@ -677,6 +711,8 @@ flash_root(const char *dev)
 	}
 	check(mount_dir("/flash/annibale"), "prepare /annibale");
 	check(mount_dir("/flash/private/preboot"), "prepare /private/preboot");
+	BOOT_FAILURES("init.flash.prepare", failures - before);
+	checked = failures;
 	static const struct { const char *from, *to; } mounts[] = {
 		{ "/LaunchDaemons", "/flash/System/Library/LaunchDaemons" },
 		{ "/empty", "/flash/System/Library/NanoLaunchDaemons" },
@@ -686,6 +722,8 @@ flash_root(const char *dev)
 	for (unsigned i = 0; i < sizeof(mounts) / sizeof(mounts[0]); i++) {
 		check(mount_dir(mounts[i].to) && bind_dir(in_image(mounts[i].from), mounts[i].to), mounts[i].to);
 	}
+	BOOT_FAILURES("init.flash.jobs", failures - checked);
+	checked = failures;
 	static const struct { const char *from, *to, *what; } bundles[] = {
 		{ "/lib/AnnibaleAudio.driver", "/flash/System/Library/Audio/Plug-Ins/HAL/AnnibaleAudio.driver",
 		  "our audio HAL bundle in /System/Library/Audio/Plug-Ins/HAL" },
@@ -702,9 +740,12 @@ flash_root(const char *dev)
 			    bundles[i].what);
 		}
 	}
+	BOOT_FAILURES("init.flash.bundles", failures - checked);
+	checked = failures;
 	if (stat("/fw", &fw_st) == 0 && lstat("/flash/fw", &fw_st) != 0) {
 		/* the audio DSP's firmware and the speakers' configuration, from the RAM image as in a RAM boot */
 		check(synthetic_dir("/flash/fw") && bind_dir("/fw", "/flash/fw"), "the firmware on /fw (adsp=1, sound=N)");
+		BOOT_FAILURES("init.flash.firmware", failures - checked);
 	}
 	if (stat("/jb-bin", &fw_st) == 0) {
 		/*
@@ -715,11 +756,13 @@ flash_root(const char *dev)
 		 */
 		ok = mount("bindfs", "/flash/bin", MNT_RDONLY | MNT_UNION, (void *)"/jb-bin") == 0;
 		if (!ok) {
+			BOOT_ERRNO("init.flash.bin", errno);
 			printf("  bindfs /jb-bin on /flash/bin, union: %s\n", strerror(errno));
 		}
 		check(ok, "Sileo's programs in /bin, over the volume's own");
 	}
 
+	checked = failures;
 	fd = open("/flash/private/var/staged_system_apps", O_RDONLY | O_DIRECTORY, 0);
 	while (fd >= 0 && (n = getdirentries(fd, buf, sizeof(buf), &pos)) > 0) {
 		for (char *p = buf; p < buf + n;) {
@@ -753,11 +796,13 @@ flash_root(const char *dev)
 		    "the system applications in /Applications");
 	}
 
+	BOOT_FAILURES("init.flash.apps", failures - checked);
 	if (failures != before) {
 		return 0;
 	}
 	ok = sysctlbyname("kern.annibale_switch_root", NULL, NULL, "/flash private/preboot", 22) == 0;
 	if (!ok) {
+		BOOT_ERRNO("init.flash.switch", errno);
 		printf("  switching the root: %s\n", strerror(errno));
 	}
 	check(ok, "the iOS volume is the root, the RAM part of the boot on /private/preboot");
@@ -775,7 +820,9 @@ flash_root(const char *dev)
 	 */
 	mount_cryptex("OS", ",c=1", devpath);
 	mount_cryptex("App", ",c=2", devpath);
+	checked = failures;
 	check(bind_dir("/private/preboot/annibale", "/annibale"), "this image back on /annibale");
+	BOOT_FAILURES("init.flash.rebind", failures - checked);
 	if (failures != before) {
 		return 0;
 	}

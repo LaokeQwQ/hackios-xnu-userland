@@ -8,7 +8,7 @@ Verifies:
   2. Strict validation & bounds enforcement (negative/overflow/unknown keys, zero-or-range).
   3. Dynamic Island geometry invariants (K90 factory default 415,44,376,107,54, cross-field
      clamping inside 1206x500 top zone and < 2 MiB FBD_IOVA_ISLAND, rect format/parse).
-  4. Touch ID FOD 64-bit notifyd pack/unpack across all 4 styles, 5 colors, scale/opacity,
+  4. Touch ID FOD 64-bit notifyd pack/unpack across all styles, colors, scale/opacity,
      and uninitialized 0 -> factory default fallback.
   5. Pure-C Apple XML 1.0 plist serialization & atomic save/load, cross-checked with Python
      stdlib plistlib.loads(), plus corruption/truncation self-heal.
@@ -271,9 +271,18 @@ static void test_island_geometry(void) {
 }
 
 static void test_fod_packing(void) {
+    _Static_assert(ANN_FOD_STYLE_CLASSIC == 0 && ANN_FOD_STYLE_MINIMAL_RING == 1 &&
+                   ANN_FOD_STYLE_SOFT_HALO == 2 && ANN_FOD_STYLE_HIDDEN == 3 &&
+                   ANN_FOD_STYLE_LIQUID_GLASS == 4, "preserve stored FOD style identifiers");
+    const struct ann_setting_desc *style = ann_settings_desc(ANN_SET_FOD_STYLE);
+    assert(style->min_val == 0 && style->max_val == 4 && style->default_val == 1);
+    struct ann_settings_state settings = {0};
+    assert(ann_settings_set_value(&settings, ANN_SET_FOD_STYLE, 4));
+    assert(!ann_settings_set_value(&settings, ANN_SET_FOD_STYLE, 5));
+    assert(settings.values[ANN_SET_FOD_STYLE] == 4);
     struct ann_fod_config out;
     struct ann_fod_config invalid = { ANN_FOD_STYLE_COUNT, 100, 100, ANN_FOD_COLOR_COUNT };
-    uint64_t words[] = { 0, 0xdeadbeef0ULL, 0x0f6464f5ULL, ann_fod_pack(NULL), ann_fod_pack(&invalid) };
+    uint64_t words[] = { 0, 0xdeadbeef0ULL, 0x0f6464f5ULL, 0x01646455ULL, ann_fod_pack(NULL), ann_fod_pack(&invalid) };
     for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
         ann_fod_unpack(words[i], &out);
         assert(out.style == ANN_FOD_STYLE_MINIMAL_RING && out.color_preset == ANN_FOD_COLOR_WHITE);
@@ -597,6 +606,16 @@ static void test_daemon_socket_rpc(const char *tmpdir, const char *sockdir) {
     assert(strstr(resp, "SET fb_island_x=350\n") != NULL);
     assert(strstr(resp, "SET fod_style=0\n") != NULL);
     assert(strstr(resp, "BOOTARGS syssleep=1\nEND\n") != NULL);
+
+    /* Select the new style through the same request used by the preview. */
+    rpc_call(ctx.sock_path, "SET_FOD 4 115 85 2\n", resp, sizeof(resp));
+    assert(strstr(resp, "OK fod=4,115,85,2 ") != NULL);
+    struct ann_settings_state saved;
+    assert(ann_settings_load_plist(ctx.plist_path, &saved) == 0);
+    ann_settings_get_fod(&saved, &unpacked);
+    assert(unpacked.style == ANN_FOD_STYLE_LIQUID_GLASS && unpacked.scale_pct == 115 &&
+           unpacked.opacity_pct == 85 && unpacked.color_preset == ANN_FOD_COLOR_BLUE);
+    assert(mock.last_fod_packed == ann_fod_pack(&unpacked));
 
     mock.fail_notify_rc = EIO;
     assert_reset_rollback(&ctx, &mock, "RESET_GROUP touchid_ui\n", EIO);

@@ -31,6 +31,9 @@ static FILE *query_open(const char *path, const char *mode)
 static Class mock_sdf_class;
 static id test_objc_getClass(const char *name)
 {
+    if (!strcmp(name, "CALayer")) return objc_getClass("PosterTestLayer");
+    if (!strcmp(name, "CALayerHost")) return objc_getClass("TestRemoteLayer");
+    if (!strcmp(name, "_TtC11PosterBoard34LockScreenPosterCollectionViewCell")) return objc_getClass("TestPosterCell");
     if (!strcmp(name, "BSSettings")) return objc_getClass("TestPortalSettings");
     if (mock_sdf_class && !strcmp(name, "CASDFElementLayer")) return (id)mock_sdf_class;
     return objc_getClass(name);
@@ -198,9 +201,11 @@ static char *capture(id view, BOOL sdf)
 - (id)otherSettings { abort(); }
 - (BOOL)isForeground { return YES; }
 @end
-@interface UIScenePresentationContext : NSObject @end
+@interface UIScenePresentationContext : NSObject
+@property BOOL standard;
+@end
 @implementation UIScenePresentationContext
-- (unsigned long long)renderingMode { return 1; }
+- (unsigned long long)renderingMode { return self.standard ? 0 : 1; }
 @end
 
 @interface _UISceneLayerHostContainerView : NSObject {
@@ -223,28 +228,154 @@ static char *capture(id view, BOOL sdf)
 
 @interface TestLayer : NSObject
 @property (assign) id delegate, superlayer;
+@property (assign) id presentationLayer;
 @property (assign) NSArray *sublayers;
-@property BOOL isHidden;
+@property BOOL isHidden, masksToBounds;
+@property double offsetX;
+@property double zPosition, cornerRadius;
 @property float opacity;
 @end
 @implementation TestLayer
 - (struct rect)bounds { return (struct rect){0, 0, 300, 600}; }
+- (struct rect)convertRect:(struct rect)rect toLayer:(id)layer {
+    if (layer != self.superlayer) abort();
+    rect.x += self.offsetX;
+    return rect;
+}
 - (id)contents { abort(); }
 - (id)filters { abort(); }
 - (id)backgroundColor { abort(); }
 @end
 
+@interface TestRemoteLayer : TestLayer
+@property unsigned contextId;
+@end
+@implementation TestRemoteLayer @end
+@interface TestSceneLayer : NSObject
+@property unsigned contextID;
+@end
+@implementation TestSceneLayer @end
+
 static TestLayer *root;
+static NSArray *poster_windows;
 @interface UIWindow : NSObject @end
 @implementation UIWindow
 + (NSArray *)allWindowsIncludingInternalWindows:(BOOL)internal onlyVisibleWindows:(BOOL)visible
 {
     if (!internal || visible) abort();
-    return @[[self new]];
+    return poster_windows ?: @[[self new]];
 }
 - (TestLayer *)layer { return root; }
 - (unsigned)_contextId { context_reads++; return 0; }
 @end
+
+@interface PBFPosterSwitcherSceneDelegate : NSObject @end
+@implementation PBFPosterSwitcherSceneDelegate @end
+@interface PosterTestWindow : NSObject
+@property (assign) id delegate;
+@end
+@implementation PosterTestWindow
+- (id)windowScene { return self; }
+- (id)layer {
+    if (![self.delegate isKindOfClass:[PBFPosterSwitcherSceneDelegate class]]) abort();
+    return root;
+}
+- (unsigned)_contextId { abort(); }
+@end
+@interface UIImageView : NSObject @end
+@implementation UIImageView
+- (id)image { abort(); }
+@end
+@interface _UIPortalView : NSObject @end
+@implementation _UIPortalView @end
+@interface TestPosterCell : NSObject
+@end
+@implementation TestPosterCell
+- (id)lockPosterSnapshotView { abort(); }
+- (id)liveContentView { abort(); }
+- (id)liveFloatingView { abort(); }
+- (id)lockPosterSnapshotImage { abort(); }
+@end
+@interface PosterTestLayer : TestLayer
+@property BOOL solid, backed;
+@end
+@implementation PosterTestLayer
+- (id)layer { return self; }
+- (id)filters { return nil; }
+- (struct rect)convertRect:(struct rect)rect fromLayer:(id)layer {
+    if (layer != root) abort();
+    rect.x -= self.offsetX;
+    return rect;
+}
+- (id)contents { return self.backed ? self : nil; }
+- (id)backgroundColor { return self.solid ? self : nil; }
+- (id)image { abort(); }
+- (NSString *)description { abort(); }
+@end
+
+static size_t mock_color_count(const void *color) { (void)color; return 2; }
+static const double *mock_color_components(const void *color) {
+    static const double values[2] = {0, 1};
+    (void)color;
+    return values;
+}
+
+static void run_poster(const char *scenario)
+{
+    program = "PosterBoard";
+    query_text = "filter=_UISceneLayerHostContainerView below=0 full=0\n";
+    if (!strcmp(scenario, "poster-missing")) query_text = NULL;
+    if (!strcmp(scenario, "poster-full")) query_text = "filter=_UISceneLayerHostContainerView below=0 full=1";
+    if (!strcmp(scenario, "poster-all")) query_text = "filter=all below=0 full=0";
+    PosterTestWindow *window = [PosterTestWindow new], *other = [PosterTestWindow new];
+    window.delegate = [PBFPosterSwitcherSceneDelegate new];
+    other.delegate = [NSObject new];
+    poster_windows = !strcmp(scenario, "poster-other") ? @[other] : @[other, window];
+    color_count = mock_color_count;
+    color_components = mock_color_components;
+    root = [TestLayer new];
+    TestLayer *card = [TestLayer new];
+    PosterTestLayer *snapshot = [PosterTestLayer new], *live = [PosterTestLayer new], *cover = [PosterTestLayer new];
+    root.opacity = card.opacity = snapshot.opacity = live.opacity = cover.opacity = 1;
+    card.superlayer = cover.superlayer = root;
+    snapshot.superlayer = live.superlayer = card;
+    card.sublayers = @[snapshot, live];
+    TestPosterCell *cell = [TestPosterCell new];
+    snapshot.delegate = [UIImageView new];
+    live.delegate = [_UIPortalView new];
+    card.delegate = cell;
+    cover.solid = YES;
+    snapshot.backed = YES;
+    BOOL covered = !strcmp(scenario, "poster-covered");
+    if (covered) {
+        snapshot.backed = NO;
+        live.offsetX = 400;
+    }
+    root.sublayers = covered ? @[card, cover] : @[cover, card];
+    BOOL partial = !strcmp(scenario, "poster-partial");
+    if (partial) {
+        card.offsetX = 215;
+        live.isHidden = YES;
+        cover.superlayer = card;
+        card.sublayers = @[snapshot, live, cover];
+        root.sublayers = @[card];
+    }
+    char *text = capture(nil, NO);
+    if (covered) expect("clipped live layer and later opaque cover", !strcmp(text,
+        "sb26 poster card=1 center=1 images=1 imageVisible=1 imageBacked=0 portals=1 portalVisible=0"
+        " blocked=0 clipped=1 backed=0 centerBacked=0 cover=0\n"
+        "sb26 poster window=1 cards=1 visible=1 cover=1 cut=0\n"));
+    else if (partial) expect("visible at edge, hidden portal and card cover", !strcmp(text,
+        "sb26 poster card=1 center=0 images=1 imageVisible=1 imageBacked=1 portals=1 portalVisible=0"
+        " blocked=1 clipped=0 backed=1 centerBacked=0 cover=1\n"
+        "sb26 poster window=1 cards=1 visible=1 cover=0 cut=0\n"));
+    else if (!strcmp(scenario, "poster-window")) expect("visible card over opaque background", !strcmp(text,
+        "sb26 poster card=1 center=1 images=1 imageVisible=1 imageBacked=1 portals=1 portalVisible=1"
+        " blocked=0 clipped=0 backed=1 centerBacked=1 cover=0\n"
+        "sb26 poster window=1 cards=1 visible=1 cover=0 cut=0\n"));
+    else expect("other windows, missing and non-anonymous requests skipped", !text[0]);
+    free(text);
+}
 
 static void run_query(const char *scenario)
 {
@@ -278,6 +409,48 @@ static void run_query(const char *scenario)
     view->_presentationContext = [UIScenePresentationContext new];
     child.delegate = view;
     root.sublayers = @[child];
+    BOOL remote = !strncmp(scenario, "query-remote-", 13);
+    if (remote) {
+        ((UIScenePresentationContext *)view->_presentationContext).standard = YES;
+        TestRemoteLayer *host = [TestRemoteLayer new];
+        TestSceneLayer *item = [TestSceneLayer new];
+        host.contextId = item.contextID = 987654321;
+        layers_value = @[item];
+        child.sublayers = @[host];
+        host.superlayer = child;
+        host.opacity = 1;
+        TestLayer *shown = [TestLayer new], *window = [TestLayer new];
+        shown.opacity = window.opacity = 1;
+        shown.superlayer = window;
+        host.presentationLayer = shown;
+        root.presentationLayer = window;
+        if (!strncmp(scenario, "query-remote-cover-", 19)) {
+            color_count = mock_color_count;
+            color_components = mock_color_components;
+            PosterTestLayer *leaf = [PosterTestLayer new];
+            leaf.opacity = 1;
+            leaf.solid = YES;
+            leaf.superlayer = root;
+            root.sublayers = @[child, leaf];
+            if (!strcmp(scenario, "query-remote-cover-behind")) root.sublayers = @[leaf, child];
+            if (!strcmp(scenario, "query-remote-cover-alpha")) leaf.opacity = 0.5f;
+            if (!strcmp(scenario, "query-remote-cover-lower")) leaf.zPosition = -1;
+            if (!strcmp(scenario, "query-remote-cover-inset")) leaf.offsetX = 1;
+        }
+        if (!strcmp(scenario, "query-remote-clipped")) {
+            child.masksToBounds = YES;
+            host.offsetX = 301;
+            shown.opacity = 0;
+            item.contextID++;
+        } else if (!strcmp(scenario, "query-remote-missing")) {
+            child.sublayers = nil;
+        } else if (!strcmp(scenario, "query-remote-ambiguous")) {
+            child.sublayers = @[host, [TestRemoteLayer new]];
+        } else if (!strcmp(scenario, "query-remote-zero")) {
+            host.contextId = 0;
+            host.presentationLayer = nil;
+        }
+    }
     if (!strcmp(scenario, "query-missing")) query_text = NULL;
     if (!strcmp(scenario, "query-blank")) query_text = " \n\t\r ";
     if (!strcmp(scenario, "query-read-error")) { query_text = "all"; query_failed = 1; }
@@ -300,7 +473,24 @@ static void run_query(const char *scenario)
         root.sublayers = many;
     }
     char *text = capture(nil, NO);
-    if (!strcmp(scenario, "query-host") || !strcmp(scenario, "query-nested")) {
+    if (remote) {
+        expect("no context numbers", !strstr(text, "98765432"));
+        if (!strncmp(scenario, "query-remote-cover-", 19))
+            expect("later full-window black sibling only", strstr(text, !strcmp(scenario, "query-remote-cover-top") ?
+                   "blackSibling=1" : "blackSibling=0") != NULL);
+        if (!strcmp(scenario, "query-remote-clipped"))
+            expect("different contexts, model clipping, presentation opacity",
+                   strstr(text, "sb26 remote host=1 context=1 expected=1 match=0 area=1 blocked=0 clipped=1 shownArea=1 shownBlocked=1 shownClipped=0") != NULL);
+        else if (!strcmp(scenario, "query-remote-zero"))
+            expect("zero context and unknown presentation", strstr(text, "host=1 context=0 expected=1 match=-1") &&
+                   strstr(text, "shownArea=-1 shownBlocked=-1 shownClipped=-1"));
+        else if (!strcmp(scenario, "query-remote-missing") || !strcmp(scenario, "query-remote-ambiguous"))
+            expect("missing and ambiguous hosts", strstr(text, !strcmp(scenario, "query-remote-missing") ?
+                   "sb26 remote host=0 context=-1" : "sb26 remote host=-1 context=-1") != NULL);
+        else
+            expect("context and geometry match", strstr(text,
+                   "sb26 remote host=1 context=1 expected=1 match=1 area=1 blocked=0 clipped=0 shownArea=1 shownBlocked=0 shownClipped=0") != NULL);
+    } else if (!strcmp(scenario, "query-host") || !strcmp(scenario, "query-nested")) {
         expect("exact filtered output", !strcmp(text, "sb26 hosts begin\n"
             "sb26 host depth=1 switcher=1 scene=1 valid=1 active=0 foreground=1 content=2 layers=3"
             " mode=1 hosted=1 views=0 excluded=-1 presentation=1 area=1 hidden=0 transparent=0 ancestorBlocked=0\n"
@@ -330,6 +520,10 @@ int main(int argc, const char **argv)
     @autoreleasepool {
         if (argc != 2) return 2;
         const char *scenario = argv[1];
+        if (!strncmp(scenario, "poster-", 7)) {
+            run_poster(scenario);
+            return failures ? 1 : 0;
+        }
         BOOL query = !strncmp(scenario, "query-", 6);
         BOOL missing = !strcmp(scenario, "missing-scalars");
         BOOL wrong = !strcmp(scenario, "wrong-scalars") || !strcmp(scenario, "query-unknown");
@@ -459,6 +653,10 @@ class SceneDiagnostics(unittest.TestCase):
                          "wrong-objects", "wrong-arguments", "nil-children", "no-scene",
                          "missing-scene", "wrong-scene", "sdf", "query-host", "query-wallpaper", "query-unknown",
                          "query-nested", "query-different", "query-no-existing",
+                         "query-remote-host", "query-remote-clipped", "query-remote-zero", "query-remote-missing", "query-remote-ambiguous",
+                         "query-remote-cover-top", "query-remote-cover-behind", "query-remote-cover-alpha",
+                         "query-remote-cover-lower", "query-remote-cover-inset",
+                         "poster-window", "poster-covered", "poster-partial", "poster-other", "poster-missing", "poster-full", "poster-all",
                          "query-missing", "query-blank", "query-read-error", "query-remote", "query-cap", "query-other"):
             with self.subTest(scenario=scenario):
                 result = subprocess.run([str(self.binary), scenario], capture_output=True, text=True, timeout=10)

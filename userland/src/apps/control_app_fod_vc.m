@@ -129,10 +129,12 @@
 	if (style == ANN_FOD_STYLE_HIDDEN) {
 		return;
 	}
-	double dur = pressed ? 0.65 : (style == ANN_FOD_STYLE_MINIMAL_RING ? 2.2 : 1.85);
+	BOOL ring = style == ANN_FOD_STYLE_MINIMAL_RING || style == ANN_FOD_STYLE_LIQUID_GLASS;
+	double dur = pressed ? 0.65 : (ring ? 2.2 : 1.85);
 	double fromScale = (style == ANN_FOD_STYLE_SOFT_HALO) ? 0.86 : 0.96;
-	double toScale = pressed ? 1.50 : (style == ANN_FOD_STYLE_MINIMAL_RING ? 1.12 : 1.18);
-	double fromAlpha = pressed ? 0.88 : (style == ANN_FOD_STYLE_SOFT_HALO ? 0.45 : 0.55);
+	double toScale = pressed ? 1.50 : (ring ? 1.12 : 1.18);
+	double fromAlpha = pressed ? (style == ANN_FOD_STYLE_LIQUID_GLASS ? 0.90 : 0.88)
+	                           : (style == ANN_FOD_STYLE_SOFT_HALO ? 0.45 : 0.55);
 
 	CABasicAnimation *scale = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
 	scale.fromValue = @(fromScale);
@@ -164,6 +166,7 @@
 
 	_fodRoot.transform = CATransform3DMakeScale(scale, scale, 1.0);
 	_fodRoot.opacity = opacity;
+	if (_config.style != ANN_FOD_STYLE_LIQUID_GLASS) _fodRoot.contents = nil;
 
 	if (_config.style == ANN_FOD_STYLE_HIDDEN) {
 		_fodRoot.hidden = YES;
@@ -237,6 +240,18 @@
 		CGColorRelease(rimStroke);
 		CGColorRelease(waveStroke);
 		CGColorRelease(innerStroke);
+	} else if (_config.style == ANN_FOD_STYLE_LIQUID_GLASS) {
+		if (restartAnim || !_fodRoot.contents) {
+			CGImageRef image = ann_fod_create_liquid_glass(_config.color_preset, _pressed);
+			_fodRoot.contents = (__bridge_transfer id)image;
+			_haloLayer.path = NULL;
+			_detailLayer.path = NULL;
+			CGPathRef wave = ann_fod_create_disc_path(28.0);
+			_waveLayer.path = wave;
+			_waveLayer.strokeColor = [UIColor colorWithWhite:1.0 alpha:_pressed ? 0.48 : 0.22].CGColor;
+			_waveLayer.lineWidth = 0.8;
+			CGPathRelease(wave);
+		}
 	} else {
 		/* ANN_FOD_STYLE_SOFT_HALO */
 		CGPathRef waveRing = ann_fod_create_disc_path(26.0);
@@ -495,7 +510,7 @@
 		cfg.secondaryText = [NSString stringWithUTF8String:ann_fod_style_subtitle(st)];
 		cfg.secondaryTextProperties.color = UIColor.secondaryLabelColor;
 		static NSString *const symbols[ANN_FOD_STYLE_COUNT] = {
-			@"touchid", @"circle.circle", @"smallcircle.filled.circle", @"eye.slash"
+			@"touchid", @"circle.circle", @"smallcircle.filled.circle", @"eye.slash", @"drop"
 		};
 		cfg.image = [UIImage systemImageNamed:symbols[st]];
 		cfg.imageProperties.tintColor = UIColor.systemBlueColor;
