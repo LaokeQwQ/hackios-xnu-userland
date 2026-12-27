@@ -500,9 +500,17 @@ PY
 import plistlib, sys
 p = sys.argv[1]
 doc = plistlib.loads(open(p, "rb").read())
-ent = doc.get("Version4", {}).get("Daemon", {}).get("Override", {}).get("com.apple.iconservices.iconservicesagent")
-if isinstance(ent, dict) and isinstance(ent.get("InactiveHardMemoryLimit"), int) and not isinstance(ent.get("InactiveHardMemoryLimit"), bool) and 0 < ent["InactiveHardMemoryLimit"] < 256:
-    ent["InactiveHardMemoryLimit"] = 256
+ov = doc.get("Version4", {}).get("Daemon", {}).get("Override")
+changed = False
+if isinstance(ov, dict):
+    ent = ov.get("com.apple.iconservices.iconservicesagent")
+    if isinstance(ent, dict) and isinstance(ent.get("InactiveHardMemoryLimit"), int) and not isinstance(ent.get("InactiveHardMemoryLimit"), bool) and 0 < ent["InactiveHardMemoryLimit"] < 256:
+        ent["InactiveHardMemoryLimit"] = 256
+        changed = True
+    if "com.annibale.jpegd" not in ov:
+        ov["com.annibale.jpegd"] = {"ActiveSoftMemoryLimit": 256, "InactiveHardMemoryLimit": 256, "JetsamPriority": 140}
+        changed = True
+if changed:
     open(p, "wb").write(plistlib.dumps(doc, fmt=plistlib.FMT_BINARY))
 ' "root/LaunchDaemons/$(basename "$_jp")"
 			chmod 0644 "root/LaunchDaemons/$(basename "$_jp")"
