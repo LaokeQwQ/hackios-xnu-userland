@@ -175,6 +175,7 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 	dispatch_queue_t _ioQueue;
 	struct ann_settings_state _state;
 	BOOL _available[ANN_SET_COUNT];
+	BOOL _catalogSynced;
 	BOOL _daemonConnected;
 	BOOL _bootargsEditedInSession;
 	NSString *_stagedBootargs;
@@ -474,56 +475,71 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 	}
 }
 
+- (BOOL)fetchAllLocked
+{
+	NSString *err = nil;
+	NSString *resp = [self sendCommandLocked:@"GET_ALL" errorOut:&err];
+	if (resp == nil) {
+		/* Cold-boot grace retry while annibale-settingsd finishes binding its socket. */
+		usleep(200000);
+		err = nil;
+		resp = [self sendCommandLocked:@"GET_ALL" errorOut:&err];
+	}
+	if ([resp hasPrefix:@"OK\n"] && [resp hasSuffix:@"\nEND\n"]) {
+		memset(self->_available, 0, sizeof(self->_available));
+		struct ann_settings_state fresh;
+		ann_settings_init_defaults(&fresh);
+		NSString *bootargs = @"";
+		NSArray<NSString *> *lines = [resp componentsSeparatedByString:@"\n"];
+		for (NSString *line in lines) {
+			if ([line hasPrefix:@"SET "]) {
+				NSString *body = [line substringFromIndex:4];
+				NSRange eq = [body rangeOfString:@"="];
+				if (eq.location != NSNotFound) {
+					NSString *k = [body substringToIndex:eq.location];
+					NSString *vs = [body substringFromIndex:eq.location + 1];
+					const struct ann_setting_desc *d = ann_settings_find(k.UTF8String);
+					int32_t val = 0;
+					if (d != NULL && ann_parse_int32(vs.UTF8String, &val) &&
+					    ann_setting_value_valid(d, val)) {
+						fresh.values[d->id] = val;
+						self->_available[d->id] = YES;
+					}
+				}
+			} else if ([line hasPrefix:@"BOOTARGS "]) {
+				bootargs = [line substringFromIndex:9];
+			}
+		}
+		self->_state = fresh;
+		self->_stagedBootargs = bootargs;
+		self->_catalogSynced = YES;
+		self->_daemonConnected = YES;
+		self->_lastError = nil;
+		return YES;
+	}
+	/* Fallback: read persisted plist & live sysctls in read-only mode. */
+	memset(self->_available, 0, sizeof(self->_available));
+	self->_catalogSynced = NO;
+	self->_daemonConnected = NO;
+	(void)ann_settings_load_plist(ANN_SETTINGS_PLIST_DEFAULT, &self->_state);
+	for (size_t i = 0; i < ANN_SET_COUNT; i++) {
+		const struct ann_setting_desc *d = ann_settings_desc((enum ann_setting_id)i);
+		if (d != NULL && d->delivery == ANN_DELIV_SYSCTL_INT && d->target_name != NULL) {
+			int32_t live = 0;
+			if (read_sysctl_int(d->target_name, &live) && ann_setting_value_valid(d, live)) {
+				self->_state.values[i] = live;
+			}
+		}
+	}
+	[self syncBootargsLocked];
+	self->_lastError = err ?: @"控制服务返回异常响应";
+	return NO;
+}
+
 - (void)refreshAllWithCompletion:(void (^)(BOOL connected))completion
 {
 	dispatch_async(_ioQueue, ^{
-		NSString *err = nil;
-		NSString *resp = [self sendCommandLocked:@"GET_ALL" errorOut:&err];
-		memset(self->_available, 0, sizeof(self->_available));
-		if ([resp hasPrefix:@"OK\n"] && [resp hasSuffix:@"\nEND\n"]) {
-			struct ann_settings_state fresh;
-			ann_settings_init_defaults(&fresh);
-			NSString *bootargs = @"";
-			NSArray<NSString *> *lines = [resp componentsSeparatedByString:@"\n"];
-			for (NSString *line in lines) {
-				if ([line hasPrefix:@"SET "]) {
-					NSString *body = [line substringFromIndex:4];
-					NSRange eq = [body rangeOfString:@"="];
-					if (eq.location != NSNotFound) {
-						NSString *k = [body substringToIndex:eq.location];
-						NSString *vs = [body substringFromIndex:eq.location + 1];
-						const struct ann_setting_desc *d = ann_settings_find(k.UTF8String);
-						int32_t val = 0;
-						if (d != NULL && ann_parse_int32(vs.UTF8String, &val) &&
-						    ann_setting_value_valid(d, val)) {
-							fresh.values[d->id] = val;
-							self->_available[d->id] = YES;
-						}
-					}
-				} else if ([line hasPrefix:@"BOOTARGS "]) {
-					bootargs = [line substringFromIndex:9];
-				}
-			}
-			self->_state = fresh;
-			self->_stagedBootargs = bootargs;
-			self->_lastError = nil;
-		} else {
-			/* Fallback: read persisted plist & live sysctls in read-only mode. */
-			self->_daemonConnected = NO;
-			(void)ann_settings_load_plist(ANN_SETTINGS_PLIST_DEFAULT, &self->_state);
-			for (size_t i = 0; i < ANN_SET_COUNT; i++) {
-				const struct ann_setting_desc *d = ann_settings_desc((enum ann_setting_id)i);
-				if (d != NULL && d->delivery == ANN_DELIV_SYSCTL_INT && d->target_name != NULL) {
-					int32_t live = 0;
-					if (read_sysctl_int(d->target_name, &live) && ann_setting_value_valid(d, live)) {
-						self->_state.values[i] = live;
-					}
-				}
-			}
-			[self syncBootargsLocked];
-			self->_lastError = err;
-		}
-		BOOL conn = self->_daemonConnected;
+		BOOL conn = [self fetchAllLocked];
 		if (completion != nil) {
 			dispatch_async(dispatch_get_main_queue(), ^{
 				completion(conn);
@@ -791,6 +807,9 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 		NSString *err = nil;
 		NSString *resp = [self sendCommandLocked:@"GET_STATE" errorOut:&err];
 		BOOL ok = [self parseExtendedStateLocked:resp];
+		if (ok && !self->_catalogSynced) {
+			(void)[self fetchAllLocked];
+		}
 		if (!ok) {
 			/* Fallback: inspect kern.bootargs locally for boot safe mode. */
 			NSString *ba = read_sysctl_string("kern.bootargs");

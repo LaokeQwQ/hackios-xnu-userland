@@ -48,6 +48,7 @@ DIAG_VC_M = APPS / "control_app_diag_vc.m"
 SYSTEM_VC_M = APPS / "control_app_system_vc.m"
 JB_VC_M = APPS / "control_app_jb_vc.m"
 USB_VC_M = APPS / "control_app_usb_vc.m"
+IPA_VC_M = APPS / "control_app_ipa_vc.m"
 MAIN_M = APPS / "control_app_main.m"
 
 HOST_HARNESS_C = r'''
@@ -718,10 +719,25 @@ static void test_daemon_socket_rpc(const char *tmpdir, const char *sockdir) {
     assert(mock.live_overlay == 0 && mock.live_overlay_items == 0 && mock.live_battery_only == 0);
     rpc_call(ctx.sock_path, "GET_ALL\n", resp, sizeof(resp));
     assert(strstr(resp, "SET fb_overlay=0\n") != NULL);
+    assert(strstr(resp, "SET annibale_usb=0\n") != NULL);
     assert(strstr(resp, "SET fb_island_x=415\n") != NULL);
     assert(strstr(resp, "SET fod_style=4\n") != NULL);
     assert(strstr(resp, "SET fod_color_preset=1\n") != NULL);
     assert(mock.last_fod_packed == 0x01646445ULL);
+    assert(strstr(resp, "BOOTARGS \nEND\n") != NULL);
+
+    /* Explicit S8 Stage D4 annibale_usb NVRAM round-trip via SET + GET_ALL */
+    rpc_call(ctx.sock_path, "SET annibale_usb 1\n", resp, sizeof(resp));
+    assert(strncmp(resp, "OK annibale_usb=1 applied=1 reboot=1 rc=0", 41) == 0);
+    assert(strcmp(mock.last_nvram_val, "annibale_usb=1") == 0);
+    rpc_call(ctx.sock_path, "GET_ALL\n", resp, sizeof(resp));
+    assert(strstr(resp, "SET annibale_usb=1\n") != NULL);
+    assert(strstr(resp, "BOOTARGS annibale_usb=1\nEND\n") != NULL);
+    rpc_call(ctx.sock_path, "SET annibale_usb 0\n", resp, sizeof(resp));
+    assert(strncmp(resp, "OK annibale_usb=0 applied=1 reboot=1 rc=0", 41) == 0);
+    assert(strcmp(mock.last_nvram_val, "") == 0);
+    rpc_call(ctx.sock_path, "GET_ALL\n", resp, sizeof(resp));
+    assert(strstr(resp, "SET annibale_usb=0\n") != NULL);
     assert(strstr(resp, "BOOTARGS \nEND\n") != NULL);
 
     /* Stop server cleanly without racing server exit against accept() */
@@ -822,10 +838,11 @@ def verify_iphoneos_arm64e_compile(tmpdir: Path) -> None:
     # 2. Compile & link real arm64e AnnibaleControl UIKit app binary
     app_bin = tmpdir / "AnnibaleControl"
     subprocess.run(
-        clang + ["-fobjc-arc", "-framework", "UIKit", "-framework", "CoreGraphics",
-                 "-framework", "QuartzCore",
+        clang + ["-fobjc-arc", "-lz", "-framework", "UIKit", "-framework", "CoreGraphics",
+                 "-framework", "QuartzCore", "-framework", "UniformTypeIdentifiers",
                  str(CORE_C), str(CLIENT_M), str(FOD_VC_M), str(ISLAND_VC_M),
-                 str(DIAG_VC_M), str(SYSTEM_VC_M), str(JB_VC_M), str(USB_VC_M), str(MAIN_M),
+                 str(DIAG_VC_M), str(SYSTEM_VC_M), str(JB_VC_M), str(USB_VC_M),
+                 str(IPA_VC_M), str(MAIN_M),
                  "-o", str(app_bin)],
         check=True,
     )

@@ -161,9 +161,10 @@ TARGETS = [
             "src/apps/control_app_system_vc.m",
             "src/apps/control_app_jb_vc.m",
             "src/apps/control_app_usb_vc.m",
+            "src/apps/control_app_ipa_vc.m",
             "src/apps/control_app_main.m",
         ],
-        "flags": ["-O1", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-framework", "UIKit", "-framework", "CoreGraphics", "-framework", "QuartzCore"],
+        "flags": ["-O1", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-lz", "-framework", "UIKit", "-framework", "CoreGraphics", "-framework", "QuartzCore", "-framework", "UniformTypeIdentifiers"],
         "entitlements": "src/apps/control_app.entitlements",
     },
     {

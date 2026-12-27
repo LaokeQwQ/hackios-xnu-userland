@@ -71,6 +71,7 @@ AnnUsbcComponentText(const struct ann_usbc_state *st)
 @implementation AnnibaleUsbViewController {
 	AnnibaleTelemetry *_telemetry;
 	NSTimer *_timer;
+	BOOL _refreshing;
 }
 
 - (instancetype)init
@@ -105,14 +106,23 @@ AnnUsbcComponentText(const struct ann_usbc_state *st)
 
 - (void)pollTelemetry
 {
-	_telemetry = [[AnnibaleSettingsClient sharedClient] readLiveTelemetry];
+	AnnibaleSettingsClient *client = [AnnibaleSettingsClient sharedClient];
+	_telemetry = [client readLiveTelemetry];
+	if ((!client.daemonConnected || ![client supportsSettingID:ANN_SET_ANNIBALE_USB]) && !_refreshing) {
+		[self manualRefresh];
+		return;
+	}
 	[self.tableView reloadData];
 }
 
 - (void)manualRefresh
 {
+	if (_refreshing) return;
+	_refreshing = YES;
 	_telemetry = [[AnnibaleSettingsClient sharedClient] readLiveTelemetry];
 	[[AnnibaleSettingsClient sharedClient] refreshAllWithCompletion:^(__unused BOOL connected) {
+		self->_refreshing = NO;
+		self->_telemetry = [[AnnibaleSettingsClient sharedClient] readLiveTelemetry];
 		[self.tableView reloadData];
 	}];
 }
@@ -248,12 +258,17 @@ AnnUsbcComponentText(const struct ann_usbc_state *st)
 		UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
 		cell.selectionStyle = UITableViewCellSelectionStyleNone;
 		UIListContentConfiguration *cfg = [cell defaultContentConfiguration];
+		BOOL connected = client.daemonConnected;
 		BOOL available = [client supportsSettingID:ANN_SET_ANNIBALE_USB];
 		int32_t staged = [client valueForID:ANN_SET_ANNIBALE_USB];
 		BOOL booted = ann_usbc_bootarg_enabled(_telemetry.activeBootargs.UTF8String);
 
 		cfg.text = @"持久化原生 USB 模式";
-		if (!available) {
+		if (!connected) {
+			cfg.secondaryText = _refreshing
+			    ? @"正在连接控制服务…"
+			    : (client.lastError.length > 0 ? client.lastError : @"未连接到控制服务，请点击右上角刷新");
+		} else if (!available) {
 			cfg.secondaryText = @"当前系统未提供此设置";
 		} else if (staged != 0 && !booted) {
 			cfg.secondaryText = @"已写入 NVRAM（annibale_usb=1），下次闪存重启后生效";

@@ -191,6 +191,9 @@ typedef void (^AnnibaleJBDaemonListCompletion)(NSArray<AnnibaleJBDaemonEntry *> 
 @interface AnnibaleUsbViewController : UITableViewController
 @end
 
+@interface AnnibaleIpaPreflightViewController : UITableViewController
+@end
+
 extern NSString *AnnibaleUsbEnableWarningMessage(void);
 
 NS_ASSUME_NONNULL_END
