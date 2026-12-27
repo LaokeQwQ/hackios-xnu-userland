@@ -471,6 +471,35 @@ render_create_gallium_states(struct rwa_device *device, struct rwa_render *rende
    return true;
 }
 
+/* Match air_metal_allocation.inc: Adreno 830 has no standalone PIPE_FORMAT_S8_UINT
+ * depth/stencil storage and backs both Stencil8 and Depth32Float with
+ * PIPE_FORMAT_Z32_FLOAT_S8X24_UINT. Pipeline validation must query that storage
+ * format rather than raw fmt->pipe.
+ */
+static enum pipe_format
+depth_stencil_storage_format(enum pipe_format fmt)
+{
+   return (fmt == PIPE_FORMAT_S8_UINT || fmt == PIPE_FORMAT_Z32_FLOAT)
+             ? PIPE_FORMAT_Z32_FLOAT_S8X24_UINT
+             : fmt;
+}
+
+static bool
+depth_stencil_attachment_supported(struct rwa_device *device, enum pipe_format fmt,
+                                   unsigned q)
+{
+   enum pipe_format storage_format = depth_stencil_storage_format(fmt);
+   if (device->software) {
+      RWA_LOCKED;
+      return device->screen->is_format_supported(device->screen, storage_format,
+                                                 PIPE_TEXTURE_2D, q, q,
+                                                 PIPE_BIND_DEPTH_STENCIL);
+   }
+   return device->screen->is_format_supported(device->screen, storage_format,
+                                              PIPE_TEXTURE_2D, q, q,
+                                              PIPE_BIND_DEPTH_STENCIL);
+}
+
 struct rwa_render *
 rwa_render_create_linked(struct rwa_device *device,
                          const void *vertex_bitcode, size_t vertex_size,
@@ -588,14 +617,7 @@ rwa_render_create_linked(struct rwa_device *device,
          return NULL;
       }
       unsigned q = samples > 1 ? samples : 0;
-      bool supported;
-      if (device->software) {
-         RWA_LOCKED;
-         supported = device->screen->is_format_supported(device->screen, fmt->pipe, PIPE_TEXTURE_2D, q, q, PIPE_BIND_DEPTH_STENCIL);
-      } else {
-         supported = device->screen->is_format_supported(device->screen, fmt->pipe, PIPE_TEXTURE_2D, q, q, PIPE_BIND_DEPTH_STENCIL);
-      }
-      if (!supported) {
+      if (!depth_stencil_attachment_supported(device, fmt->pipe, q)) {
          char ms[48] = "";
          if (q)
             snprintf(ms, sizeof(ms), " of %u samples per pixel", q);

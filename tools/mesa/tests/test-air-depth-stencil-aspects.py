@@ -18,6 +18,7 @@ import tempfile
 AIR_DIR = Path(__file__).resolve().parents[1] / "air"
 DS_INC = AIR_DIR / "air_metal_depth_stencil.inc"
 ALPHA_INC = AIR_DIR / "air_metal_alpha.inc"
+RENDER_CREATE_INC = AIR_DIR / "air_metal_render_create.inc"
 
 
 def cut_block(text: str, marker: str) -> str:
@@ -119,6 +120,25 @@ static unsigned g_cso_created;
 static unsigned g_cso_deleted;
 static unsigned g_state_forgets;
 
+enum pipe_format {
+   PIPE_FORMAT_Z16_UNORM = 1,
+   PIPE_FORMAT_Z32_FLOAT = 2,
+   PIPE_FORMAT_S8_UINT = 3,
+   PIPE_FORMAT_Z32_FLOAT_S8X24_UINT = 4,
+   PIPE_FORMAT_X24S8_UINT = 5,
+};
+
+enum pipe_texture_target {
+   PIPE_TEXTURE_2D = 2,
+};
+
+#define PIPE_BIND_DEPTH_STENCIL (1u << 1)
+
+struct pipe_screen {
+   bool (*is_format_supported)(struct pipe_screen *, enum pipe_format,
+                               enum pipe_texture_target, unsigned, unsigned, unsigned);
+};
+
 struct pipe_context {
    void *(*create_depth_stencil_alpha_state)(struct pipe_context *,
                                              const struct pipe_depth_stencil_alpha_state *);
@@ -127,8 +147,29 @@ struct pipe_context {
 };
 
 struct rwa_device {
+   struct pipe_screen *screen;
    struct pipe_context *pipe;
+   bool software;
 };
+
+static enum pipe_format g_last_queried_format;
+static unsigned g_format_queries;
+
+/* Adreno 830 (freedreno fd6_pipe2depth) supports Z16 and Z32_FLOAT_S8X24_UINT
+ * with PIPE_BIND_DEPTH_STENCIL, and rejects standalone PIPE_FORMAT_S8_UINT. */
+static bool mock_a830_is_format_supported(struct pipe_screen *screen,
+                                          enum pipe_format fmt,
+                                          enum pipe_texture_target target,
+                                          unsigned samples, unsigned storage_samples,
+                                          unsigned bind) {
+   (void)screen;
+   assert(target == PIPE_TEXTURE_2D);
+   assert(samples == storage_samples);
+   assert(bind == PIPE_BIND_DEPTH_STENCIL);
+   g_last_queried_format = fmt;
+   g_format_queries++;
+   return fmt == PIPE_FORMAT_Z16_UNORM || fmt == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT;
+}
 
 struct rwa_alpha_state_entry {
    uint64_t source_serial;
@@ -200,8 +241,31 @@ int main(void) {
       .bind_depth_stencil_alpha_state = mock_bind_dsa,
       .delete_depth_stencil_alpha_state = mock_delete_dsa,
    };
-   struct rwa_device dev = { .pipe = &pipe };
+   struct pipe_screen a830_screen = {
+      .is_format_supported = mock_a830_is_format_supported,
+   };
+   struct rwa_device dev = { .screen = &a830_screen, .pipe = &pipe, .software = false };
    char why[256] = { 0 };
+
+   /* 0. Pipeline depth/stencil format validation must query the substituted storage
+    * format (Z32_FLOAT_S8X24_UINT) so Adreno 830 accepts Stencil8 (253) and
+    * Depth32Float (252) while still rejecting genuinely unsupported formats. */
+   assert(depth_stencil_storage_format(PIPE_FORMAT_S8_UINT) == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT);
+   assert(depth_stencil_storage_format(PIPE_FORMAT_Z32_FLOAT) == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT);
+   assert(depth_stencil_storage_format(PIPE_FORMAT_Z16_UNORM) == PIPE_FORMAT_Z16_UNORM);
+   assert(depth_stencil_attachment_supported(&dev, PIPE_FORMAT_S8_UINT, 0));
+   assert(g_last_queried_format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT);
+   assert(depth_stencil_attachment_supported(&dev, PIPE_FORMAT_Z32_FLOAT, 4));
+   assert(g_last_queried_format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT);
+   assert(depth_stencil_attachment_supported(&dev, PIPE_FORMAT_Z16_UNORM, 0));
+   assert(g_last_queried_format == PIPE_FORMAT_Z16_UNORM);
+   assert(!depth_stencil_attachment_supported(&dev, PIPE_FORMAT_X24S8_UINT, 0));
+   assert(g_last_queried_format == PIPE_FORMAT_X24S8_UINT);
+   dev.software = true;
+   assert(depth_stencil_attachment_supported(&dev, PIPE_FORMAT_S8_UINT, 0));
+   assert(g_last_queried_format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT);
+   assert(g_format_queries == 5);
+   dev.software = false;
 
    /* State with depth Less + write AND stencil Equal + Replace. */
    struct rwa_depth_stencil_state desc = {
@@ -339,7 +403,15 @@ int main(void) {
 def main() -> int:
     ds_text = DS_INC.read_text()
     alpha_text = ALPHA_INC.read_text()
+    rc_text = RENDER_CREATE_INC.read_text()
+    # Confirm rwa_render_create_linked routes PIPE_BIND_DEPTH_STENCIL validation through
+    # depth_stencil_attachment_supported() instead of raw fmt->pipe.
+    rcreate_block = cut_block(rc_text, "struct rwa_render *\nrwa_render_create_linked(")
+    assert "depth_stencil_attachment_supported(device, fmt->pipe, q)" in rcreate_block
+    assert "PIPE_BIND_DEPTH_STENCIL" not in rcreate_block
     prod = "\n\n".join((
+        cut_block(rc_text, "static enum pipe_format\ndepth_stencil_storage_format("),
+        cut_block(rc_text, "static bool\ndepth_stencil_attachment_supported("),
         cut_block(ds_text, "struct rwa_depth_stencil {"),
         cut_block(ds_text, "static void\ndepth_stencil_mask_aspects("),
         cut_block(ds_text, "static void *\ndepth_stencil_cso_for_aspects("),
