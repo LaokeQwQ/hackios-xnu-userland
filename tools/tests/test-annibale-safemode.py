@@ -43,6 +43,11 @@ struct mock_env {
 	char serial[64];
 	int sysctl_set_calls;
 	int nvram_set_calls;
+	int nvram_error;
+	int bootargs_error;
+	int package_rc;
+	int installs;
+	int removals;
 	char last_nvram_key[64];
 	char last_nvram_val[256];
 	int notify_calls;
@@ -53,6 +58,7 @@ struct mock_env {
 static int m_get_str(void *op, const char *name, char *buf, size_t cap) {
 	struct mock_env *m = (struct mock_env *)op;
 	if (strcmp(name, "kern.bootargs") == 0) {
+		if (m->bootargs_error) return m->bootargs_error;
 		snprintf(buf, cap, "%s", m->bootargs);
 		return 0;
 	}
@@ -83,7 +89,7 @@ static int m_nvram_set(void *op, const char *key, const char *val) {
 	m->nvram_set_calls++;
 	snprintf(m->last_nvram_key, sizeof(m->last_nvram_key), "%s", key);
 	snprintf(m->last_nvram_val, sizeof(m->last_nvram_val), "%s", val);
-	return 0;
+	return m->nvram_error;
 }
 
 static int m_notify(void *op, const char *name, uint64_t val) {
@@ -98,6 +104,13 @@ static int m_read_serial(void *op, char *buf, size_t cap) {
 	struct mock_env *m = (struct mock_env *)op;
 	snprintf(buf, cap, "%s", m->serial);
 	return 0;
+}
+
+static int m_packages(void *op, bool install) {
+	struct mock_env *m = op;
+	if (install) m->installs++;
+	else m->removals++;
+	return m->package_rc;
 }
 
 static int64_t m_now(void *op) {
@@ -169,6 +182,7 @@ static void test_safemode_boot_and_rpc(const char *tmp) {
 	ctx.ops.sysctl_get_str = m_get_str;
 	ctx.ops.sysctl_set_int = m_set_int;
 	ctx.ops.nvram_set_str = m_nvram_set;
+	ctx.ops.manage_packages = m_packages;
 	ctx.ops.notify_publish_u64 = m_notify;
 	ctx.ops.read_serial = m_read_serial;
 	ctx.ops.now_epoch_sec = m_now;
@@ -177,18 +191,65 @@ static void test_safemode_boot_and_rpc(const char *tmp) {
 	/* Persist a custom runtime setting so we can confirm safe mode skips replaying it. */
 	assert(ann_settings_set_value(&ctx.state, ANN_SET_FB_OVERLAY, 2));
 	assert(ann_settings_save_plist(ctx.plist_path, &ctx.state) == 0);
+	char resp[40960];
+	env.package_rc = 12;
+	ann_settingsd_handle_request(&ctx, "INSTALL_JB", resp, sizeof(resp));
+	assert(strstr(resp, "package_install_failed stage=12") && env.installs == 1);
+	env.package_rc = 0;
+	ann_settingsd_handle_request(&ctx, "SET_JB 1", resp, sizeof(resp));
+	assert(strstr(resp, "jb_missing") != NULL);
+	assert(access(ctx.jb_paths.jb_flag, F_OK) != 0);
+	assert(symlink(tmp, ctx.jb_paths.jb_link) == 0);
+	assert(ann_settingsd_load_and_apply_boot(&ctx) == 0);
+	assert(access(ctx.jb_paths.jb_link, F_OK) == 0);
+	ann_settingsd_handle_request(&ctx, "GET_STATE", resp, sizeof(resp));
+	assert(strstr(resp, "jb_conflict=1") && strstr(resp, "jb_linked=0"));
+	ann_settingsd_handle_request(&ctx, "INSTALL_JB", resp, sizeof(resp));
+	assert(strstr(resp, "jb_conflict") && env.installs == 1);
+	ann_settingsd_handle_request(&ctx, "WIPE_JB", resp, sizeof(resp));
+	assert(strstr(resp, "jb_conflict") && env.removals == 0);
 
 	/* Prepare fake procursus rootless tree + ElleKit + 1 user package + 1 tweak. */
 	char dir[640], fpath[640];
 	snprintf(dir, sizeof(dir), "%s/annibale-jb", tmp); mkdir(dir, 0755);
 	mkdir(ctx.jb_paths.store_dir, 0755);
+	snprintf(dir, sizeof(dir), "%s/Library", ctx.jb_paths.store_dir); mkdir(dir, 0755);
+	snprintf(dir, sizeof(dir), "%s/Library/dpkg", ctx.jb_paths.store_dir); mkdir(dir, 0755);
+	snprintf(fpath, sizeof(fpath), "%s/Library/dpkg/status", ctx.jb_paths.store_dir);
+	write_file(fpath, "Package: dpkg\nStatus: install ok installed\n");
 	snprintf(dir, sizeof(dir), "%s/usr", ctx.jb_paths.store_dir); mkdir(dir, 0755);
 	snprintf(dir, sizeof(dir), "%s/usr/lib", ctx.jb_paths.store_dir); mkdir(dir, 0755);
 	snprintf(dir, sizeof(dir), "%s/usr/lib/TweakInject", ctx.jb_paths.store_dir); mkdir(dir, 0755);
 	snprintf(fpath, sizeof(fpath), "%s/user-pkg.txt", ctx.jb_paths.store_dir);
 	write_file(fpath, "preserve-me\n");
 
-	char resp[40960];
+	/* The link may belong to a different installation. */
+	ann_settingsd_handle_request(&ctx, "SET_JB 1", resp, sizeof(resp));
+	assert(strncmp(resp, "ERR ", 4) == 0);
+	assert(ann_jb_set_enabled(&ctx.jb_paths, false, false) == 0);
+	assert(access(ctx.jb_paths.jb_link, F_OK) == 0);
+	assert(unlink(ctx.jb_paths.jb_link) == 0);
+	assert(ann_jb_wipe(&ctx.jb_paths) == EEXIST && access(fpath, F_OK) == 0);
+	ann_settingsd_handle_request(&ctx, "WIPE_JB", resp, sizeof(resp));
+	assert(strstr(resp, "jb_conflict") && env.removals == 0 && access(fpath, F_OK) == 0);
+	snprintf(fpath, sizeof(fpath), "%s/.annibale-bootstrap", ctx.jb_paths.store_dir);
+	write_file(fpath, "1\n");
+	assert(mkdir(ctx.jb_paths.jb_flag, 0755) == 0);
+	assert(ann_jb_set_enabled(&ctx.jb_paths, true, false) != 0);
+	assert(access(ctx.jb_paths.jb_link, F_OK) != 0);
+	assert(rmdir(ctx.jb_paths.jb_flag) == 0);
+	int sockets[2];
+	assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+	assert(route_package_request(&ctx, sockets[1], "INSTALL_JB"));
+	assert(pthread_join(ctx.package_thread, NULL) == 0);
+	ctx.package_joinable = false;
+	ssize_t len = read(sockets[0], resp, sizeof(resp)-1);
+	assert(len > 0);
+	resp[len] = 0;
+	assert(strstr(resp, "OK installed=1 jb_enabled=1") && env.installs == 2);
+	assert(!ctx.package_busy);
+	close(sockets[0]); close(sockets[1]);
+	assert(ann_jb_set_enabled(&ctx.jb_paths, false, false) == 0);
 
 	/* 1. Normal boot: zero NVRAM clear, replays custom sysctl, jb defaults OFF. */
 	snprintf(env.bootargs, sizeof(env.bootargs), "pcie=10 wifi_awdl=1");
@@ -218,6 +279,12 @@ static void test_safemode_boot_and_rpc(const char *tmp) {
 	/* 3. Safe-mode boot: clears annibale-safemode NVRAM, skips sysctl replay, unlinks /var/jb, preserves store_dir. */
 	env.sysctl_set_calls = 0;
 	env.nvram_set_calls = 0;
+	env.bootargs_error = EIO;
+	assert(ann_settingsd_load_and_apply_boot(&ctx) == EIO);
+	assert(env.sysctl_set_calls == 0 && env.nvram_set_calls == 0);
+	assert(ctx.last_boot.applied_err == 1);
+	assert(access(ctx.jb_paths.jb_link, F_OK) != 0);
+	env.bootargs_error = 0;
 	snprintf(env.bootargs, sizeof(env.bootargs), "pcie=10 annibale_safemode=1 annibale_safe_gfx=1");
 	assert(ann_settingsd_load_and_apply_boot(&ctx) == 0);
 	assert(ctx.boot_safemode && ctx.boot_safe_gfx);
@@ -236,6 +303,19 @@ static void test_safemode_boot_and_rpc(const char *tmp) {
 	assert(strstr(resp, "safemode_gfx=1") != NULL);
 	assert(strstr(resp, "tweaks_effective=0") != NULL);
 	assert(strstr(resp, "tweak_count=1") != NULL);
+	ann_settingsd_handle_request(&ctx, "INSTALL_JB", resp, sizeof(resp));
+	assert(strstr(resp, "safemode_active") && env.installs == 2);
+	ann_settingsd_handle_request(&ctx, "SET_JB 1", resp, sizeof(resp));
+	assert(strstr(resp, "safemode_active") != NULL);
+	ann_settingsd_handle_request(&ctx, "SET_TWEAKS 1", resp, sizeof(resp));
+	assert(strstr(resp, "safemode_active") != NULL);
+	env.nvram_error = EIO;
+	assert(ann_settingsd_load_and_apply_boot(&ctx) == EIO);
+	assert(ctx.last_boot.applied_err == 1 && ctx.boot_safemode);
+	assert(env.sysctl_set_calls == 0);
+	ann_settingsd_handle_request(&ctx, "SET_SAFEMODE 1", resp, sizeof(resp));
+	assert(strstr(resp, "nvram_failed") != NULL);
+	env.nvram_error = 0;
 
 	/* 4. SET_SAFEMODE validation (0/1/2 valid; 3/-1 rejected). */
 	ann_settingsd_handle_request(&ctx, "SET_SAFEMODE 2", resp, sizeof(resp));
@@ -290,8 +370,10 @@ static void test_safemode_boot_and_rpc(const char *tmp) {
 	assert(strstr(resp, "tweaks_effective=0") != NULL);
 
 	/* Clear crash Safe Mode. */
+	int before_clear = env.nvram_set_calls;
 	ann_settingsd_handle_request(&ctx, "CLEAR_SAFEMODE", resp, sizeof(resp));
 	assert(strstr(resp, "OK cleared=1") != NULL);
+	assert(env.nvram_set_calls == before_clear);
 	ann_settingsd_handle_request(&ctx, "GET_STATE", resp, sizeof(resp));
 	assert(strstr(resp, "safemode_active=0") != NULL);
 	assert(strstr(resp, "tweaks_effective=1") != NULL);
@@ -302,9 +384,29 @@ static void test_safemode_boot_and_rpc(const char *tmp) {
 	snprintf(fpath, sizeof(fpath), "%s/user-pkg.txt", ctx.jb_paths.store_dir);
 	assert(access(fpath, F_OK) == 0);
 
+	assert(mkdir(ctx.jb_paths.tweaks_flag, 0755) == 0);
+	ann_settingsd_handle_request(&ctx, "WIPE_JB", resp, sizeof(resp));
+	assert(strstr(resp, "wipe_failed") != NULL);
+	assert(access(fpath, F_OK) == 0);
+	assert(rmdir(ctx.jb_paths.tweaks_flag) == 0);
+	env.package_rc = 15;
+	ann_settingsd_handle_request(&ctx, "WIPE_JB", resp, sizeof(resp));
+	assert(strstr(resp, "package_remove_failed") && env.removals == 1);
+	assert(access(fpath, F_OK) == 0);
+	env.package_rc = 0;
+
+	char parent[640], saved[640];
+	snprintf(parent, sizeof(parent), "%s/annibale-jb", tmp);
+	snprintf(saved, sizeof(saved), "%s/saved", tmp);
+	assert(rename(parent, saved) == 0 && symlink(saved, parent) == 0);
+	assert(ann_jb_wipe(&ctx.jb_paths) != 0 && access(fpath, F_OK) == 0);
+	assert(unlink(parent) == 0 && rename(saved, parent) == 0);
+	snprintf(fpath, sizeof(fpath), "%s/other", ctx.jb_paths.store_dir);
+	assert(symlink(tmp, fpath) == 0);
 	ann_settingsd_handle_request(&ctx, "WIPE_JB", resp, sizeof(resp));
 	assert(strstr(resp, "OK wiped=1") != NULL);
 	assert(access(ctx.jb_paths.store_dir, F_OK) != 0);
+	assert(access(ctx.plist_path, F_OK) == 0);
 
 	/* 6. Device Info + Sanitized .ips Crash Preview. */
 	ann_settingsd_handle_request(&ctx, "GET_DEVICE_INFO", resp, sizeof(resp));

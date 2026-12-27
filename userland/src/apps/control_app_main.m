@@ -10,6 +10,16 @@
 
 #pragma mark - Helpers
 
+static NSString *const GroupTitles[ANN_GROUP_COUNT] = {
+	[ANN_GROUP_POWER_HUD] = @"电源",
+	[ANN_GROUP_PERFORMANCE] = @"性能",
+	[ANN_GROUP_OVERLAY] = @"性能悬浮窗",
+	[ANN_GROUP_DISPLAY_ISLAND] = @"灵动岛与显示",
+	[ANN_GROUP_TOUCHID_UI] = @"Touch ID 屏下样式",
+	[ANN_GROUP_GENERAL] = @"常规硬件与系统特性",
+	[ANN_GROUP_DEVELOPER] = @"开发者与实验选项",
+};
+
 static NSString *
 HUDModeTitle(int32_t mode)
 {
@@ -40,6 +50,33 @@ EnumLabelsForSetting(enum ann_setting_id sid)
 }
 
 static NSString *
+OverlaySelectionTitle(int32_t mask)
+{
+	return mask == 0 ? @"跟随样式默认值" : @"自定义";
+}
+
+static BOOL
+MatchesOption(const struct ann_setting_desc *d, NSString *query)
+{
+	if (d->id == ANN_SET_FB_OVERLAY_ITEMS) {
+		return [OverlaySelectionTitle(0) localizedCaseInsensitiveContainsString:query] ||
+		    [OverlaySelectionTitle(1) localizedCaseInsensitiveContainsString:query];
+	}
+	if (d->kind != ANN_KIND_ENUM) return NO;
+	if (d->id == ANN_SET_FOD_STYLE || d->id == ANN_SET_FOD_COLOR_PRESET) {
+		for (int32_t v = d->min_val; v <= d->max_val; v++) {
+			const char *text = d->id == ANN_SET_FOD_STYLE ? ann_fod_style_title(v) : ann_fod_color_title(v);
+			if ([[NSString stringWithUTF8String:text] localizedCaseInsensitiveContainsString:query]) return YES;
+		}
+	} else {
+		for (NSString *label in EnumLabelsForSetting(d->id)) {
+			if ([label localizedCaseInsensitiveContainsString:query]) return YES;
+		}
+	}
+	return NO;
+}
+
+static NSString *
 FormatIntSettingValue(const struct ann_setting_desc *d, int32_t val)
 {
 	if (val == 0 && (d->flags & ANN_FLAG_ZERO_OR_RANGE) != 0) {
@@ -63,12 +100,28 @@ FormatIntSettingValue(const struct ann_setting_desc *d, int32_t val)
 	return [NSString stringWithFormat:@"%d", val];
 }
 
-#pragma mark - Power & HUD View Controller
+static NSString *
+SearchValue(const struct ann_setting_desc *d, int32_t value)
+{
+	if (d->id == ANN_SET_FOD_STYLE) return [NSString stringWithUTF8String:ann_fod_style_title(value)];
+	if (d->id == ANN_SET_FOD_COLOR_PRESET) return [NSString stringWithUTF8String:ann_fod_color_title(value)];
+	if (d->id == ANN_SET_FOD_SCALE_PCT || d->id == ANN_SET_FOD_OPACITY_PCT) {
+		return [NSString stringWithFormat:@"%d%%", value];
+	}
+	if (d->kind == ANN_KIND_BOOL) return value ? @"已开启" : @"已关闭";
+	if (d->kind == ANN_KIND_ENUM) {
+		NSArray<NSString *> *labels = EnumLabelsForSetting(d->id);
+		if ((NSUInteger)value < labels.count) return labels[(NSUInteger)value];
+	}
+	return FormatIntSettingValue(d, value);
+}
 
-@interface AnnibalePowerHudViewController : UITableViewController
+#pragma mark - Power
+
+@interface AnnibalePowerViewController : UITableViewController
 @end
 
-@implementation AnnibalePowerHudViewController {
+@implementation AnnibalePowerViewController {
 	AnnibaleTelemetry *_telemetry;
 	NSTimer *_timer;
 }
@@ -81,7 +134,7 @@ FormatIntSettingValue(const struct ann_setting_desc *d, int32_t val)
 - (void)viewDidLoad
 {
 	[super viewDidLoad];
-	self.title = @"电源与悬浮窗";
+	self.title = GroupTitles[ANN_GROUP_POWER_HUD];
 	self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
 	_telemetry = [[AnnibaleSettingsClient sharedClient] readLiveTelemetry];
 }
@@ -104,25 +157,8 @@ FormatIntSettingValue(const struct ann_setting_desc *d, int32_t val)
 - (void)pollTelemetry
 {
 	_telemetry = [[AnnibaleSettingsClient sharedClient] readLiveTelemetry];
-	[self.tableView reloadSections:[NSIndexSet indexSetWithIndex:2]
+	[self.tableView reloadSections:[NSIndexSet indexSetWithIndex:1]
 	              withRowAnimation:UITableViewRowAnimationNone];
-}
-
-- (void)hudModeChanged:(UISegmentedControl *)seg
-{
-	int32_t mode = (int32_t)seg.selectedSegmentIndex;
-	[[AnnibaleSettingsClient sharedClient] setSettingID:ANN_SET_FB_OVERLAY value:mode
-	    completion:^(BOOL ok, BOOL applied, BOOL reboot, NSString *msg) {
-		(void)applied;
-		(void)reboot;
-		if (!ok && msg.length > 0) {
-			UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"无法切换悬浮窗"
-			    message:msg preferredStyle:UIAlertControllerStyleAlert];
-			[ac addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-			[self presentViewController:ac animated:YES completion:nil];
-			[self.tableView reloadData];
-		}
-	}];
 }
 
 - (void)batteryOnlyChanged:(UISwitch *)sw
@@ -140,44 +176,30 @@ FormatIntSettingValue(const struct ann_setting_desc *d, int32_t val)
 			[self presentViewController:ac animated:YES completion:nil];
 		} else {
 			[self pollTelemetry];
+			[self.tableView reloadSections:[NSIndexSet indexSetWithIndex:0] withRowAnimation:UITableViewRowAnimationNone];
 		}
 	}];
 }
 
 - (NSInteger)numberOfSectionsInTableView:(__unused UITableView *)tableView
 {
-	return 3;
+	return 2;
 }
 
 - (NSString *)tableView:(__unused UITableView *)tableView titleForHeaderInSection:(NSInteger)section
 {
-	switch (section) {
-	case 0: return @"顶部性能悬浮窗";
-	case 1: return @"充电控制";
-	case 2: return @"实时电池与电源状态";
-	default: return nil;
-	}
+	return section == 0 ? @"充电控制" : @"电池与供电状态";
 }
 
 - (NSString *)tableView:(__unused UITableView *)tableView titleForFooterInSection:(NSInteger)section
 {
-	if (section == 0) {
-		return @"完整卡片显示帧率、功耗、温度与内存；精简条仅占单行。设置重启后保留。";
-	}
-	if (section == 1) {
-		return @"开启「仅电池供电」后暂停 USB 充电，便于读取整机真实放电功率；为避免耗尽无法开机，此项重启后自动关闭。";
-	}
-	return nil;
+	return section == 0 ? @"仅电池供电会暂停 USB 充电，重启后自动恢复。" : nil;
 }
 
 - (NSInteger)tableView:(__unused UITableView *)tableView numberOfRowsInSection:(NSInteger)section
 {
-	switch (section) {
-	case 0: return 1;
-	case 1: return 1;
-	case 2: return _telemetry.chargerStateText.length > 0 ? 6 : 5;
-	default: return 0;
-	}
+	if (section == 0) return 1;
+	return _telemetry.chargerStateText.length > 0 ? 6 : 5;
 }
 
 - (UITableViewCell *)tableView:(__unused UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath
@@ -185,24 +207,6 @@ FormatIntSettingValue(const struct ann_setting_desc *d, int32_t val)
 	AnnibaleSettingsClient *client = [AnnibaleSettingsClient sharedClient];
 
 	if (indexPath.section == 0) {
-		UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
-		cell.selectionStyle = UITableViewCellSelectionStyleNone;
-		UISegmentedControl *seg = [[UISegmentedControl alloc] initWithItems:@[@"关闭", @"完整卡片", @"精简条"]];
-		int32_t cur = [client valueForID:ANN_SET_FB_OVERLAY];
-		seg.selectedSegmentIndex = (cur >= 0 && cur <= 2) ? cur : 0;
-		[seg addTarget:self action:@selector(hudModeChanged:) forControlEvents:UIControlEventValueChanged];
-		seg.translatesAutoresizingMaskIntoConstraints = NO;
-		[cell.contentView addSubview:seg];
-		[NSLayoutConstraint activateConstraints:@[
-			[seg.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:10],
-			[seg.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-10],
-			[seg.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16],
-			[seg.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16],
-		]];
-		return cell;
-	}
-
-	if (indexPath.section == 1) {
 		UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
 		cell.selectionStyle = UITableViewCellSelectionStyleNone;
 		BOOL liveBatOnly = _telemetry.batteryOnlyValid
@@ -210,7 +214,7 @@ FormatIntSettingValue(const struct ann_setting_desc *d, int32_t val)
 		    : ([client valueForID:ANN_SET_BATTERY_ONLY] != 0);
 		UIListContentConfiguration *cfg = [cell defaultContentConfiguration];
 		cfg.text = @"仅电池供电（暂停充电）";
-		cfg.secondaryText = liveBatOnly ? @"当前已暂停 USB 充入" : @"正常接电充电";
+		cfg.secondaryText = liveBatOnly ? @"已暂停 USB 充电" : @"允许 USB 充电";
 		cfg.secondaryTextProperties.color = UIColor.secondaryLabelColor;
 		cell.contentConfiguration = cfg;
 		UISwitch *sw = [[UISwitch alloc] init];
@@ -269,7 +273,11 @@ FormatIntSettingValue(const struct ann_setting_desc *d, int32_t val)
 
 @end
 
-#pragma mark - Catalog Section View Controller (General / Developer)
+#pragma mark - Performance Overlay
+
+#include "control_app_overlay.inc"
+
+#pragma mark - Catalog Section View Controller
 
 @interface AnnibaleCatalogSectionViewController : UITableViewController
 - (instancetype)initWithGroup:(enum ann_setting_group)group title:(NSString *)title;
@@ -322,9 +330,7 @@ FormatIntSettingValue(const struct ann_setting_desc *d, int32_t val)
 {
 	[[AnnibaleSettingsClient sharedClient] setSettingID:sid value:val
 	    completion:^(BOOL ok, BOOL applied, BOOL reboot, NSString *msg) {
-		(void)applied;
-		(void)reboot;
-		if (!ok) {
+		if (!ok || (!applied && !reboot)) {
 			if (revert != nil) revert();
 			UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"修改未生效"
 			    message:(msg ?: @"请检查系统控制服务是否运行") preferredStyle:UIAlertControllerStyleAlert];
@@ -341,7 +347,7 @@ FormatIntSettingValue(const struct ann_setting_desc *d, int32_t val)
                     revertBlock:(nullable dispatch_block_t)revert
 {
 	if ((d->flags & ANN_FLAG_CONFIRM) != 0 && val != d->default_val) {
-		NSString *title = [NSString stringWithFormat:@"确认启用「%s」？", d->title];
+		NSString *title = [NSString stringWithFormat:@"确认启用「%@」？", [NSString stringWithUTF8String:d->title]];
 		NSString *body = (d->flags & ANN_FLAG_REBOOT) != 0
 		    ? @"此项为实验性内核选项，将写入安全白名单并在下次重启时生效。如出现异常，可随时使用「恢复全部出厂默认」清除。"
 		    : @"此项为实验性底层开关，可能改变待机或功耗行为。确认继续吗？";
@@ -384,8 +390,8 @@ FormatIntSettingValue(const struct ann_setting_desc *d, int32_t val)
 {
 	int32_t cur = [[AnnibaleSettingsClient sharedClient] valueForID:d->id];
 	NSString *rangeText = (d->flags & ANN_FLAG_ZERO_OR_RANGE) != 0
-	    ? [NSString stringWithFormat:@"允许输入 0（默认/关闭）或 %d 至 %d", d->min_val, d->max_val]
-	    : [NSString stringWithFormat:@"允许范围：%d 至 %d", d->min_val, d->max_val];
+	    ? [NSString stringWithFormat:@"输入 0 可解除限制，也可输入 %d 至 %d", d->min_val, d->max_val]
+	    : [NSString stringWithFormat:@"请输入 %d 至 %d 之间的整数", d->min_val, d->max_val];
 	UIAlertController *ac = [UIAlertController alertControllerWithTitle:[NSString stringWithUTF8String:d->title]
 	    message:rangeText preferredStyle:UIAlertControllerStyleAlert];
 	[ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
@@ -460,12 +466,14 @@ FormatIntSettingValue(const struct ann_setting_desc *d, int32_t val)
 			cell.selectionStyle = UITableViewCellSelectionStyleNone;
 			UIListContentConfiguration *cfg = [cell defaultContentConfiguration];
 			cfg.text = [NSString stringWithUTF8String:d->title];
-			cfg.secondaryText = [NSString stringWithUTF8String:d->subtitle];
+			BOOL available = [client supportsSettingID:d->id];
+			cfg.secondaryText = available ? [NSString stringWithUTF8String:d->subtitle] : @"当前系统未提供此设置";
 			cfg.secondaryTextProperties.color = UIColor.secondaryLabelColor;
 			cell.contentConfiguration = cfg;
 			UISwitch *sw = [[UISwitch alloc] init];
 			sw.tag = (NSInteger)d->id;
-			sw.on = (cur != 0);
+			sw.enabled = available;
+			sw.on = available && (cur != 0);
 			[sw addTarget:self action:@selector(boolSwitchChanged:) forControlEvents:UIControlEventValueChanged];
 			cell.accessoryView = sw;
 			return cell;
@@ -546,8 +554,14 @@ FormatIntSettingValue(const struct ann_setting_desc *d, int32_t val)
 	}
 	NSInteger resetSec = (_group == ANN_GROUP_DEVELOPER) ? 3 : 2;
 	if (indexPath.section == resetSec) {
-		[[AnnibaleSettingsClient sharedClient] resetGroup:_group completion:^(__unused BOOL ok, __unused BOOL a, __unused BOOL r, __unused NSString *m) {
+		[[AnnibaleSettingsClient sharedClient] resetGroup:_group completion:^(BOOL ok, __unused BOOL a, __unused BOOL r, NSString *m) {
 			[self.tableView reloadData];
+			if (!ok || m.length) {
+				UIAlertController *ac = [UIAlertController alertControllerWithTitle:(ok ? @"已保存默认设置" : @"恢复默认设置失败")
+				    message:m preferredStyle:UIAlertControllerStyleAlert];
+				[ac addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+				[self presentViewController:ac animated:YES completion:nil];
+			}
 		}];
 	}
 }
@@ -556,7 +570,7 @@ FormatIntSettingValue(const struct ann_setting_desc *d, int32_t val)
 
 #pragma mark - Home Screen
 
-@interface AnnibaleHomeViewController : UITableViewController <UISearchResultsUpdating>
+@interface AnnibaleHomeViewController : UITableViewController <UISearchResultsUpdating, UISearchControllerDelegate>
 @end
 
 @implementation AnnibaleHomeViewController {
@@ -567,6 +581,7 @@ FormatIntSettingValue(const struct ann_setting_desc *d, int32_t val)
 	UILabel *_metricsLabel;
 	UILabel *_daemonLabel;
 	UISearchController *_searchController;
+	enum ann_setting_group _pendingSearchGroup;
 	NSArray<NSNumber *> *_filteredIDs;
 }
 
@@ -583,10 +598,12 @@ FormatIntSettingValue(const struct ann_setting_desc *d, int32_t val)
 	self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
 	    initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh target:self action:@selector(manualRefresh)];
 	_filteredIDs = @[];
+	_pendingSearchGroup = ANN_GROUP_COUNT;
 	_searchController = [[UISearchController alloc] initWithSearchResultsController:nil];
+	_searchController.delegate = self;
 	_searchController.searchResultsUpdater = self;
 	_searchController.obscuresBackgroundDuringPresentation = NO;
-	_searchController.searchBar.placeholder = @"搜索 40 项系统与硬件设置";
+	_searchController.searchBar.placeholder = [NSString stringWithFormat:@"搜索 %zu 项系统与硬件设置", ann_settings_count()];
 	self.navigationItem.searchController = _searchController;
 	self.definesPresentationContext = YES;
 	[self buildHeaderCard];
@@ -615,7 +632,8 @@ FormatIntSettingValue(const struct ann_setting_desc *d, int32_t val)
 			NSString *key = [NSString stringWithUTF8String:d->key] ?: @"";
 			if ([title localizedCaseInsensitiveContainsString:q] ||
 			    [sub localizedCaseInsensitiveContainsString:q] ||
-			    [key localizedCaseInsensitiveContainsString:q]) {
+			    [key localizedCaseInsensitiveContainsString:q] ||
+			    [GroupTitles[d->group] localizedCaseInsensitiveContainsString:q] || MatchesOption(d, q)) {
 				[hits addObject:@(d->id)];
 			}
 		}
@@ -703,9 +721,9 @@ FormatIntSettingValue(const struct ann_setting_desc *d, int32_t val)
 		_badgeLabel.textColor = _telemetry.batteryOnly ? UIColor.systemTealColor
 		    : (_telemetry.charging ? UIColor.systemGreenColor : UIColor.secondaryLabelColor);
 		double watts = [_telemetry netPowerWatts];
-		_metricsLabel.text = [NSString stringWithFormat:@"%.2f V · %+d mA (%+.2f W) · 电池 %d°C\n性能悬浮窗：%@ · 循环 %d 次",
+		_metricsLabel.text = [NSString stringWithFormat:@"%.2f V · %+d mA (%+.2f W) · 电池 %d°C\n循环 %d 次",
 		    (double)_telemetry.voltageMv / 1000.0, _telemetry.currentMa, watts, _telemetry.tempC,
-		    HUDModeTitle([client valueForID:ANN_SET_FB_OVERLAY]), _telemetry.cycles];
+		    _telemetry.cycles];
 	} else {
 		_socLabel.text = @"K90";
 		_badgeLabel.text = @"实时遥测就绪";
@@ -771,7 +789,7 @@ FormatIntSettingValue(const struct ann_setting_desc *d, int32_t val)
 	    ? (sm.culprit.length > 0
 	        ? [NSString stringWithFormat:@"检测到 SpringBoard 连续异常退出（%u 次），嫌疑插件：%@。", sm.crashCount, sm.culprit]
 	        : [NSString stringWithFormat:@"检测到 SpringBoard 连续异常退出（%u 次），已暂停全部用户插件。", sm.crashCount])
-	    : @"当前处于单次安全模式启动，重启标记已自动清除，下次正常重启将恢复原有设置。";
+	    : @"当前处于安全模式。下次正常启动时会恢复原有设置。";
 	UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"安全模式恢复"
 	    message:msg preferredStyle:UIAlertControllerStyleActionSheet];
 	[ac addAction:[UIAlertAction actionWithTitle:@"打开无根环境与插件管理" style:UIAlertActionStyleDefault
@@ -807,7 +825,7 @@ FormatIntSettingValue(const struct ann_setting_desc *d, int32_t val)
 		[[AnnibaleSettingsClient sharedClient] resetAllWithCompletion:^(BOOL ok, __unused BOOL ap, __unused BOOL rb, NSString *msg) {
 			[self manualRefresh];
 			UIAlertController *done = [UIAlertController alertControllerWithTitle:(ok ? @"已恢复出厂默认" : @"重置失败")
-			    message:(ok ? @"运行时项已立即恢复，NVRAM 启动覆盖已清空。" : (msg ?: @""))
+			    message:(msg ?: (ok ? @"已恢复运行时选项，重启后使用默认启动参数。" : @"请刷新后重试。"))
 			    preferredStyle:UIAlertControllerStyleAlert];
 			[done addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
 			[self presentViewController:done animated:YES completion:nil];
@@ -880,7 +898,7 @@ FormatIntSettingValue(const struct ann_setting_desc *d, int32_t val)
 {
 	if ([self isSearching]) return (_filteredIDs.count > 0) ? (NSInteger)_filteredIDs.count : 1;
 	NSInteger ls = [self logicalSection:section];
-	if (ls == 0) return 3;
+	if (ls == 0) return 5;
 	if (ls == 1) return 4;
 	if (ls == 2) return 2;
 	if (ls == 3) return 2;
@@ -907,7 +925,13 @@ FormatIntSettingValue(const struct ann_setting_desc *d, int32_t val)
 		if (d != NULL) {
 			int32_t cur = [client valueForID:sid];
 			cfg.text = [NSString stringWithUTF8String:d->title];
-			cfg.secondaryText = [NSString stringWithFormat:@"%s · 当前值 %d", d->subtitle, cur];
+			if (![client supportsSettingID:sid]) {
+				cfg.secondaryText = @"当前系统未提供此设置";
+			} else if (sid == ANN_SET_FB_OVERLAY_ITEMS) {
+				cfg.secondaryText = OverlaySelectionTitle(cur);
+			} else {
+				cfg.secondaryText = [NSString stringWithFormat:@"%@ · %@", GroupTitles[d->group], SearchValue(d, cur)];
+			}
 			cfg.secondaryTextProperties.color = UIColor.secondaryLabelColor;
 		}
 		cell.contentConfiguration = cfg;
@@ -978,31 +1002,41 @@ FormatIntSettingValue(const struct ann_setting_desc *d, int32_t val)
 	cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
 
 	if (ls == 0 && indexPath.row == 0) {
-		cfg.text = @"电源与性能悬浮窗";
-		cfg.secondaryText = HUDModeTitle([client valueForID:ANN_SET_FB_OVERLAY]);
-		cfg.image = [UIImage systemImageNamed:@"gauge.with.dots.needle.67percent"];
+		cfg.text = GroupTitles[ANN_GROUP_POWER_HUD];
+		cfg.secondaryText = _telemetry.batteryPresent ? [_telemetry powerBadgeText] : nil;
+		cfg.image = [UIImage systemImageNamed:@"battery.100percent"];
 		cfg.imageProperties.tintColor = UIColor.systemGreenColor;
 	} else if (ls == 0 && indexPath.row == 1) {
+		cfg.text = GroupTitles[ANN_GROUP_PERFORMANCE];
+		cfg.secondaryText = @"应用启动、帧时序、CPU";
+		cfg.image = [UIImage systemImageNamed:@"cpu"];
+		cfg.imageProperties.tintColor = UIColor.systemBlueColor;
+	} else if (ls == 0 && indexPath.row == 2) {
+		cfg.text = GroupTitles[ANN_GROUP_OVERLAY];
+		cfg.secondaryText = HUDModeTitle([client valueForID:ANN_SET_FB_OVERLAY]);
+		cfg.image = [UIImage systemImageNamed:@"gauge.with.dots.needle.67percent"];
+		cfg.imageProperties.tintColor = UIColor.systemOrangeColor;
+	} else if (ls == 0 && indexPath.row == 3) {
 		struct ann_island_rect r = [client currentIsland];
-		cfg.text = @"灵动岛与显示遮罩";
+		cfg.text = GroupTitles[ANN_GROUP_DISPLAY_ISLAND];
 		cfg.secondaryText = r.enabled ? [NSString stringWithFormat:@"%d×%d", r.w, r.h] : @"已关闭";
 		cfg.image = [UIImage systemImageNamed:@"capsule.portrait.tophalf.filled"];
 		cfg.imageProperties.tintColor = UIColor.systemIndigoColor;
-	} else if (ls == 0 && indexPath.row == 2) {
+	} else if (ls == 0 && indexPath.row == 4) {
 		struct ann_fod_config f = [client currentFOD];
-		cfg.text = @"Touch ID 屏下样式";
+		cfg.text = GroupTitles[ANN_GROUP_TOUCHID_UI];
 		cfg.secondaryText = [NSString stringWithUTF8String:ann_fod_style_title(f.style)];
 		cfg.image = [UIImage systemImageNamed:@"touchid"];
 		cfg.imageProperties.tintColor = UIColor.systemCyanColor;
 	} else if (ls == 1 && indexPath.row == 0) {
-		cfg.text = @"常规硬件与系统特性";
+		cfg.text = GroupTitles[ANN_GROUP_GENERAL];
 		cfg.secondaryText = @"天气、Wi-Fi、外设";
 		cfg.image = [UIImage systemImageNamed:@"switch.2"];
 		cfg.imageProperties.tintColor = UIColor.systemBlueColor;
 	} else if (ls == 1 && indexPath.row == 1) {
 		AnnibaleJBState *jb = client.jbState;
 		cfg.text = @"无根环境与插件管理";
-		cfg.secondaryText = jb.tweaksEffective ? @"插件已启用" : (jb.jbEnabled ? @"/var/jb 已开启" : @"已关闭");
+		cfg.secondaryText = jb.tweaksEffective ? @"插件已启用" : (jb.jbLinked ? @"已开启" : @"已关闭");
 		cfg.image = [UIImage systemImageNamed:@"puzzlepiece.extension.fill"];
 		cfg.imageProperties.tintColor = UIColor.systemPurpleColor;
 	} else if (ls == 1 && indexPath.row == 2) {
@@ -1016,7 +1050,7 @@ FormatIntSettingValue(const struct ann_setting_desc *d, int32_t val)
 		cfg.image = [UIImage systemImageNamed:@"doc.text.magnifyingglass"];
 		cfg.imageProperties.tintColor = UIColor.systemTealColor;
 	} else if (ls == 2 && indexPath.row == 0) {
-		cfg.text = @"开发者与实验选项";
+		cfg.text = GroupTitles[ANN_GROUP_DEVELOPER];
 		cfg.secondaryText = client.stagedBootargs.length > 0 ? @"已配置" : @"默认";
 		cfg.image = [UIImage systemImageNamed:@"wrench.and.screwdriver.fill"];
 		cfg.imageProperties.tintColor = UIColor.systemOrangeColor;
@@ -1030,6 +1064,45 @@ FormatIntSettingValue(const struct ann_setting_desc *d, int32_t val)
 	return cell;
 }
 
+- (void)openGroup:(enum ann_setting_group)group
+{
+	UIViewController *page;
+	switch (group) {
+	case ANN_GROUP_POWER_HUD:
+		page = [[AnnibalePowerViewController alloc] init];
+		break;
+	case ANN_GROUP_PERFORMANCE:
+		page = [[AnnibaleCatalogSectionViewController alloc] initWithGroup:group title:GroupTitles[group]];
+		break;
+	case ANN_GROUP_OVERLAY:
+		page = [[AnnibaleOverlayViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+		break;
+	case ANN_GROUP_DISPLAY_ISLAND:
+		page = [[AnnibaleIslandViewController alloc] init];
+		break;
+	case ANN_GROUP_TOUCHID_UI:
+		page = [[AnnibaleFODViewController alloc] init];
+		break;
+	case ANN_GROUP_GENERAL:
+		page = [[AnnibaleCatalogSectionViewController alloc] initWithGroup:group title:GroupTitles[group]];
+		break;
+	case ANN_GROUP_DEVELOPER:
+		page = [[AnnibaleCatalogSectionViewController alloc] initWithGroup:group title:GroupTitles[group]];
+		break;
+	default:
+		return;
+	}
+	[self.navigationController pushViewController:page animated:YES];
+}
+
+- (void)didDismissSearchController:(__unused UISearchController *)searchController
+{
+	if (_pendingSearchGroup == ANN_GROUP_COUNT) return;
+	enum ann_setting_group group = _pendingSearchGroup;
+	_pendingSearchGroup = ANN_GROUP_COUNT;
+	[self openGroup:group];
+}
+
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
 {
 	[tableView deselectRowAtIndexPath:indexPath animated:YES];
@@ -1039,44 +1112,21 @@ FormatIntSettingValue(const struct ann_setting_desc *d, int32_t val)
 		enum ann_setting_id sid = (enum ann_setting_id)_filteredIDs[(NSUInteger)indexPath.row].integerValue;
 		const struct ann_setting_desc *d = ann_settings_desc(sid);
 		if (d == NULL) return;
+		_pendingSearchGroup = d->group;
 		_searchController.active = NO;
-		switch (d->group) {
-		case ANN_GROUP_POWER_HUD:
-			[self.navigationController pushViewController:[[AnnibalePowerHudViewController alloc] init] animated:YES];
-			break;
-		case ANN_GROUP_DISPLAY_ISLAND:
-			[self.navigationController pushViewController:[[AnnibaleIslandViewController alloc] init] animated:YES];
-			break;
-		case ANN_GROUP_TOUCHID_UI:
-			[self.navigationController pushViewController:[[AnnibaleFODViewController alloc] init] animated:YES];
-			break;
-		case ANN_GROUP_GENERAL:
-			[self.navigationController pushViewController:
-			    [[AnnibaleCatalogSectionViewController alloc] initWithGroup:ANN_GROUP_GENERAL title:@"常规硬件与系统特性"]
-			    animated:YES];
-			break;
-		default:
-			[self.navigationController pushViewController:
-			    [[AnnibaleCatalogSectionViewController alloc] initWithGroup:ANN_GROUP_DEVELOPER title:@"开发者与实验选项"]
-			    animated:YES];
-			break;
-		}
 		return;
 	}
 
 	NSInteger ls = [self logicalSection:indexPath.section];
 	if (ls == -2) {
 		[self presentSafeModeRecoveryActions];
-	} else if (ls == 0 && indexPath.row == 0) {
-		[self.navigationController pushViewController:[[AnnibalePowerHudViewController alloc] init] animated:YES];
-	} else if (ls == 0 && indexPath.row == 1) {
-		[self.navigationController pushViewController:[[AnnibaleIslandViewController alloc] init] animated:YES];
-	} else if (ls == 0 && indexPath.row == 2) {
-		[self.navigationController pushViewController:[[AnnibaleFODViewController alloc] init] animated:YES];
+	} else if (ls == 0) {
+		static const enum ann_setting_group groups[] = {
+			ANN_GROUP_POWER_HUD, ANN_GROUP_PERFORMANCE, ANN_GROUP_OVERLAY, ANN_GROUP_DISPLAY_ISLAND, ANN_GROUP_TOUCHID_UI,
+		};
+		[self openGroup:groups[indexPath.row]];
 	} else if (ls == 1 && indexPath.row == 0) {
-		[self.navigationController pushViewController:
-		    [[AnnibaleCatalogSectionViewController alloc] initWithGroup:ANN_GROUP_GENERAL title:@"常规硬件与系统特性"]
-		    animated:YES];
+		[self openGroup:ANN_GROUP_GENERAL];
 	} else if (ls == 1 && indexPath.row == 1) {
 		[self.navigationController pushViewController:[[AnnibaleRootlessViewController alloc] init] animated:YES];
 	} else if (ls == 1 && indexPath.row == 2) {
@@ -1084,9 +1134,7 @@ FormatIntSettingValue(const struct ann_setting_desc *d, int32_t val)
 	} else if (ls == 1 && indexPath.row == 3) {
 		[self.navigationController pushViewController:[[AnnibaleDiagViewController alloc] init] animated:YES];
 	} else if (ls == 2 && indexPath.row == 0) {
-		[self.navigationController pushViewController:
-		    [[AnnibaleCatalogSectionViewController alloc] initWithGroup:ANN_GROUP_DEVELOPER title:@"开发者与实验选项"]
-		    animated:YES];
+		[self openGroup:ANN_GROUP_DEVELOPER];
 	} else if (ls == 2 && indexPath.row == 1) {
 		[self.navigationController pushViewController:[[AnnibaleDeviceInfoViewController alloc] init] animated:YES];
 	} else if (ls == 3 && indexPath.row == 0) {

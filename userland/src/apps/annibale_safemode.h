@@ -59,6 +59,7 @@ struct ann_jb_state {
 	bool jb_enabled;
 	bool jb_present;
 	bool jb_linked;
+	bool jb_conflict;
 	bool injector_installed;
 	bool tweaks_enabled;
 	bool tweaks_effective;

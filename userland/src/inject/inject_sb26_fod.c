@@ -70,10 +70,10 @@ static int fod_style_tok = NOTIFY_TOKEN_INVALID;
 static uint32_t fod_cur_state;
 static uint32_t fod_built_style = UINT32_MAX;
 static struct ann_fod_config fod_cfg = {
-	.style = ANN_FOD_STYLE_CLASSIC,
+	.style = ANN_FOD_STYLE_DEF,
 	.scale_pct = ANN_FOD_SCALE_DEF,
 	.opacity_pct = ANN_FOD_OPACITY_DEF,
-	.color_preset = ANN_FOD_COLOR_CYAN,
+	.color_preset = ANN_FOD_COLOR_DEF,
 };
 static dispatch_source_t fod_watchdog;
 static bool fod_watchdog_running;
@@ -82,10 +82,10 @@ static void
 fod_unpack_style_bits(uint64_t packed, struct ann_fod_config *out)
 {
 	if ((packed & 0xfULL) != ANN_FOD_NOTIFY_MAGIC) {
-		out->style = ANN_FOD_STYLE_CLASSIC;
+		out->style = ANN_FOD_STYLE_DEF;
 		out->scale_pct = ANN_FOD_SCALE_DEF;
 		out->opacity_pct = ANN_FOD_OPACITY_DEF;
-		out->color_preset = ANN_FOD_COLOR_CYAN;
+		out->color_preset = ANN_FOD_COLOR_DEF;
 		return;
 	}
 	uint32_t style = (uint32_t)((packed >> 4) & 0xfu);
@@ -93,10 +93,10 @@ fod_unpack_style_bits(uint64_t packed, struct ann_fod_config *out)
 	uint32_t opacity = (uint32_t)((packed >> 16) & 0xffu);
 	uint32_t color = (uint32_t)((packed >> 24) & 0xfu);
 
-	out->style = style < ANN_FOD_STYLE_COUNT ? style : ANN_FOD_STYLE_CLASSIC;
+	out->style = style < ANN_FOD_STYLE_COUNT ? style : ANN_FOD_STYLE_DEF;
 	out->scale_pct = (scale >= ANN_FOD_SCALE_MIN && scale <= ANN_FOD_SCALE_MAX) ? scale : ANN_FOD_SCALE_DEF;
 	out->opacity_pct = (opacity >= ANN_FOD_OPACITY_MIN && opacity <= ANN_FOD_OPACITY_MAX) ? opacity : ANN_FOD_OPACITY_DEF;
-	out->color_preset = color < ANN_FOD_COLOR_COUNT ? color : ANN_FOD_COLOR_CYAN;
+	out->color_preset = color < ANN_FOD_COLOR_COUNT ? color : ANN_FOD_COLOR_DEF;
 }
 
 static struct fod_palette
@@ -104,6 +104,7 @@ fod_palette_for(uint32_t preset)
 {
 	switch (preset) {
 	case ANN_FOD_COLOR_WHITE:
+	default:
 		return (struct fod_palette){
 			.accent    = { 0.94, 0.96, 0.99, 1.0 },
 			.highlight = { 1.00, 1.00, 1.00, 1.0 },
@@ -128,7 +129,6 @@ fod_palette_for(uint32_t preset)
 			.shadow    = { 0.52, 0.30, 0.02, 1.0 },
 		};
 	case ANN_FOD_COLOR_CYAN:
-	default:
 		return (struct fod_palette){
 			.accent    = { 0.05, 0.65, 0.91, 1.0 },
 			.highlight = { 0.49, 0.83, 0.99, 1.0 },

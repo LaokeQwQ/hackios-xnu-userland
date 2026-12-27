@@ -20,6 +20,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -31,6 +32,7 @@
 #include <sys/time.h>
 #include <sys/ucred.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -51,6 +53,7 @@ struct ann_backend_ops {
 	int (*nvram_set_str)(void *opaque, const char *key, const char *val);
 	int (*mescal_set_enabled)(void *opaque, const char *flag_path, bool enabled);
 	int (*read_serial)(void *opaque, char *buf, size_t cap);
+	int (*manage_packages)(void *opaque, bool install);
 	int64_t (*now_epoch_sec)(void *opaque);
 	void *opaque;
 };
@@ -59,6 +62,7 @@ struct ann_apply_stats {
 	uint32_t applied_ok;
 	uint32_t applied_skipped;
 	uint32_t applied_err;
+	int first_error;
 };
 
 struct ann_daemon_ctx {
@@ -74,6 +78,9 @@ struct ann_daemon_ctx {
 	struct ann_jb_paths jb_paths;
 	bool boot_safemode;
 	bool boot_safe_gfx;
+	pthread_t package_thread;
+	int package_fd;
+	bool package_busy, package_joinable, package_install;
 	uid_t extra_allowed_uid; /* 0 on device (allows 0 & 501 only); test uid in host tests */
 	bool enforce_peercred;
 	struct ann_settings_state state;
@@ -228,16 +235,13 @@ darwin_nvram_set_str(void *opaque, const char *key, const char *val)
 		return ENOMEM;
 	}
 	kern_return_t kr;
+	bool one_shot = strcmp(key, ANN_SAFEMODE_NVRAM_KEY) == 0;
 	if (val[0] == '\0') {
-		kr = set_cf_prop(options, CFSTR("IONVRAM-DELETE-PROPERTY"), cfKey);
+		kr = set_cf_prop(options, CFSTR("IONVRAM-DELETEWRET-PROPERTY"), cfKey);
 		if (kr == kIOReturnNotFound) {
 			CFRelease(cfKey);
 			IOObjectRelease(options);
 			return 0;
-		}
-		if (kr != KERN_SUCCESS) {
-			/* Fallback: write empty string if delete key is rejected for another reason. */
-			kr = set_cf_prop(options, cfKey, CFSTR(""));
 		}
 	} else {
 		CFStringRef cfVal = CFStringCreateWithCString(kCFAllocatorDefault, val, kCFStringEncodingUTF8);
@@ -250,7 +254,9 @@ darwin_nvram_set_str(void *opaque, const char *key, const char *val)
 		CFRelease(cfVal);
 	}
 	if (kr == KERN_SUCCESS) {
-		(void)set_cf_prop(options, CFSTR("IONVRAM-SYNCNOW-PROPERTY"), cfKey);
+		/* IODTNVRAM can throttle SYNCNOW and still report success. */
+		CFStringRef sync = one_shot ? CFSTR("IONVRAM-FORCESYNCNOW-PROPERTY") : CFSTR("IONVRAM-SYNCNOW-PROPERTY");
+		kr = set_cf_prop(options, sync, cfKey);
 	}
 	CFRelease(cfKey);
 	IOObjectRelease(options);
@@ -258,6 +264,7 @@ darwin_nvram_set_str(void *opaque, const char *key, const char *val)
 }
 
 static int darwin_read_serial(void *opaque, char *buf, size_t cap);
+static int darwin_manage_packages(void *opaque, bool install);
 
 #endif /* !ANN_SETTINGSD_NO_DARWIN_IO */
 
@@ -328,6 +335,7 @@ ann_daemon_ctx_init(struct ann_daemon_ctx *ctx)
 	ctx->ops.notify_publish_u64 = darwin_notify_publish_u64;
 	ctx->ops.nvram_set_str = darwin_nvram_set_str;
 	ctx->ops.read_serial = darwin_read_serial;
+	ctx->ops.manage_packages = darwin_manage_packages;
 #endif
 	ctx->ops.mescal_set_enabled = default_mescal_set_enabled;
 }
@@ -425,6 +433,7 @@ record_apply_rc(struct ann_apply_stats *stats, int rc)
 	} else if (err_is_unsupported(rc)) {
 		stats->applied_skipped++;
 	} else {
+		if (!stats->first_error) stats->first_error = rc;
 		stats->applied_err++;
 	}
 }
@@ -440,23 +449,15 @@ island_is_factory_default(const struct ann_settings_state *st)
 	    st->values[ANN_SET_FB_ISLAND_R] == ANN_ISLAND_DEF_R;
 }
 
-/*
- * Apply settings across delivery channels, optionally restricted to one group
- * (filter_group == ANN_GROUP_COUNT applies all groups).
- * When is_boot == true: zero redundant flash/NVRAM/sysctl writes on factory defaults —
- * replays only customized runtime sysctls and island geometry, publishes FOD style to
- * in-memory notifyd, and reconciles MESCAL flag without touching NVRAM.
- * When is_boot == false (RESET_ALL / RESET_GROUP): explicitly writes target channels
- * belonging to filter_group back to defaults (touching NVRAM only if sync_nvram is true).
- */
+/* Replay only customized runtime values at boot. A reset applies defaults to
+ * every supported channel in the group before committing the boot arguments. */
 static void
-ann_settingsd_apply_all(struct ann_daemon_ctx *ctx, bool is_boot, bool sync_nvram,
+ann_settingsd_apply_all(struct ann_daemon_ctx *ctx, bool is_boot,
     enum ann_setting_group filter_group, struct ann_apply_stats *out_stats)
 {
-	struct ann_apply_stats st = { 0, 0, 0 };
+	struct ann_apply_stats st = { 0 };
 	bool did_island = false;
 	bool did_fod = false;
-	bool did_bootargs = false;
 
 	for (size_t i = 0; i < ANN_SET_COUNT; i++) {
 		const struct ann_setting_desc *d = ann_settings_desc((enum ann_setting_id)i);
@@ -487,12 +488,6 @@ ann_settingsd_apply_all(struct ann_daemon_ctx *ctx, bool is_boot, bool sync_nvra
 			}
 			break;
 		case ANN_DELIV_BOOT_ARG:
-			if (!did_bootargs) {
-				did_bootargs = true;
-				if (sync_nvram) {
-					record_apply_rc(&st, apply_bootargs(ctx));
-				}
-			}
 			break;
 		case ANN_DELIV_SYSCTL_INT:
 			if (is_boot && ctx->state.values[i] == d->default_val) {
@@ -760,63 +755,43 @@ ann_settingsd_handle_request(struct ann_daemon_ctx *ctx, const char *req_in, cha
 		return;
 	}
 
-	if (strcmp(argv[0], "RESET_GROUP") == 0 && argc == 2) {
-		enum ann_setting_group grp;
-		if (!ann_group_from_name(argv[1], &grp)) {
+	bool reset_all = argc == 1 && !strcmp(argv[0], "RESET_ALL");
+	if (reset_all || (argc == 2 && !strcmp(argv[0], "RESET_GROUP"))) {
+		enum ann_setting_group grp = ANN_GROUP_COUNT;
+		if (!reset_all && !ann_group_from_name(argv[1], &grp)) {
 			snprintf(resp, resp_cap, "ERR %d unknown_group\n", ENOENT);
 			return;
 		}
+		refresh_live_runtime_only(ctx);
 		struct ann_settings_state prev = ctx->state;
-		ann_settings_reset_group(&ctx->state, grp);
-		bool group_has_bootargs = (grp == ANN_GROUP_GENERAL || grp == ANN_GROUP_DEVELOPER);
-		if (group_has_bootargs) {
-			int nv_rc = apply_bootargs(ctx);
-			if (nv_rc != 0) {
-				ctx->state = prev;
-				snprintf(resp, resp_cap, "ERR %d apply_failed\n", nv_rc);
-				return;
-			}
-		}
-		int save_rc = ann_settings_save_plist(ctx->plist_path, &ctx->state);
-		if (save_rc != 0) {
-			ctx->state = prev;
-			if (group_has_bootargs) {
-				(void)apply_bootargs(ctx);
-			}
-			snprintf(resp, resp_cap, "ERR %d save_failed\n", save_rc);
-			return;
-		}
-		struct ann_apply_stats st;
-		ann_settingsd_apply_all(ctx, false, false, grp, &st);
-		if (group_has_bootargs) {
-			record_apply_rc(&st, 0);
-		}
-		snprintf(resp, resp_cap, "OK group=%s applied_ok=%u skipped=%u\n",
-		    argv[1], st.applied_ok, st.applied_skipped);
-		return;
-	}
+		if (reset_all) ann_settings_init_defaults(&ctx->state);
+		else ann_settings_reset_group(&ctx->state, grp);
 
-	if (strcmp(argv[0], "RESET_ALL") == 0 && argc == 1) {
-		struct ann_settings_state prev = ctx->state;
-		ann_settings_init_defaults(&ctx->state);
-		int nv_rc = apply_bootargs(ctx);
-		if (nv_rc != 0) {
-			ctx->state = prev;
-			snprintf(resp, resp_cap, "ERR %d apply_failed\n", nv_rc);
-			return;
-		}
-		int save_rc = ann_settings_save_plist(ctx->plist_path, &ctx->state);
-		if (save_rc != 0) {
-			ctx->state = prev;
-			(void)apply_bootargs(ctx);
-			snprintf(resp, resp_cap, "ERR %d save_failed\n", save_rc);
-			return;
-		}
 		struct ann_apply_stats st;
-		ann_settingsd_apply_all(ctx, false, false, ANN_GROUP_COUNT, &st);
-		record_apply_rc(&st, 0);
-		snprintf(resp, resp_cap, "OK applied_ok=%u skipped=%u\n",
-		    st.applied_ok, st.applied_skipped);
+		ann_settingsd_apply_all(ctx, false, grp, &st);
+		int rc = st.first_error;
+		bool wrote_bootargs = false;
+		if (!rc && ann_group_has_bootargs(grp)) {
+			rc = apply_bootargs(ctx);
+			wrote_bootargs = rc == 0;
+			if (wrote_bootargs) st.applied_ok++;
+		}
+		const char *failure = rc ? "apply_failed" : "save_failed";
+		if (!rc) rc = ann_settings_save_plist(ctx->plist_path, &ctx->state);
+		if (rc) {
+			ctx->state = prev;
+			struct ann_apply_stats restored;
+			ann_settingsd_apply_all(ctx, false, grp, &restored);
+			if (wrote_bootargs && apply_bootargs(ctx)) restored.applied_err++;
+			snprintf(resp, resp_cap, "ERR %d %s rollback_errors=%u\n", rc, failure, restored.applied_err);
+			return;
+		}
+		if (reset_all) {
+			snprintf(resp, resp_cap, "OK applied_ok=%u skipped=%u\n", st.applied_ok, st.applied_skipped);
+		} else {
+			snprintf(resp, resp_cap, "OK group=%s applied_ok=%u skipped=%u\n",
+			    argv[1], st.applied_ok, st.applied_skipped);
+		}
 		return;
 	}
 
@@ -898,6 +873,8 @@ write_all(int fd, const char *buf, size_t len)
 	return 0;
 }
 
+#include "annibale_settingsd_packages.inc"
+
 static void
 serve_client(struct ann_daemon_ctx *ctx, int cfd)
 {
@@ -943,6 +920,7 @@ serve_client(struct ann_daemon_ctx *ctx, int cfd)
 		return;
 	}
 	req[pos] = '\0';
+	if (route_package_request(ctx, cfd, req)) return;
 
 	const size_t resp_cap = 40960;
 	char *resp = malloc(resp_cap);
@@ -1024,6 +1002,10 @@ ann_settingsd_serve_fd(struct ann_daemon_ctx *ctx, int sfd)
 		serve_client(ctx, cfd);
 		close(cfd);
 	}
+	if (ctx->package_joinable) {
+		(void)pthread_join(ctx->package_thread, NULL);
+		ctx->package_joinable = false;
+	}
 	return 0;
 }
 
@@ -1102,7 +1084,7 @@ main(int argc, char **argv)
 		(void)ann_settingsd_load_and_apply_boot(&ctx);
 		printf("applied_ok=%u applied_skipped=%u applied_err=%u\n",
 		    ctx.last_boot.applied_ok, ctx.last_boot.applied_skipped, ctx.last_boot.applied_err);
-		return 0;
+		return ctx.last_boot.applied_err != 0;
 	}
 
 	(void)ann_settings_load_plist(ctx.plist_path, &ctx.state);

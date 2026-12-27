@@ -70,6 +70,24 @@ ann_group_from_name(const char *name, enum ann_setting_group *out_group)
 	return false;
 }
 
+bool
+ann_group_has_bootargs(enum ann_setting_group group)
+{
+	for (size_t i = 0; i < ANN_SET_COUNT; i++) {
+		if (kCatalog[i].delivery == ANN_DELIV_BOOT_ARG &&
+		    (group == ANN_GROUP_COUNT || kCatalog[i].group == group)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+uint8_t
+ann_overlay_items(int32_t mode, uint8_t stored)
+{
+	return stored != 0 ? stored : (mode == 2 ? 0xe1u : 0xffu);
+}
+
 void
 ann_settings_init_defaults(struct ann_settings_state *st)
 {
@@ -334,10 +352,10 @@ ann_settings_set_fod(struct ann_settings_state *st, const struct ann_fod_config 
 uint64_t
 ann_fod_pack(const struct ann_fod_config *cfg)
 {
-	uint32_t style = cfg != NULL && cfg->style < ANN_FOD_STYLE_COUNT ? cfg->style : ANN_FOD_STYLE_CLASSIC;
+	uint32_t style = cfg != NULL && cfg->style < ANN_FOD_STYLE_COUNT ? cfg->style : ANN_FOD_STYLE_DEF;
 	uint32_t scale = cfg != NULL ? cfg->scale_pct : ANN_FOD_SCALE_DEF;
 	uint32_t opacity = cfg != NULL ? cfg->opacity_pct : ANN_FOD_OPACITY_DEF;
-	uint32_t color = cfg != NULL && cfg->color_preset < ANN_FOD_COLOR_COUNT ? cfg->color_preset : ANN_FOD_COLOR_CYAN;
+	uint32_t color = cfg != NULL && cfg->color_preset < ANN_FOD_COLOR_COUNT ? cfg->color_preset : ANN_FOD_COLOR_DEF;
 
 	if (scale < ANN_FOD_SCALE_MIN) scale = ANN_FOD_SCALE_MIN;
 	if (scale > ANN_FOD_SCALE_MAX) scale = ANN_FOD_SCALE_MAX;
@@ -358,10 +376,10 @@ ann_fod_unpack(uint64_t packed, struct ann_fod_config *out)
 		return;
 	}
 	if ((packed & 0xfULL) != ANN_FOD_NOTIFY_MAGIC) {
-		out->style = ANN_FOD_STYLE_CLASSIC;
+		out->style = ANN_FOD_STYLE_DEF;
 		out->scale_pct = ANN_FOD_SCALE_DEF;
 		out->opacity_pct = ANN_FOD_OPACITY_DEF;
-		out->color_preset = ANN_FOD_COLOR_CYAN;
+		out->color_preset = ANN_FOD_COLOR_DEF;
 		return;
 	}
 	uint32_t style = (uint32_t)((packed >> 4) & 0xfu);
@@ -369,10 +387,10 @@ ann_fod_unpack(uint64_t packed, struct ann_fod_config *out)
 	uint32_t opacity = (uint32_t)((packed >> 16) & 0xffu);
 	uint32_t color = (uint32_t)((packed >> 24) & 0xfu);
 
-	out->style = style < ANN_FOD_STYLE_COUNT ? style : ANN_FOD_STYLE_CLASSIC;
+	out->style = style < ANN_FOD_STYLE_COUNT ? style : ANN_FOD_STYLE_DEF;
 	out->scale_pct = (scale >= ANN_FOD_SCALE_MIN && scale <= ANN_FOD_SCALE_MAX) ? scale : ANN_FOD_SCALE_DEF;
 	out->opacity_pct = (opacity >= ANN_FOD_OPACITY_MIN && opacity <= ANN_FOD_OPACITY_MAX) ? opacity : ANN_FOD_OPACITY_DEF;
-	out->color_preset = color < ANN_FOD_COLOR_COUNT ? color : ANN_FOD_COLOR_CYAN;
+	out->color_preset = color < ANN_FOD_COLOR_COUNT ? color : ANN_FOD_COLOR_DEF;
 }
 
 bool

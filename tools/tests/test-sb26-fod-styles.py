@@ -30,6 +30,7 @@ HARNESS_M = r'''
 #include <string.h>
 #include <notify.h>
 #include <sys/sysctl.h>
+#include "annibale_fod_render.h"
 
 /* Mock state captured from inject_sb26_fod.c */
 static int g_fp_target_val = -1;
@@ -217,15 +218,27 @@ int main(void) {
         fod_notify_tok = 101;
         fod_style_tok = 102;
 
-        /* 1. Classic style (default) + HUD Ready -> visible & fp_lock_target=1 */
-        g_notify_style_state = 0; /* uninitialized -> Classic 100% 100% Cyan */
+        assert(fod_cfg.style == ANN_FOD_STYLE_MINIMAL_RING && fod_cfg.color_preset == ANN_FOD_COLOR_WHITE);
+        g_notify_style_state = 0;
         g_notify_hud_state = 1;   /* ready */
         fod_sync_style_from_notify();
         fod_sync_from_notify();
-        assert(fod_cfg.style == ANN_FOD_STYLE_CLASSIC);
+        assert(fod_built_style == ANN_FOD_STYLE_MINIMAL_RING && fod_cfg.color_preset == ANN_FOD_COLOR_WHITE);
+        struct ann_fod_palette preview = ann_fod_palette_for(ANN_FOD_COLOR_WHITE);
+        struct fod_palette lock = fod_palette_for(fod_cfg.color_preset);
+        assert(preview.accent.r == lock.accent.r && preview.accent.g == lock.accent.g && preview.accent.b == lock.accent.b);
+        assert(strcmp(ann_fod_style_title(UINT32_MAX), ann_fod_style_title(ANN_FOD_STYLE_MINIMAL_RING)) == 0);
+        assert(strcmp(ann_fod_color_title(UINT32_MAX), ann_fod_color_title(ANN_FOD_COLOR_WHITE)) == 0);
         assert(g_last_root_hidden == 0);
         assert(g_fp_target_val == 1);
         assert(g_wave_anim_count >= 2);
+
+        g_notify_style_state = 0x00646405ULL;
+        fod_sync_style_from_notify();
+        assert(fod_built_style == ANN_FOD_STYLE_CLASSIC && fod_cfg.color_preset == ANN_FOD_COLOR_CYAN);
+        g_notify_style_state = 0x0f6464f5ULL;
+        fod_sync_style_from_notify();
+        assert(fod_built_style == ANN_FOD_STYLE_MINIMAL_RING && fod_cfg.color_preset == ANN_FOD_COLOR_WHITE);
 
         /* 2. Switch live to Minimal Ring (1) at 120% scale, 80% opacity, Blue (2) */
         struct ann_fod_config cfg = { ANN_FOD_STYLE_MINIMAL_RING, 120, 80, ANN_FOD_COLOR_BLUE };

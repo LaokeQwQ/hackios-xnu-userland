@@ -65,6 +65,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) BOOL jbEnabled;
 @property (nonatomic, assign) BOOL jbPresent;
 @property (nonatomic, assign) BOOL jbLinked;
+@property (nonatomic, assign) BOOL prefixInUse;
+@property (nonatomic, assign) BOOL installerAvailable;
 @property (nonatomic, assign) BOOL injectorInstalled;
 @property (nonatomic, assign) BOOL tweaksEnabled;
 @property (nonatomic, assign) BOOL tweaksEffective;
@@ -103,6 +105,7 @@ typedef void (^AnnibaleCrashReadCompletion)(BOOL ok, uint32_t redactedCount, NSS
 + (instancetype)sharedClient;
 
 - (struct ann_settings_state)currentState;
+- (BOOL)supportsSettingID:(enum ann_setting_id)settingID;
 - (int32_t)valueForID:(enum ann_setting_id)settingID;
 - (struct ann_island_rect)currentIsland;
 - (struct ann_fod_config)currentFOD;
@@ -128,6 +131,7 @@ typedef void (^AnnibaleCrashReadCompletion)(BOOL ok, uint32_t redactedCount, NSS
 - (void)setSafeModeLevel:(int)level completion:(nullable AnnibaleActionCompletion)completion;
 - (void)clearSafeModeWithCompletion:(nullable AnnibaleActionCompletion)completion;
 - (void)setJBEnabled:(BOOL)enabled completion:(nullable AnnibaleActionCompletion)completion;
+- (void)installJBWithCompletion:(nullable AnnibaleActionCompletion)completion;
 - (void)setTweaksEnabled:(BOOL)enabled completion:(nullable AnnibaleActionCompletion)completion;
 - (void)wipeJBWithCompletion:(nullable AnnibaleActionCompletion)completion;
 - (void)fetchDeviceInfoWithCompletion:(nullable AnnibaleDeviceInfoCompletion)completion;

@@ -251,16 +251,27 @@ enum island_geom_row {
 	[self applyRow:(int)stepper.tag value:(int32_t)lround(stepper.value) commit:YES];
 }
 
-- (void)fbStillChanged:(UISegmentedControl *)seg
+- (void)applyDisplaySetting:(enum ann_setting_id)sid value:(int32_t)value
 {
-	int32_t v = (int32_t)seg.selectedSegmentIndex;
-	[[AnnibaleSettingsClient sharedClient] setSettingID:ANN_SET_FB_STILL value:v completion:nil];
+	[[AnnibaleSettingsClient sharedClient] setSettingID:sid value:value
+	    completion:^(BOOL ok, BOOL applied, __unused BOOL reboot, NSString *msg) {
+		if (ok && applied) return;
+		[self.tableView reloadData];
+		UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"显示设置未生效"
+		    message:msg ?: @"请检查系统控制服务是否运行。" preferredStyle:UIAlertControllerStyleAlert];
+		[ac addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+		[self presentViewController:ac animated:YES completion:nil];
+	}];
 }
 
-- (void)displayBoolChanged:(UISwitch *)sw
+- (void)fbStillChanged:(UISegmentedControl *)seg
 {
-	enum ann_setting_id sid = (enum ann_setting_id)sw.tag;
-	[[AnnibaleSettingsClient sharedClient] setSettingID:sid value:(sw.isOn ? 1 : 0) completion:nil];
+	[self applyDisplaySetting:ANN_SET_FB_STILL value:(int32_t)seg.selectedSegmentIndex];
+}
+
+- (void)pccChanged:(UISwitch *)sw
+{
+	[self applyDisplaySetting:ANN_SET_FB_PCC value:sw.isOn];
 }
 
 #pragma mark - UITableViewDataSource
@@ -276,7 +287,7 @@ enum island_geom_row {
 	case 0: return @"灵动岛挖孔遮罩";
 	case 1: return @"位置与尺寸（逻辑显示像素）";
 	case 2: return @"快捷操作";
-	case 3: return @"显示刷新与时序";
+	case 3: return @"显示与色彩";
 	default: return nil;
 	}
 }
@@ -295,7 +306,7 @@ enum island_geom_row {
 	case 0: return 1;
 	case 1: return ISLAND_ROW_COUNT;
 	case 2: return 2;
-	case 3: return 3;
+	case 3: return 2;
 	default: return 0;
 	}
 }
@@ -419,19 +430,20 @@ enum island_geom_row {
 		return cell;
 	}
 
-	enum ann_setting_id sid = (indexPath.row == 1) ? ANN_SET_FB_FRAMEINFO : ANN_SET_FB_FRAMEINFO_HOLD;
+	enum ann_setting_id sid = ANN_SET_FB_PCC;
 	const struct ann_setting_desc *d = ann_settings_desc(sid);
 	UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
 	cell.selectionStyle = UITableViewCellSelectionStyleNone;
 	UIListContentConfiguration *cfg = [cell defaultContentConfiguration];
 	cfg.text = [NSString stringWithUTF8String:d->title];
-	cfg.secondaryText = [NSString stringWithUTF8String:d->subtitle];
+	BOOL available = [client supportsSettingID:sid];
+	cfg.secondaryText = available ? [NSString stringWithUTF8String:d->subtitle] : @"当前系统未提供此设置";
 	cfg.secondaryTextProperties.color = UIColor.secondaryLabelColor;
 	cell.contentConfiguration = cfg;
 	UISwitch *sw = [[UISwitch alloc] init];
-	sw.tag = (NSInteger)sid;
-	sw.on = ([client valueForID:sid] != 0);
-	[sw addTarget:self action:@selector(displayBoolChanged:) forControlEvents:UIControlEventValueChanged];
+	sw.enabled = available;
+	sw.on = available && ([client valueForID:sid] != 0);
+	[sw addTarget:self action:@selector(pccChanged:) forControlEvents:UIControlEventValueChanged];
 	cell.accessoryView = sw;
 	return cell;
 }

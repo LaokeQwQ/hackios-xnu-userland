@@ -8,6 +8,26 @@
 
 #ifndef ANN_SETTINGSD_NO_DARWIN_IO
 static int
+darwin_manage_packages(void *opaque, bool install)
+{
+	(void)opaque;
+	char *argv[] = { "/annibale/bin/annibale-bootstrap", install ? "install" : "remove", NULL };
+	char *envp[] = { "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=/var/root", "TMPDIR=/private/var/tmp", NULL };
+	posix_spawnattr_t attr;
+	if (posix_spawnattr_init(&attr) != 0) return -1;
+	int rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
+	pid_t pid;
+	if (rc == 0) rc = posix_spawn(&pid, argv[0], NULL, &attr, argv, envp);
+	posix_spawnattr_destroy(&attr);
+	if (rc != 0) return -1;
+	int status;
+	while (waitpid(pid, &status, 0) < 0) {
+		if (errno != EINTR) return -1;
+	}
+	return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static int
 darwin_read_serial(void *opaque, char *buf, size_t cap)
 {
 	(void)opaque;
@@ -37,6 +57,13 @@ darwin_read_serial(void *opaque, char *buf, size_t cap)
 #endif
 
 static int
+set_next_safemode(struct ann_daemon_ctx *ctx, const char *value)
+{
+	if (ctx->ops.nvram_set_str == NULL) return ENOTSUP;
+	return ctx->ops.nvram_set_str(ctx->ops.opaque, ANN_SAFEMODE_NVRAM_KEY, value);
+}
+
+static int
 ann_settingsd_load_and_apply_boot(struct ann_daemon_ctx *ctx)
 {
 	int load_rc = ann_settings_load_plist(ctx->plist_path, &ctx->state);
@@ -45,20 +72,26 @@ ann_settingsd_load_and_apply_boot(struct ann_daemon_ctx *ctx)
 		    ctx->plist_path, load_rc);
 	}
 	char bootargs[2048] = "";
-	if (ctx->ops.sysctl_get_str != NULL) {
-		(void)ctx->ops.sysctl_get_str(ctx->ops.opaque, "kern.bootargs", bootargs, sizeof(bootargs));
-	}
+	int args_rc = ctx->ops.sysctl_get_str != NULL ?
+	    ctx->ops.sysctl_get_str(ctx->ops.opaque, "kern.bootargs", bootargs, sizeof(bootargs)) : ENOTSUP;
 	ann_sm_parse_bootargs(bootargs, &ctx->boot_safemode, &ctx->boot_safe_gfx);
-	(void)ann_jb_reconcile_boot(&ctx->jb_paths, ctx->boot_safemode);
-	if (ctx->boot_safemode) {
-		/* Clear one-shot annibale-safemode CHRP NVRAM key after entering safe mode. */
-		if (ctx->ops.nvram_set_str != NULL) {
-			(void)ctx->ops.nvram_set_str(ctx->ops.opaque, ANN_SAFEMODE_NVRAM_KEY, "");
-		}
-		memset(&ctx->last_boot, 0, sizeof(ctx->last_boot));
-		return load_rc;
+	/* Keep the one-shot request until boot mode and prefix removal are confirmed. */
+	if (args_rc != 0) {
+		ctx->boot_safemode = true;
+		ctx->boot_safe_gfx = false;
 	}
-	ann_settingsd_apply_all(ctx, true, false, ANN_GROUP_COUNT, &ctx->last_boot);
+	int rc = ann_jb_reconcile_boot(&ctx->jb_paths, ctx->boot_safemode);
+	if (ctx->boot_safemode) {
+		memset(&ctx->last_boot, 0, sizeof(ctx->last_boot));
+		if (args_rc == 0 && rc == 0) rc = set_next_safemode(ctx, "");
+	} else {
+		ann_settingsd_apply_all(ctx, true, ANN_GROUP_COUNT, &ctx->last_boot);
+	}
+	if (args_rc != 0 || rc != 0) {
+		fprintf(stderr, "annibale-settingsd: bootargs=%d safe=%d reconcile=%d\n", args_rc, ctx->boot_safemode, rc);
+		ctx->last_boot.applied_err++;
+		return args_rc != 0 ? args_rc : rc;
+	}
 	return load_rc;
 }
 
@@ -110,6 +143,8 @@ ann_settingsd_handle_ext_request(struct ann_daemon_ctx *ctx, int argc, char **ar
 		    "jb_enabled=%d\n"
 		    "jb_present=%d\n"
 		    "jb_linked=%d\n"
+		    "jb_conflict=%d\n"
+		    "jb_installer=%d\n"
 		    "injector_installed=%d\n"
 		    "tweaks_enabled=%d\n"
 		    "tweaks_effective=%d\n"
@@ -125,6 +160,8 @@ ann_settingsd_handle_ext_request(struct ann_daemon_ctx *ctx, int argc, char **ar
 		    jb.jb_enabled ? 1 : 0,
 		    jb.jb_present ? 1 : 0,
 		    jb.jb_linked ? 1 : 0,
+		    jb.jb_conflict ? 1 : 0,
+		    ctx->ops.manage_packages != NULL && access("/annibale/bin/annibale-bootstrap", X_OK) == 0,
 		    jb.injector_installed ? 1 : 0,
 		    jb.tweaks_enabled ? 1 : 0,
 		    jb.tweaks_effective ? 1 : 0,
@@ -139,10 +176,7 @@ ann_settingsd_handle_ext_request(struct ann_daemon_ctx *ctx, int argc, char **ar
 			return true;
 		}
 		const char *nv = (level == 0) ? "" : (level == 1 ? "1" : "2");
-		int rc = 0;
-		if (ctx->ops.nvram_set_str != NULL) {
-			rc = ctx->ops.nvram_set_str(ctx->ops.opaque, ANN_SAFEMODE_NVRAM_KEY, nv);
-		}
+		int rc = set_next_safemode(ctx, nv);
 		if (rc != 0) {
 			snprintf(resp, resp_cap, "ERR %d nvram_failed\n", rc);
 			return true;
@@ -153,9 +187,6 @@ ann_settingsd_handle_ext_request(struct ann_daemon_ctx *ctx, int argc, char **ar
 
 	if (strcmp(argv[0], "CLEAR_SAFEMODE") == 0 && argc == 1) {
 		int rc = ann_sm_clear_active(ctx->sm_active_path, ctx->sm_state_path);
-		if (ctx->ops.nvram_set_str != NULL) {
-			(void)ctx->ops.nvram_set_str(ctx->ops.opaque, ANN_SAFEMODE_NVRAM_KEY, "");
-		}
 		if (rc != 0) {
 			snprintf(resp, resp_cap, "ERR %d clear_failed\n", rc);
 			return true;
@@ -222,6 +253,34 @@ ann_settingsd_handle_ext_request(struct ann_daemon_ctx *ctx, int argc, char **ar
 		return true;
 	}
 
+	if (argc == 1 && (!strcmp(argv[0], "INSTALL_JB") || !strcmp(argv[0], "WIPE_JB"))) {
+		struct ann_jb_state jb;
+		ann_jb_query_state(&ctx->jb_paths, ctx->boot_safemode, false, &jb);
+		if (jb.jb_conflict) {
+			snprintf(resp, resp_cap, "ERR %d jb_conflict\n", EEXIST);
+			return true;
+		}
+	}
+
+	if (strcmp(argv[0], "INSTALL_JB") == 0 && argc == 1) {
+		if (ctx->boot_safemode || ann_sm_read_active(ctx->sm_active_path, NULL)) {
+			snprintf(resp, resp_cap, "ERR %d safemode_active\n", EPERM);
+			return true;
+		}
+		int result = ctx->ops.manage_packages ? ctx->ops.manage_packages(ctx->ops.opaque, true) : -1;
+		if (result != 0) {
+			snprintf(resp, resp_cap, "ERR %d package_install_failed stage=%d\n", EIO, result);
+			return true;
+		}
+		int rc = ann_jb_set_enabled(&ctx->jb_paths, true, false);
+		if (rc != 0) {
+			snprintf(resp, resp_cap, "ERR %d package_activation_failed\n", rc);
+			return true;
+		}
+		snprintf(resp, resp_cap, "OK installed=1 jb_enabled=1\n");
+		return true;
+	}
+
 	if (strcmp(argv[0], "SET_JB") == 0 && argc == 2) {
 		int32_t v = -1;
 		if (!ann_parse_int32(argv[1], &v) || (v != 0 && v != 1)) {
@@ -230,7 +289,11 @@ ann_settingsd_handle_ext_request(struct ann_daemon_ctx *ctx, int argc, char **ar
 		}
 		int rc = ann_jb_set_enabled(&ctx->jb_paths, v != 0, ctx->boot_safemode);
 		if (rc != 0) {
-			snprintf(resp, resp_cap, "ERR %d jb_toggle_failed\n", rc);
+			const char *reason = "jb_toggle_failed";
+			if (v && rc == ENOENT) reason = "jb_missing";
+			if (v && rc == EEXIST) reason = "jb_conflict";
+			if (v && ctx->boot_safemode) reason = "safemode_active";
+			snprintf(resp, resp_cap, "ERR %d %s\n", rc, reason);
 			return true;
 		}
 		struct ann_jb_state jb;
@@ -246,6 +309,10 @@ ann_settingsd_handle_ext_request(struct ann_daemon_ctx *ctx, int argc, char **ar
 		int32_t v = -1;
 		if (!ann_parse_int32(argv[1], &v) || (v != 0 && v != 1)) {
 			snprintf(resp, resp_cap, "ERR %d invalid_value\n", EINVAL);
+			return true;
+		}
+		if (v && (ctx->boot_safemode || ann_sm_read_active(ctx->sm_active_path, NULL))) {
+			snprintf(resp, resp_cap, "ERR %d safemode_active\n", EPERM);
 			return true;
 		}
 		int rc = ann_jb_set_tweaks_enabled(&ctx->jb_paths, v != 0);
@@ -270,8 +337,13 @@ ann_settingsd_handle_ext_request(struct ann_daemon_ctx *ctx, int argc, char **ar
 	}
 
 	if (strcmp(argv[0], "WIPE_JB") == 0 && argc == 1) {
-		int rc = ann_jb_wipe(&ctx->jb_paths);
-		(void)ann_sm_clear_active(ctx->sm_active_path, ctx->sm_state_path);
+		int rc = ann_jb_set_enabled(&ctx->jb_paths, false, false);
+		if (rc == 0 && (!ctx->ops.manage_packages || ctx->ops.manage_packages(ctx->ops.opaque, false) != 0)) {
+			snprintf(resp, resp_cap, "ERR %d package_remove_failed\n", EIO);
+			return true;
+		}
+		if (rc == 0) rc = ann_jb_wipe(&ctx->jb_paths);
+		if (rc == 0) rc = ann_sm_clear_active(ctx->sm_active_path, ctx->sm_state_path);
 		if (rc != 0) {
 			snprintf(resp, resp_cap, "ERR %d wipe_failed\n", rc);
 			return true;

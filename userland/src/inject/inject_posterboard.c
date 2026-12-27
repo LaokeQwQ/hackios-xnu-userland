@@ -1,37 +1,13 @@
 /*
- * PosterBoard's data store, observed from inside: on this boot
- * -[PBFPosterExtensionDataStore initWithURL:...error:] returns nil, and the only line that reaches
- * the console is the caller's "Data store could not be created for an unknown reason", because the
- * init's own messages are below the level this image prints. Loaded into PosterBoard through
- * inject.conf (the same library as SpringBoard's adaptations, its own constructor), this prints:
- *
- *   pb26 error N: DOMAIN CODE DESCRIPTION, made at IMAGE+OFFSET ...  for every NSError PosterBoard
- *       creates through -initWithDomain:code:userInfo:, the first ERROR_LINES of them, with the
- *       frames above Foundation as image name and offset (the offset is the one in the shared cache
- *       image, comparable with tools/dsc/dsc.py addresses minus the image's base);
- *   pb26 data store init URL -> RESULT, error E  around the init itself;
- *   pb26 STEP -> RESULT, error E  for each step the init can fail on without an error of its own
- *       (the migrator's four checks and the SQLite database), whose messages are signposts;
- *   pb26 migrate URL from F to T -> RESULT, error E  around the class method the migrator's
- *       migrateDataStoreToCurrentVersion: calls, whose error that caller drops, and
- *   pb26 newest valid version -> V  for the version it migrates from (NSNotFound when no version
- *       between the minimum and the current one passes the viability check).
- *
- * Only errors with a PosterBoard frame among their callers are printed: the rest are UIKit's and
- * Foundation's own and used to take the whole budget.
- *
- * One change, not a probe: a data store version is valid only when each of its directories and
- * files carries the resource values PFPosterPathURLResourceValues() (PosterFoundation) names
- * (_PBFDetermineDataStoreViabilityForVersionWithinBaseURL, through the NSURL category method
- * -pbf_URLIsReachableAndConformToResourceValues:error:), and one of them is the file protection
- * class. The RAM disk volume has no data protection, so that key cannot read back as asked, no
- * version is ever valid and the migration from 59 to 61 fails on every one of PosterBoard's
- * attempts (render13: 1151). The category methods that compare and set resource values get the
- * dictionary without NSURLFileProtectionKey here; the first calls of each print the URL, the
- * values asked for and the answer:
- *
- *   pb26 METHOD URL asked {VALUES} -> RESULT
+ * PosterBoard diagnostics log fixed error domains, codes and system module offsets.
+ * ANNIBALE_POSTER_SNAPSHOT_DIAG=1 adds bounded, asynchronous file metadata checks for G52.
+ * The 23G90 cache reader runs while the switcher is opening. Keep disk I/O out of NSError init.
  */
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <sys/stat.h>
+#include <time.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <crt_externs.h>
 #include <dlfcn.h>
@@ -62,20 +38,117 @@ static BOOL (*necessary_migrations)(id, SEL, id, BOOL, id *);
 static BOOL (*migrate_between)(id, SEL, id, unsigned long, unsigned long, BOOL, id *);
 static unsigned long (*newest_valid)(id, SEL);
 
+#define PB_IMAGE_DOMAIN "com.apple.PosterBoard.PosterUIFoundation.ImageEncoding"
+static dispatch_queue_t snapshot_queue;
+static _Thread_local bool observing_error;
+
 static const char *
-text_of(id object)
+error_domain(CFStringRef domain)
 {
-    if (!object) return "nil";
-    id described = ((id (*)(id, SEL))objc_msgSend)(object, sel_registerName("description"));
-    const char *utf8 = described ? ((const char *(*)(id, SEL))objc_msgSend)(described,
-        sel_registerName("UTF8String")) : NULL;
-    return utf8 ? utf8 : "?";
+    if (!domain) return "none";
+    if (CFEqual(domain, CFSTR(PB_IMAGE_DOMAIN))) return PB_IMAGE_DOMAIN;
+    if (CFEqual(domain, CFSTR("com.apple.PosterBoard.generalErrorDomain"))) return "com.apple.PosterBoard.generalErrorDomain";
+    if (CFEqual(domain, CFSTR("NSPOSIXErrorDomain"))) return "NSPOSIXErrorDomain";
+    if (CFEqual(domain, CFSTR("NSCocoaErrorDomain"))) return "NSCocoaErrorDomain";
+    if (CFEqual(domain, CFSTR("FBSceneErrorDomain"))) return "FBSceneErrorDomain";
+    if (CFEqual(domain, CFSTR("NSURLErrorDomain"))) return "NSURLErrorDomain";
+    return "other";
+}
+
+static long
+error_code(id error)
+{
+    return error ? (long)CFErrorGetCode((CFErrorRef)error) : 0;
+}
+
+static const char *
+snapshot_kind(mode_t mode)
+{
+    if (!mode) return "-";
+    if (S_ISREG(mode)) return "file";
+    if (S_ISDIR(mode)) return "dir";
+    if (S_ISLNK(mode)) return "link";
+    return "other";
+}
+
+/* Called on a serial diagnostic queue. Only the fixed store prefix may contain the /var alias. */
+static void
+snapshot_probe(unsigned index, uint64_t at, CFURLRef url)
+{
+    static const char root[] = "/var/mobile/Library/Application Support/PRBPosterExtensionDataStore/";
+    char path[PATH_MAX];
+    CFStringRef scheme = CFURLCopyScheme(url);
+    CFStringRef host = CFURLCopyHostName(url);
+    bool local = scheme && CFEqual(scheme, CFSTR("file")) && (!host || !CFStringGetLength(host));
+    if (scheme) CFRelease(scheme);
+    if (host) CFRelease(host);
+    if (!local || !CFURLGetFileSystemRepresentation(url, false, (UInt8 *)path, sizeof(path))) return;
+    char *base = strncmp(path, "/private/", 9) == 0 ? path + 8 : path;
+    if (strncmp(base, root, sizeof(root) - 1)) return;
+    char *relative = base + sizeof(root) - 1;
+    size_t version = strspn(relative, "0123456789");
+    if (!version || strncmp(relative + version, "/Extensions/", 12) || strstr(relative, "/../") ||
+        strstr(relative, "/./") || strstr(relative, "//")) return;
+    char *cache = strstr(relative, "/SnapshotCache.cachedb/");
+    char *leaf = strrchr(relative, '/');
+    if (!cache || !leaf || !leaf[1] || leaf[1] == '.') return;
+    const char *area = strstr(cache, "/PosterSnapshotCache.bundle/") ? "bundle" : "cache";
+    const char *ext = strrchr(leaf, '.');
+    const char *format = ext && !strcasecmp(ext, ".png") ? "png" :
+        ext && !strcasecmp(ext, ".atx") ? "atx" : "other";
+    relative[-1] = 0;
+    *leaf++ = 0;
+    uint64_t sampled = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000;
+    int anchor = open(path, O_SEARCH | O_NOFOLLOW | O_CLOEXEC);
+    int parent = anchor < 0 ? -1 : openat(anchor, relative, O_SEARCH | O_NOFOLLOW_ANY | O_CLOEXEC);
+    int direrr = parent < 0 ? errno : 0;
+    if (anchor >= 0) close(anchor);
+    struct stat ls = {0}, st = {0}, opened = {0};
+    int lerr = -1, serr = -1, oerr = -1;
+    if (parent >= 0) {
+        lerr = fstatat(parent, leaf, &ls, AT_SYMLINK_NOFOLLOW) == 0 ? 0 : errno;
+        serr = fstatat(parent, leaf, &st, AT_SYMLINK_NOFOLLOW_ANY) == 0 ? 0 : errno;
+        if (serr == ENOENT || (!serr && S_ISREG(st.st_mode))) {
+            int fd = openat(parent, leaf, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+            oerr = fd < 0 ? errno : 0;
+            if (fd >= 0) {
+                (void)fstat(fd, &opened);
+                close(fd);
+            }
+        }
+        close(parent);
+    }
+    fprintf(stderr, "pb26 snapshot %u at_us=%llu sample_us=%llu area=%s fmt=%s dir=%d lstat=%d/%s/%lld "
+        "stat=%d/%s/%lld open=%d/%s/%lld\n", index, at, sampled, area, format, direrr,
+        lerr, snapshot_kind(ls.st_mode), ls.st_size, serr, snapshot_kind(st.st_mode), st.st_size,
+        oerr, snapshot_kind(opened.st_mode), opened.st_size);
+}
+
+static void
+queue_snapshot(unsigned index, uint64_t at, CFDictionaryRef info)
+{
+    static unsigned queued;
+    CFURLRef url = info ? CFDictionaryGetValue(info, kCFErrorURLKey) : NULL;
+    if (!url || CFGetTypeID(url) != CFURLGetTypeID() ||
+        __atomic_fetch_add(&queued, 1, __ATOMIC_RELAXED) >= 64) return;
+    CFRetain(url);
+    dispatch_async(snapshot_queue, ^{
+        observing_error = true;
+        snapshot_probe(index, at, url);
+        CFRelease(url);
+        observing_error = false;
+    });
 }
 
 /* The callers as "image+offset", skipping this file and Foundation's NSError constructors. */
 static void
 callers(char *out, size_t size)
 {
+    static const char *const modules[] = {
+        "PosterBoard", "PosterFoundation", "PosterKit", "PosterUIFoundation", "PosterFuturesKit",
+        "PosterBoardServices", "PosterBoardUI", "BoardServices", "ChronoUIServices", "FrontBoard",
+        "FrontBoardServices", "SpringBoard", "UIKitCore", "libdispatch.dylib", NULL
+    };
     void *frames[FRAMES + 4];
     int n = backtrace(frames, FRAMES + 4);
     size_t used = 0;
@@ -85,6 +158,9 @@ callers(char *out, size_t size)
         if (!dladdr(frames[i], &info) || !info.dli_fname) continue;
         const char *name = strrchr(info.dli_fname, '/');
         name = name ? name + 1 : info.dli_fname;
+        unsigned j = 0;
+        while (modules[j] && strcmp(modules[j], name)) j++;
+        if (!modules[j]) continue;
         used += (size_t)snprintf(out + used, size - used, " %s+%#lx", name,
             (unsigned long)((char *)frames[i] - (char *)info.dli_fbase));
     }
@@ -94,15 +170,27 @@ static id
 logged_error_init(id self, SEL cmd, id domain, long code, id info)
 {
     id made = error_init(self, cmd, domain, code, info);
-    if (errors < ERROR_LINES) {
-        char where[512];
-        callers(where, sizeof(where));
-        if (strstr(where, "Poster")) {
-            fprintf(stderr, "pb26 error %u: %s %ld %.400s, made at%s\n", errors, text_of(domain), code,
-                text_of(info), where);
-            errors++;
+    if (observing_error || __atomic_load_n(&errors, __ATOMIC_RELAXED) >= ERROR_LINES) return made;
+    int saved_errno = errno;
+    observing_error = true;
+    uint64_t at = snapshot_queue && code == 4 ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000 : 0;
+    char where[512];
+    callers(where, sizeof(where));
+    if (strstr(where, "Poster")) {
+        unsigned index = __atomic_fetch_add(&errors, 1, __ATOMIC_RELAXED);
+        CFDictionaryRef dict = (CFDictionaryRef)info;
+        CFErrorRef cause = dict ? (CFErrorRef)CFDictionaryGetValue(dict, kCFErrorUnderlyingErrorKey) : NULL;
+        if (cause && CFGetTypeID(cause) != CFErrorGetTypeID()) cause = NULL;
+        const char *name = error_domain((CFStringRef)domain);
+        fprintf(stderr, "pb26 error %u: %s %ld underlying=%s/%ld, made at%s\n", index,
+            name, code, cause ? error_domain(CFErrorGetDomain(cause)) : "none",
+            cause ? (long)CFErrorGetCode(cause) : 0, where);
+        if (at && !strcmp(name, PB_IMAGE_DOMAIN) && strstr(where, "PosterUIFoundation+0x721e0")) {
+            queue_snapshot(index, at, dict);
         }
     }
+    observing_error = false;
+    errno = saved_errno;
     return made;
 }
 
@@ -112,10 +200,9 @@ logged_store_init(id self, SEL cmd, id url, id assertions, id extensions, id obs
 {
     id local = nil;
     id *out = error ? error : &local;
-    fprintf(stderr, "pb26 data store init %s, extension provider %s, migrated %d\n", text_of(url),
-        extensions ? class_getName(object_getClass(extensions)) : "nil", migrated);
     id made = store_init(self, cmd, url, assertions, extensions, observer, migrated, monitor, out);
-    fprintf(stderr, "pb26 data store init -> %p, error %.400s\n", (void *)made, text_of(*out));
+    fprintf(stderr, "pb26 data store init migrated %d -> %d, error %ld\n", migrated, made != nil,
+        made ? 0L : error_code(*out));
     return made;
 }
 
@@ -133,7 +220,7 @@ logged_migrate(id self, SEL cmd, id *error)
     id local = nil;
     id *out = error ? error : &local;
     long result = migrate(self, cmd, out);
-    fprintf(stderr, "pb26 migrateDataStoreToCurrentVersion -> %ld, error %.400s\n", result, text_of(*out));
+    fprintf(stderr, "pb26 migrateDataStoreToCurrentVersion -> %ld, error %ld\n", result, error_code(*out));
     return result;
 }
 
@@ -143,8 +230,8 @@ logged_bundle_migration(id self, SEL cmd, id *error)
     id local = nil;
     id *out = error ? error : &local;
     BOOL ok = bundle_migration(self, cmd, out);
-    fprintf(stderr, "pb26 performPosterBundleIdentifierMigrationIfNeeded -> %d, error %.400s\n", ok,
-        text_of(*out));
+    fprintf(stderr, "pb26 performPosterBundleIdentifierMigrationIfNeeded -> %d, error %ld\n", ok,
+        ok ? 0L : error_code(*out));
     return ok;
 }
 
@@ -154,7 +241,7 @@ logged_validate(id self, SEL cmd, id *error)
     id local = nil;
     id *out = error ? error : &local;
     BOOL ok = validate(self, cmd, out);
-    fprintf(stderr, "pb26 validateDataStoreIntegrity -> %d, error %.400s\n", ok, text_of(*out));
+    fprintf(stderr, "pb26 validateDataStoreIntegrity -> %d, error %ld\n", ok, ok ? 0L : error_code(*out));
     return ok;
 }
 
@@ -164,8 +251,8 @@ logged_database_init(id self, SEL cmd, id url, unsigned long options, id *error)
     id local = nil;
     id *out = error ? error : &local;
     id made = database_init(self, cmd, url, options, out);
-    fprintf(stderr, "pb26 database %s options %#lx -> %p, error %.400s\n", text_of(url), options,
-        (void *)made, text_of(*out));
+    fprintf(stderr, "pb26 database options %#lx -> %d, error %ld\n", options,
+        made != nil, made ? 0L : error_code(*out));
     return made;
 }
 
@@ -175,8 +262,8 @@ logged_necessary_migrations(id self, SEL cmd, id url, BOOL force, id *error)
     id local = nil;
     id *out = error ? error : &local;
     BOOL ok = necessary_migrations(self, cmd, url, force, out);
-    fprintf(stderr, "pb26 performNecessaryMigrations %s force %d -> %d, error %.400s\n", text_of(url),
-        force, ok, text_of(*out));
+    fprintf(stderr, "pb26 performNecessaryMigrations force %d -> %d, error %ld\n",
+        force, ok, ok ? 0L : error_code(*out));
     return ok;
 }
 
@@ -189,8 +276,8 @@ static BOOL
 resource_call(BOOL (*original)(id, SEL, id, id *), unsigned *calls, id self, SEL cmd, id values, id *error)
 {
     BOOL ok = original(self, cmd, values, error);
-    if ((*calls)++ < RESOURCE_LINES)
-        fprintf(stderr, "pb26 %s %s asked %.300s -> %d\n", sel_getName(cmd), text_of(self), text_of(values), ok);
+    if (__atomic_fetch_add(calls, 1, __ATOMIC_RELAXED) < RESOURCE_LINES)
+        fprintf(stderr, "pb26 %s -> %d\n", sel_getName(cmd), ok);
     return ok;
 }
 
@@ -229,8 +316,8 @@ logged_migrate_between(id self, SEL cmd, id url, unsigned long from, unsigned lo
     id local = nil;
     id *out = error ? error : &local;
     BOOL ok = migrate_between(self, cmd, url, from, to, cleanup, out);
-    fprintf(stderr, "pb26 migrate %s from %lu to %lu -> %d, error %.400s\n", text_of(url), from, to, ok,
-        text_of(*out));
+    fprintf(stderr, "pb26 migrate from %lu to %lu -> %d, error %ld\n", from, to, ok,
+        ok ? 0L : error_code(*out));
     return ok;
 }
 
@@ -265,6 +352,11 @@ __attribute__((constructor)) static void
 install_posterboard(void)
 {
     if (!getprogname() || strcmp(getprogname(), "PosterBoard")) return;
+    const char *probe = getenv("ANNIBALE_POSTER_SNAPSHOT_DIAG");
+    if (probe && !strcmp(probe, "1")) {
+        snapshot_queue = dispatch_queue_create("annibale.poster.snapshot", DISPATCH_QUEUE_SERIAL);
+        if (snapshot_queue) fprintf(stderr, "pb26 snapshot probe enabled\n");
+    }
     replace("NSError", "initWithDomain:code:userInfo:", (IMP)logged_error_init, &error_init);
     replace("PBFPosterExtensionDataStore",
         "initWithURL:runtimeAssertionProvider:extensionProvider:observer:wasMigrationJustPerformed:"
@@ -512,7 +604,7 @@ install_mercury(void)
     dup2(ends[1], STDERR_FILENO);
     close(ends[1]);
     if (getenv("ANNIBALE_EXT_ENV") != NULL)
-        fprintf(stderr, "pb26: started again with the variables of %s\n", EXT_ENV_FILE);
+        fprintf(stderr, "pb26: started again with the extension environment\n");
 }
 
 

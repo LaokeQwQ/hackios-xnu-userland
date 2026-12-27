@@ -4,7 +4,7 @@ AnnibaleControl / annibale-settingsd (annibale_settings_core.{h,c},
 annibale_settingsd.c, annibale_fod_render.h, control_app_*.m).
 
 Verifies:
-  1. Catalog integrity (40 unique keys, valid defaults/ranges, zero forbidden boot-arg keys).
+  1. Catalog integrity (unique keys, valid defaults/ranges, zero forbidden boot-arg keys).
   2. Strict validation & bounds enforcement (negative/overflow/unknown keys, zero-or-range).
   3. Dynamic Island geometry invariants (K90 factory default 415,44,376,107,54, cross-field
      clamping inside 1206x500 top zone and < 2 MiB FBD_IOVA_ISLAND, rect format/parse).
@@ -15,7 +15,7 @@ Verifies:
   6. Allowlisted NVRAM annibale-boot-args composer & sanitizer (hard denylist rejects rd,
      rootdev, ufs_native, usb_handoff, boot_defaults, cpus, shell chars, duplicates, OOR).
   7. Live AF_UNIX SOCK_STREAM RPC server end-to-end (PING, GET_ALL, SET, SET_ISLAND,
-     SET_FOD, RESET_GROUP, RESET_ALL, STATUS, boot-apply ENOENT/ENOTSUP tolerance,
+     SET_FOD, RESET_GROUP, RESET_ALL, reset rollback, STATUS, boot-apply ENOENT/ENOTSUP tolerance,
      runtime-only battery_only non-persistence, malformed/oversized request rejection).
   8. Real iPhoneOS arm64e SDK compilation (-Wall -Wextra -Werror) of annibale-settingsd
      and AnnibaleControl.app binaries + plist XML lint.
@@ -80,11 +80,21 @@ struct mock_state {
     char last_nvram_key[64];
     char last_nvram_val[512];
     int simulate_missing_island;
+    int fail_notify_rc;
     int fail_nvram_rc;
     int fail_sysctl_rc;
     char fail_sysctl_name[128];
     int32_t live_battery_only;
+    int32_t live_overlay;
+    int32_t live_overlay_items;
 };
+
+static int mock_get_bootargs(void *opaque, const char *name, char *buf, size_t cap) {
+    (void)opaque;
+    assert(strcmp(name, "kern.bootargs") == 0 && cap > 0);
+    buf[0] = 0;
+    return 0;
+}
 
 static int mock_sysctl_get_int(void *opaque, const char *name, int32_t *out_val) {
     struct mock_state *m = (struct mock_state *)opaque;
@@ -106,6 +116,10 @@ static int mock_sysctl_set_int(void *opaque, const char *name, int32_t val) {
     }
     if (strcmp(name, "kern.annibale.battery_only") == 0) {
         m->live_battery_only = val;
+    } else if (strcmp(name, "kern.annibale.fb_overlay") == 0) {
+        m->live_overlay = val;
+    } else if (strcmp(name, "kern.annibale.fb_overlay_items") == 0) {
+        m->live_overlay_items = val;
     }
     if (m->simulate_missing_island && strcmp(name, "kern.annibale.fb_island") == 0) {
         return ENOENT;
@@ -128,6 +142,9 @@ static int mock_notify_publish(void *opaque, const char *name, uint64_t val) {
     struct mock_state *m = (struct mock_state *)opaque;
     assert(strcmp(name, ANN_SETTINGS_FOD_STYLE_NOTIFY) == 0);
     m->notify_calls++;
+    if (m->fail_notify_rc != 0) {
+        return m->fail_notify_rc;
+    }
     m->last_fod_packed = val;
     return 0;
 }
@@ -145,7 +162,7 @@ static int mock_nvram_set(void *opaque, const char *key, const char *val) {
 
 static void test_catalog_and_validation(void) {
     size_t n = ann_settings_count();
-    assert(n == ANN_SET_COUNT && n == 40);
+    assert(n == ANN_SET_COUNT && n == 44);
 
     for (size_t i = 0; i < n; i++) {
         const struct ann_setting_desc *d = ann_settings_desc((enum ann_setting_id)i);
@@ -162,10 +179,30 @@ static void test_catalog_and_validation(void) {
         }
     }
 
-    /* Zero-or-range validation */
+    assert(ann_group_has_bootargs(ANN_GROUP_COUNT));
+    assert(ann_group_has_bootargs(ANN_GROUP_DEVELOPER));
+    assert(ann_group_has_bootargs(ANN_GROUP_GENERAL));
+    assert(ann_group_has_bootargs(ANN_GROUP_PERFORMANCE));
+    assert(!ann_group_has_bootargs(ANN_GROUP_OVERLAY));
+    assert(!ann_group_has_bootargs(ANN_GROUP_DISPLAY_ISLAND));
+    assert(ann_settings_find("fb_pcc")->group == ANN_GROUP_DISPLAY_ISLAND);
+    assert(ann_settings_find("fb_frameinfo")->group == ANN_GROUP_PERFORMANCE);
+    assert(ann_settings_find("fb_frameinfo_hold")->group == ANN_GROUP_PERFORMANCE);
+    assert(ann_settings_find("cpufreq_mhz")->group == ANN_GROUP_PERFORMANCE);
+    assert(ann_settings_find("cpufreq_boost")->group == ANN_GROUP_PERFORMANCE);
+    assert(ann_settings_find("cpufreq_park")->group == ANN_GROUP_PERFORMANCE);
+    assert(ann_settings_find("battery_only")->group == ANN_GROUP_POWER_HUD);
+    assert(ann_settings_find("fb_overlay")->group == ANN_GROUP_OVERLAY);
+    const struct ann_setting_desc *items = ann_settings_find("fb_overlay_items");
+    assert(items && items->group == ANN_GROUP_OVERLAY && items->default_val == 0);
+    assert(!ann_setting_value_valid(items, -1) && ann_setting_value_valid(items, 255));
+    assert(!ann_setting_value_valid(items, 256));
+    assert(ann_overlay_items(1, 0) == 255 && ann_overlay_items(2, 0) == 225);
+    assert(ann_overlay_items(1, 5) == 5 && ann_overlay_items(2, 5) == 5);
+
     const struct ann_setting_desc *boost = ann_settings_find("cpufreq_boost");
     assert(boost != NULL);
-    assert(ann_setting_value_valid(boost, 0));
+    assert(!ann_setting_value_valid(boost, 0));
     assert(!ann_setting_value_valid(boost, 599));
     assert(ann_setting_value_valid(boost, 600));
     assert(ann_setting_value_valid(boost, 3000));
@@ -235,13 +272,13 @@ static void test_island_geometry(void) {
 
 static void test_fod_packing(void) {
     struct ann_fod_config out;
-
-    /* Uninitialized 0 or bad magic falls back to factory defaults */
-    ann_fod_unpack(0, &out);
-    assert(out.style == ANN_FOD_STYLE_CLASSIC && out.scale_pct == 100 &&
-           out.opacity_pct == 100 && out.color_preset == ANN_FOD_COLOR_CYAN);
-    ann_fod_unpack(0xdeadbeef0ULL, &out);
-    assert(out.style == ANN_FOD_STYLE_CLASSIC && out.scale_pct == 100);
+    struct ann_fod_config invalid = { ANN_FOD_STYLE_COUNT, 100, 100, ANN_FOD_COLOR_COUNT };
+    uint64_t words[] = { 0, 0xdeadbeef0ULL, 0x0f6464f5ULL, ann_fod_pack(NULL), ann_fod_pack(&invalid) };
+    for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
+        ann_fod_unpack(words[i], &out);
+        assert(out.style == ANN_FOD_STYLE_MINIMAL_RING && out.color_preset == ANN_FOD_COLOR_WHITE);
+        assert(out.scale_pct == 100 && out.opacity_pct == 100);
+    }
 
     /* Round-trip every style x color x boundary scale/opacity */
     for (uint32_t st = 0; st < ANN_FOD_STYLE_COUNT; st++) {
@@ -312,9 +349,24 @@ static void test_plist_persistence(const char *tmpdir) {
     snprintf(ppath, sizeof(ppath), "%s/sub/settings.plist", tmpdir);
 
     struct ann_settings_state st, loaded;
+    const char *partial = "<dict><key>fod_scale_pct</key><integer>120</integer>"
+                          "<key>fod_color_preset</key><integer>99</integer></dict>";
+    assert(ann_settings_parse_plist(partial, strlen(partial), &loaded));
+    assert(loaded.values[ANN_SET_FOD_STYLE] == ANN_FOD_STYLE_MINIMAL_RING);
+    assert(loaded.values[ANN_SET_FOD_COLOR_PRESET] == ANN_FOD_COLOR_WHITE);
+    assert(loaded.values[ANN_SET_FB_OVERLAY_ITEMS] == 0);
+    assert(loaded.values[ANN_SET_LAUNCH_BOOST] == 0);
+    assert(loaded.values[ANN_SET_FB_FRAMEPHASE] == 0);
+    assert(loaded.values[ANN_SET_FB_PCC] == 0);
+    assert(loaded.values[ANN_SET_FOD_SCALE_PCT] == 120);
     ann_settings_init_defaults(&st);
     assert(ann_settings_set_value(&st, ANN_SET_FB_OVERLAY, 2));
-    assert(ann_settings_set_value(&st, ANN_SET_FOD_STYLE, ANN_FOD_STYLE_MINIMAL_RING));
+    assert(ann_settings_set_value(&st, ANN_SET_FB_OVERLAY_ITEMS, 5));
+    assert(ann_settings_set_value(&st, ANN_SET_LAUNCH_BOOST, 1));
+    assert(ann_settings_set_value(&st, ANN_SET_FB_FRAMEPHASE, 1));
+    assert(ann_settings_set_value(&st, ANN_SET_FB_PCC, 1));
+    assert(ann_settings_set_value(&st, ANN_SET_FOD_STYLE, ANN_FOD_STYLE_CLASSIC));
+    assert(ann_settings_set_value(&st, ANN_SET_FOD_COLOR_PRESET, ANN_FOD_COLOR_CYAN));
     assert(ann_settings_set_value(&st, ANN_SET_FOD_SCALE_PCT, 120));
     assert(ann_settings_set_value(&st, ANN_SET_FOD_OPACITY_PCT, 80));
     assert(ann_settings_set_value(&st, ANN_SET_FB_ISLAND_W, 420));
@@ -326,7 +378,12 @@ static void test_plist_persistence(const char *tmpdir) {
     assert(ann_settings_save_plist(ppath, &st) == 0);
     assert(ann_settings_load_plist(ppath, &loaded) == 0);
     assert(loaded.values[ANN_SET_FB_OVERLAY] == 2);
-    assert(loaded.values[ANN_SET_FOD_STYLE] == ANN_FOD_STYLE_MINIMAL_RING);
+    assert(loaded.values[ANN_SET_FB_OVERLAY_ITEMS] == 5);
+    assert(loaded.values[ANN_SET_LAUNCH_BOOST] == 1);
+    assert(loaded.values[ANN_SET_FB_FRAMEPHASE] == 1);
+    assert(loaded.values[ANN_SET_FB_PCC] == 1);
+    assert(loaded.values[ANN_SET_FOD_STYLE] == ANN_FOD_STYLE_CLASSIC);
+    assert(loaded.values[ANN_SET_FOD_COLOR_PRESET] == ANN_FOD_COLOR_CYAN);
     assert(loaded.values[ANN_SET_FOD_SCALE_PCT] == 120);
     assert(loaded.values[ANN_SET_FOD_OPACITY_PCT] == 80);
     assert(loaded.values[ANN_SET_FB_ISLAND_W] == 420);
@@ -389,6 +446,31 @@ static void rpc_call(const char *sock_path, const char *req, char *resp, size_t 
     close(fd);
 }
 
+static void assert_reset_rollback(const struct ann_daemon_ctx *ctx, const struct mock_state *mock,
+                                  const char *request, int expected_error) {
+    const struct ann_settings_state before = ctx->state;
+    const uint64_t fod = mock->last_fod_packed;
+    char resp[512];
+    int error = 0;
+    rpc_call(ctx->sock_path, request, resp, sizeof(resp));
+    assert(sscanf(resp, "ERR %d", &error) == 1 && error == expected_error);
+
+    /* GET_ALL refreshes runtime-only settings and could hide stale in-memory values. */
+    struct ann_settings_state disk;
+    assert(ann_settings_load_plist(ctx->plist_path, &disk) == 0);
+    for (int i = 0; i < ANN_SET_COUNT; i++) {
+        assert(ctx->state.values[i] == before.values[i]);
+        if (ann_settings_desc((enum ann_setting_id)i)->flags & ANN_FLAG_PERSIST) {
+            assert(disk.values[i] == before.values[i]);
+        }
+    }
+    assert(mock->last_fod_packed == fod);
+    assert(mock->live_battery_only == before.values[ANN_SET_BATTERY_ONLY]);
+    assert(mock->live_overlay == before.values[ANN_SET_FB_OVERLAY]);
+    assert(mock->live_overlay_items == before.values[ANN_SET_FB_OVERLAY_ITEMS]);
+    assert(strcmp(mock->last_nvram_val, "syssleep=1") == 0);
+}
+
 static void test_daemon_socket_rpc(const char *tmpdir, const char *sockdir) {
     struct ann_daemon_ctx ctx;
     struct mock_state mock;
@@ -406,6 +488,9 @@ static void test_daemon_socket_rpc(const char *tmpdir, const char *sockdir) {
     ctx.stop_flag = &stop;
     ctx.ops.opaque = &mock;
     ctx.ops.sysctl_get_int = mock_sysctl_get_int;
+    ctx.ops.sysctl_get_str = mock_get_bootargs;
+    snprintf(ctx.jb_paths.jb_link, sizeof(ctx.jb_paths.jb_link), "%s/jb", tmpdir);
+    snprintf(ctx.jb_paths.jb_flag, sizeof(ctx.jb_paths.jb_flag), "%s/jb.enabled", tmpdir);
     ctx.ops.sysctl_set_int = mock_sysctl_set_int;
     ctx.ops.sysctl_set_str = mock_sysctl_set_str;
     ctx.ops.notify_publish_u64 = mock_notify_publish;
@@ -414,6 +499,7 @@ static void test_daemon_socket_rpc(const char *tmpdir, const char *sockdir) {
     /* Fresh boot makes ZERO sysctl writes and ZERO NVRAM writes (only in-memory notifyd + MESCAL check) */
     (void)ann_settingsd_load_and_apply_boot(&ctx);
     assert(ctx.last_boot.applied_ok == 2); /* notifyd FOD + MESCAL reconcile */
+    assert(mock.last_fod_packed == 0x01646415ULL);
     assert(ctx.last_boot.applied_skipped == 0);
     assert(ctx.last_boot.applied_err == 0);
     assert(mock.sysctl_int_calls == 0);
@@ -467,11 +553,11 @@ static void test_daemon_socket_rpc(const char *tmpdir, const char *sockdir) {
     assert(strncmp(resp, "ERR 22", 6) == 0);
 
     /* SET_FOD publishes packed state word immediately */
-    rpc_call(ctx.sock_path, "SET_FOD 1 115 85 2\n", resp, sizeof(resp));
-    assert(strstr(resp, "OK fod=1,115,85,2 ") != NULL);
+    rpc_call(ctx.sock_path, "SET_FOD 0 115 85 2\n", resp, sizeof(resp));
+    assert(strstr(resp, "OK fod=0,115,85,2 ") != NULL);
     struct ann_fod_config unpacked;
     ann_fod_unpack(mock.last_fod_packed, &unpacked);
-    assert(unpacked.style == 1 && unpacked.scale_pct == 115 &&
+    assert(unpacked.style == ANN_FOD_STYLE_CLASSIC && unpacked.scale_pct == 115 &&
            unpacked.opacity_pct == 85 && unpacked.color_preset == 2);
 
     /* SET MESCAL=0 creates flag file; MESCAL=1 removes it */
@@ -509,8 +595,12 @@ static void test_daemon_socket_rpc(const char *tmpdir, const char *sockdir) {
     rpc_call(ctx.sock_path, "GET_ALL\n", resp, sizeof(resp));
     assert(strstr(resp, "SET fb_overlay=2\n") != NULL);
     assert(strstr(resp, "SET fb_island_x=350\n") != NULL);
-    assert(strstr(resp, "SET fod_style=1\n") != NULL);
+    assert(strstr(resp, "SET fod_style=0\n") != NULL);
     assert(strstr(resp, "BOOTARGS syssleep=1\nEND\n") != NULL);
+
+    mock.fail_notify_rc = EIO;
+    assert_reset_rollback(&ctx, &mock, "RESET_GROUP touchid_ui\n", EIO);
+    mock.fail_notify_rc = 0;
 
     /* RESET_GROUP touchid_ui MUST ONLY touch touchid_ui (never battery_only, overlay, island, or NVRAM) */
     int sc_int_before = mock.sysctl_int_calls;
@@ -523,12 +613,40 @@ static void test_daemon_socket_rpc(const char *tmpdir, const char *sockdir) {
     assert(mock.sysctl_str_calls == sc_str_before);
     assert(mock.nvram_calls == nv_before);
     assert(mock.notify_calls == not_before + 1);
+    assert(mock.last_fod_packed == 0x01646415ULL);
     assert(mock.live_battery_only == 1);
     rpc_call(ctx.sock_path, "GET_ALL\n", resp, sizeof(resp));
-    assert(strstr(resp, "SET fod_style=0\n") != NULL);
+    assert(strstr(resp, "SET fod_style=1\n") != NULL);
+    assert(strstr(resp, "SET fod_color_preset=1\n") != NULL);
     assert(strstr(resp, "SET fb_overlay=2\n") != NULL);
     assert(strstr(resp, "SET battery_only=1\n") != NULL);
     assert(strstr(resp, "BOOTARGS syssleep=1\nEND\n") != NULL);
+
+    /* Performance resets must retain developer boot arguments and the selected overlay. */
+    rpc_call(ctx.sock_path, "SET fb_overlay_items 5\n", resp, sizeof(resp));
+    assert(strstr(resp, "OK fb_overlay_items=5 applied=1 reboot=0 rc=0"));
+    assert(strcmp(mock.last_sysctl_name, "kern.annibale.fb_overlay_items") == 0);
+    rpc_call(ctx.sock_path, "SET launch_boost 1\n", resp, sizeof(resp));
+    assert(strstr(resp, "OK launch_boost=1 applied=1 reboot=0 rc=0"));
+    assert(strcmp(mock.last_sysctl_name, "kern.annibale.launch_boost") == 0);
+    rpc_call(ctx.sock_path, "SET fb_framephase 1\n", resp, sizeof(resp));
+    assert(strstr(resp, "OK fb_framephase=1 applied=1 reboot=0 rc=0"));
+    assert(strcmp(mock.last_sysctl_name, "kern.annibale.fb_framephase") == 0);
+    rpc_call(ctx.sock_path, "SET fb_pcc 1\n", resp, sizeof(resp));
+    assert(strstr(resp, "OK fb_pcc=1 applied=1 reboot=0 rc=0"));
+    assert(strcmp(mock.last_sysctl_name, "kern.annibale.fb_pcc") == 0);
+    rpc_call(ctx.sock_path, "SET cpufreq_mhz 2400\n", resp, sizeof(resp));
+    assert(strstr(mock.last_nvram_val, "cpufreq_mhz=2400"));
+    rpc_call(ctx.sock_path, "RESET_GROUP performance\n", resp, sizeof(resp));
+    assert(strstr(resp, "OK group=performance "));
+    assert(strcmp(mock.last_nvram_val, "syssleep=1") == 0);
+    rpc_call(ctx.sock_path, "GET_ALL\n", resp, sizeof(resp));
+    assert(strstr(resp, "SET launch_boost=0\n") && strstr(resp, "SET fb_framephase=0\n"));
+    assert(strstr(resp, "SET fb_pcc=1\n") && strstr(resp, "SET fb_overlay_items=5\n"));
+    rpc_call(ctx.sock_path, "SET fb_overlay_items 0\n", resp, sizeof(resp));
+    rpc_call(ctx.sock_path, "GET_ALL\n", resp, sizeof(resp));
+    assert(strstr(resp, "SET fb_overlay=2\n") && strstr(resp, "SET fb_overlay_items=0\n"));
+    assert(mock.live_battery_only == 1);
 
     /* NVRAM write failure returns ERR and rolls back state + plist (never silent false-OK) */
     mock.fail_nvram_rc = EIO;
@@ -557,14 +675,27 @@ static void test_daemon_socket_rpc(const char *tmpdir, const char *sockdir) {
     assert(ann_settings_load_plist(ctx.plist_path, &check_disk) == 0);
     assert(check_disk.values[ANN_SET_FB_OVERLAY] == 2);
 
-    /* RESET_ALL clears everything + clears NVRAM annibale-boot-args to "" */
+    rpc_call(ctx.sock_path, "SET_FOD 0 100 100 0\n", resp, sizeof(resp));
+    assert(mock.last_fod_packed == 0x00646405ULL);
+    rpc_call(ctx.sock_path, "SET fb_overlay_items 5\n", resp, sizeof(resp));
+    assert(strncmp(resp, "OK ", 3) == 0 && mock.live_overlay_items == 5);
+    assert(mock.live_overlay == 2 && mock.live_battery_only == 1);
+    snprintf(mock.fail_sysctl_name, sizeof(mock.fail_sysctl_name), "kern.annibale.fb_overlay_items");
+    mock.fail_sysctl_rc = EPERM;
+    assert_reset_rollback(&ctx, &mock, "RESET_ALL\n", EPERM);
+    mock.fail_sysctl_rc = 0;
+
+    /* The old kernel still returns ENOENT for the island controls. */
     rpc_call(ctx.sock_path, "RESET_ALL\n", resp, sizeof(resp));
     assert(strncmp(resp, "OK ", 3) == 0);
     assert(strcmp(mock.last_nvram_val, "") == 0);
+    assert(mock.live_overlay == 0 && mock.live_overlay_items == 0 && mock.live_battery_only == 0);
     rpc_call(ctx.sock_path, "GET_ALL\n", resp, sizeof(resp));
     assert(strstr(resp, "SET fb_overlay=0\n") != NULL);
     assert(strstr(resp, "SET fb_island_x=415\n") != NULL);
-    assert(strstr(resp, "SET fod_style=0\n") != NULL);
+    assert(strstr(resp, "SET fod_style=1\n") != NULL);
+    assert(strstr(resp, "SET fod_color_preset=1\n") != NULL);
+    assert(mock.last_fod_packed == 0x01646415ULL);
     assert(strstr(resp, "BOOTARGS \nEND\n") != NULL);
 
     /* Stop server cleanly without racing server exit against accept() */
@@ -605,7 +736,7 @@ def verify_plist_with_python(plist_path: Path) -> None:
     data = plistlib.loads(plist_path.read_bytes())
     assert data["schema_version"] == 1
     assert data["fb_overlay"] == 2
-    assert data["fod_style"] == 1
+    assert data["fod_style"] == 0 and data["fod_color_preset"] == 0
     assert data["fod_scale_pct"] == 120
     assert data["fod_opacity_pct"] == 80
     assert data["fb_island_w"] == 420

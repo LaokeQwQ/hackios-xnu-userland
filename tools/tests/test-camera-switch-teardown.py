@@ -19,6 +19,7 @@ STUBS = r'''
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "camera_pool_policy.h"
 #define MAX_STREAMS 2
 #define OUTPUTS 1
 #define ERR_NOT_AVAILABLE (-1)
@@ -36,7 +37,8 @@ struct output { uint64_t delivered; void *config, *handler, *held; };
 struct stream {
     pthread_mutex_t lock;
     pthread_t worker;
-    bool worker_started, flash_lit, still_flash_wanted, still_redeye_wanted;
+    bool worker_started, flash_lit, still_flash_wanted, still_redeye_wanted, recording_in_progress;
+    struct annibale_cam_pool_state pool_state;
     int torch, state, format_index, stills_wanted;
     struct { unsigned bytes; } profile;
     uint64_t frames;
@@ -65,6 +67,9 @@ static int fixture_create(pthread_t *t, const pthread_attr_t *a, void *(*fn)(voi
     (void)t; (void)a; (void)fn;
     struct stream *s = o;
     assert(!capture_open && !live);
+    assert(!s->pool_state.drain_frames && !s->pool_state.last_high_fps);
+    s->recording_in_progress = true;
+    (void)annibale_cam_pool_limit(&s->pool_state, s->recording_in_progress, 60.0);
     capture_open = s->camera->id;
     live = s;
     events[count++] = capture_open;
@@ -78,6 +83,7 @@ static int fixture_join(pthread_t t, void **value) {
     (void)t; (void)value;
     assert(live && capture_open == live->camera->id);
     assert(live->state == CAM_STREAM_STOPPED && live->out[0].held == NULL);
+    assert(live->recording_in_progress && live->pool_state.drain_frames && live->pool_state.last_high_fps);
     /* Capture worker finished a frame before observing STOPPED, then closed the fd. */
     assert(pending_stats);
     live->frames++;
@@ -100,10 +106,13 @@ int main(void) {
     struct stream face = {.lock = PTHREAD_MUTEX_INITIALIZER, .torch = -1,
         .state = CAM_STREAM_STOPPED, .profile = {1}, .camera = &front};
     all_streams[0] = &back; all_streams[1] = &face;
+    (void)annibale_cam_pool_limit(&back.pool_state, true, 60.0);
     assert(stream_start(&back) == 0 && capture_open == 1);
     assert(stream_start(&face) == 0 && capture_open == 2 && joined == 1 && !back.worker_started);
+    assert(!back.recording_in_progress && !back.pool_state.drain_frames && !back.pool_state.last_high_fps);
     stream_finalize(&face);
     assert(all_streams[1] == NULL && !capture_open && joined == 2 && !face.worker_started);
+    assert(!face.recording_in_progress && !face.pool_state.drain_frames && !face.pool_state.last_high_fps);
     const unsigned expected[] = {1, 11, 2, 12};
     assert(count == 4 && memcmp(events, expected, sizeof(expected)) == 0);
 }
@@ -121,6 +130,6 @@ with tempfile.TemporaryDirectory(prefix='camera-switch-') as n:
     c.write_text(STUBS + start + finalize + CASES)
     exe = c.with_suffix('')
     subprocess.run(['clang', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
-                    str(c), '-o', str(exe)], check=True)
+                    '-I', str(STREAM.parent), str(c), '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
 print('PASS: production rear teardown precedes front open, then front teardown and finalization')

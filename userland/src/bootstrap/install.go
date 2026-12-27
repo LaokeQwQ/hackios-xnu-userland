@@ -1,0 +1,330 @@
+// SPDX-License-Identifier: MIT
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+)
+
+const (
+	stageDir     = "procursus.new"
+	storeDir     = "procursus"
+	ipaName      = "Sileo.ipa"
+	ownerName    = ".sileo-owner"
+	appID        = "org.coolstar.SileoStore"
+	appInstaller = "/annibale/bin/trollstorehelper"
+	marker       = ".annibale-bootstrap"
+)
+
+// Only the two fixed actions below are exposed to the settings daemon.
+// The installation directory, inputs and program names never come from IPC.
+type installation struct {
+	base, prefix, inbox string
+	inboxUID            uint32
+	run                 func(string, ...string) ([]byte, error)
+}
+
+func invoke(name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=/var/root", "TMPDIR=/private/var/tmp"}
+	return cmd.Output()
+}
+
+func (in installation) staging() string { return filepath.Join(in.base, stageDir) }
+
+// Short-lived prefix needed by the distribution's user database builder,
+// whose LC_RPATH names /var/jb/usr/lib. Only root can enter the staging tree.
+func (in installation) prepareAccounts(root *os.Root) error {
+	if err := os.Symlink(in.staging(), in.prefix); err != nil {
+		return err
+	}
+	_, err := in.run(filepath.Join(in.prefix, "usr/sbin/pwd_mkdb"), "-p", filepath.Join(in.prefix, "etc/master.passwd"))
+	removeErr := in.removeStagingLink()
+	if err != nil || removeErr != nil {
+		return errors.Join(err, removeErr)
+	}
+	for _, n := range []string{"etc/pwd.db", "etc/spwd.db"} {
+		st, e := root.Lstat(n)
+		if e != nil || !st.Mode().IsRegular() || st.Size() == 0 {
+			return errors.New("missing account database")
+		}
+	}
+	return nil
+}
+
+func (in installation) removeStagingLink() error {
+	target, err := os.Readlink(in.prefix)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil || target != in.staging() {
+		return errors.New("prefix is already in use")
+	}
+	return os.Remove(in.prefix)
+}
+
+func (in installation) sileoPath() (string, error) {
+	list, err := in.run(appInstaller, "list")
+	if err != nil {
+		return "", err
+	}
+	for _, line := range strings.Split(string(list), "\n") {
+		id, p, ok := strings.Cut(line, "\t")
+		if ok && strings.EqualFold(id, appID) {
+			if !filepath.IsAbs(p) || filepath.Clean(p) != p || filepath.Base(p) != "Sileo.app" {
+				return "", errors.New("unrecognized app path")
+			}
+			return p, nil
+		}
+	}
+	return "", nil
+}
+
+// Match the installed executable as well as its container. An independent app
+// installation or replacement must survive removal of the managed packages.
+func appIdentity(app string) (string, error) {
+	f, err := os.OpenFile(filepath.Join(app, "Sileo"), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() || st.Size() == 0 || st.Size() > 64<<20 {
+		return "", errors.New("invalid installed app")
+	}
+	h := sha256.New()
+	io.WriteString(h, app+"\n")
+	if _, err = io.CopyN(h, f, st.Size()); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func (in installation) register(parent, stage *os.Root) error {
+	p, err := in.sileoPath()
+	if err != nil {
+		return err
+	}
+	if p != "" {
+		return nil
+	}
+	ipa, err := parent.OpenFile(ipaName, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0600)
+	if err != nil {
+		return err
+	}
+	defer parent.Remove(ipaName)
+	writeErr := writeIPA(stage, ipa)
+	if err = errors.Join(writeErr, ipa.Close()); err != nil {
+		return err
+	}
+	if _, err = in.run(appInstaller, "install", "custom", filepath.Join(in.base, ipaName)); err != nil {
+		var status *exec.ExitError
+		if !errors.As(err, &status) || (status.ExitCode() != 182 && status.ExitCode() != 184) {
+			return err
+		}
+	}
+	p, err = in.sileoPath()
+	if err != nil || p == "" {
+		return errors.New("registration was not confirmed")
+	}
+	identity, err := appIdentity(p)
+	if err != nil {
+		return err
+	}
+	return writeNew(stage, ownerName, identity)
+}
+
+func (in installation) unregister(parent *os.Root, dir string) error {
+	n := dir + "/" + ownerName
+	st, err := parent.Lstat(n)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !st.Mode().IsRegular() || st.Size() != 64 {
+		return errors.New("invalid ownership record")
+	}
+	owner, err := parent.ReadFile(n)
+	if err != nil {
+		return err
+	}
+	p, err := in.sileoPath()
+	if err != nil {
+		return err
+	}
+	if p == "" {
+		return nil
+	}
+	identity, err := appIdentity(p)
+	if err != nil {
+		return err
+	}
+	if string(owner) != identity {
+		return nil
+	}
+	if _, err = in.run(appInstaller, "remove", appID); err != nil {
+		return err
+	}
+	if p, err = in.sileoPath(); err != nil || p != "" {
+		return errors.New("removal was not confirmed")
+	}
+	return nil
+}
+
+func (in installation) cleanStage(parent *os.Root) error {
+	if target, e := os.Readlink(in.prefix); e == nil && target == in.staging() {
+		if err := in.removeStagingLink(); err != nil {
+			return err
+		}
+	}
+	if err := parent.Remove(ipaName); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if st, e := parent.Lstat(stageDir); e == nil && st.IsDir() {
+		if err := in.unregister(parent, stageDir); err != nil {
+			return err
+		}
+	}
+	return parent.RemoveAll(stageDir)
+}
+
+// The live directory is never unpacked into. The next attempt discards only
+// the named staging tree, even if dpkg/status was written before a power loss.
+func (in installation) install(parent *os.Root, version string) (err error) {
+	if err = in.cleanStage(parent); err != nil {
+		return err
+	}
+	if _, err = parent.Lstat(storeDir); !errors.Is(err, fs.ErrNotExist) {
+		return fs.ErrExist
+	}
+	if _, err = os.Lstat(in.prefix); !errors.Is(err, fs.ErrNotExist) {
+		return fs.ErrExist
+	}
+	bootstrap, deb, err := verifiedInputs(in.inbox, in.inboxUID)
+	if err != nil {
+		return fmt.Errorf("download: %w", err)
+	}
+	if err = parent.Mkdir(stageDir, 0700); err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, in.cleanStage(parent))
+		}
+	}()
+	stage, err := parent.OpenRoot(stageDir)
+	if err != nil {
+		return err
+	}
+	defer stage.Close()
+	control, files, err := unpack(stage, bootstrap, deb)
+	if err != nil {
+		return err
+	}
+	if err = installMetadata(stage, version, control, files); err != nil {
+		return err
+	}
+	if err = in.prepareAccounts(stage); err != nil {
+		return fmt.Errorf("account database: %w", err)
+	}
+	if err = in.register(parent, stage); err != nil {
+		return fmt.Errorf("registration: %w", err)
+	}
+	if err = writeNew(stage, marker, "1\n"); err != nil {
+		return err
+	}
+	if err = parent.Chmod(stageDir, 0755); err != nil {
+		return err
+	}
+	return parent.Rename(stageDir, storeDir)
+}
+
+func (in installation) execute(action string) error {
+	if action == "install" {
+		if err := os.Mkdir(in.base, 0755); err != nil && !errors.Is(err, fs.ErrExist) {
+			return err
+		}
+	}
+	st, err := os.Lstat(in.base)
+	if err != nil {
+		if action == "remove" && errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if !st.IsDir() || st.Mode().Perm()&0022 != 0 || int(st.Sys().(*syscall.Stat_t).Uid) != os.Geteuid() {
+		return errors.New("untrusted installation directory")
+	}
+	parent, err := os.OpenRoot(in.base)
+	if err != nil {
+		return err
+	}
+	defer parent.Close()
+	if opened, e := parent.Stat("."); e != nil || !os.SameFile(st, opened) {
+		return errors.New("installation directory changed")
+	}
+	lock, err := parent.OpenFile(".lock", os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return err
+	}
+	if action == "remove" {
+		if err = in.cleanStage(parent); err != nil {
+			return err
+		}
+		return in.unregister(parent, storeDir)
+	}
+	f, err := os.Open("/System/Library/CoreServices/SystemVersion.plist")
+	if err != nil {
+		return err
+	}
+	version, err := systemVersion(f)
+	f.Close()
+	if err != nil {
+		return err
+	}
+	return in.install(parent, version)
+}
+
+func main() {
+	if len(os.Args) != 2 || (os.Args[1] != "install" && os.Args[1] != "remove") || os.Geteuid() != 0 {
+		os.Exit(2)
+	}
+	in := installation{base: "/private/var/annibale-jb", prefix: "/private/var/jb",
+		inbox: "/private/var/tmp/annibale-jb-stage", inboxUID: 501, run: invoke}
+	if err := in.execute(os.Args[1]); err != nil {
+		// Return a bounded failure class. No archive names, user paths or subprocess output cross IPC.
+		switch {
+		case errors.Is(err, syscall.ENOSPC):
+			os.Exit(10)
+		case errors.Is(err, fs.ErrExist):
+			os.Exit(11)
+		case strings.HasPrefix(err.Error(), "download:"):
+			os.Exit(12)
+		case strings.HasPrefix(err.Error(), "account database:"):
+			os.Exit(13)
+		case strings.HasPrefix(err.Error(), "registration:"):
+			os.Exit(14)
+		default:
+			os.Exit(15)
+		}
+	}
+}

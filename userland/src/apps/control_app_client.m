@@ -161,6 +161,7 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 @implementation AnnibaleSettingsClient {
 	dispatch_queue_t _ioQueue;
 	struct ann_settings_state _state;
+	BOOL _available[ANN_SET_COUNT];
 	BOOL _daemonConnected;
 	BOOL _bootargsEditedInSession;
 	NSString *_stagedBootargs;
@@ -241,6 +242,8 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 		j.jbEnabled = self->_jbState.jbEnabled;
 		j.jbPresent = self->_jbState.jbPresent;
 		j.jbLinked = self->_jbState.jbLinked;
+		j.prefixInUse = self->_jbState.prefixInUse;
+		j.installerAvailable = self->_jbState.installerAvailable;
 		j.injectorInstalled = self->_jbState.injectorInstalled;
 		j.tweaksEnabled = self->_jbState.tweaksEnabled;
 		j.tweaksEffective = self->_jbState.tweaksEffective;
@@ -255,6 +258,14 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 	__block struct ann_settings_state copy;
 	dispatch_sync(_ioQueue, ^{ copy = self->_state; });
 	return copy;
+}
+
+- (BOOL)supportsSettingID:(enum ann_setting_id)settingID
+{
+	if ((unsigned)settingID >= ANN_SET_COUNT) return NO;
+	__block BOOL available;
+	dispatch_sync(_ioQueue, ^{ available = self->_available[settingID] && self->_daemonConnected; });
+	return available;
 }
 
 - (int32_t)valueForID:(enum ann_setting_id)settingID
@@ -362,14 +373,16 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 }
 
 /* Executes one request line against annibale-settingsd on _ioQueue. */
-- (nullable NSString *)sendCommandLocked:(NSString *)command errorOut:(NSString * _Nullable * _Nullable)errOut
++ (nullable NSString *)request:(NSString *)command timeout:(int)seconds errorOut:(NSString * _Nullable * _Nullable)errOut
 {
 	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
 	if (fd < 0) {
 		if (errOut != NULL) *errOut = [NSString stringWithFormat:@"套接字创建失败 (%d)", errno];
 		return nil;
 	}
-	struct timeval tv_rcv = { .tv_sec = 5, .tv_usec = 0 };
+	int noPipe = 1;
+	(void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noPipe, sizeof(noPipe));
+	struct timeval tv_rcv = { .tv_sec = seconds, .tv_usec = 0 };
 	struct timeval tv_snd = { .tv_sec = 2, .tv_usec = 0 };
 	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv_rcv, sizeof(tv_rcv));
 	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv_snd, sizeof(tv_snd));
@@ -383,7 +396,6 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 	if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
 		int e = errno;
 		close(fd);
-		_daemonConnected = NO;
 		if (errOut != NULL) *errOut = [NSString stringWithFormat:@"未连接到控制服务 (%d)", e];
 		return nil;
 	}
@@ -397,7 +409,6 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 		if (w <= 0) {
 			int e = errno;
 			close(fd);
-			_daemonConnected = NO;
 			if (errOut != NULL) *errOut = [NSString stringWithFormat:@"发送失败 (%d)", e];
 			return nil;
 		}
@@ -412,7 +423,6 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 			if (errno == EINTR) continue;
 			int e = errno;
 			close(fd);
-			_daemonConnected = NO;
 			if (errOut != NULL) *errOut = [NSString stringWithFormat:@"读取响应失败 (%d)", e];
 			return nil;
 		}
@@ -425,9 +435,15 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 		}
 	}
 	close(fd);
-	_daemonConnected = YES;
 	NSString *resp = [[NSString alloc] initWithData:buf encoding:NSUTF8StringEncoding];
 	return resp ?: @"";
+}
+
+- (nullable NSString *)sendCommandLocked:(NSString *)command errorOut:(NSString * _Nullable * _Nullable)errOut
+{
+	NSString *reply = [AnnibaleSettingsClient request:command timeout:5 errorOut:errOut];
+	_daemonConnected = reply.length != 0;
+	return reply;
 }
 
 - (void)syncBootargsLocked
@@ -445,7 +461,8 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 	dispatch_async(_ioQueue, ^{
 		NSString *err = nil;
 		NSString *resp = [self sendCommandLocked:@"GET_ALL" errorOut:&err];
-		if (resp != nil && [resp hasPrefix:@"OK\n"]) {
+		memset(self->_available, 0, sizeof(self->_available));
+		if ([resp hasPrefix:@"OK\n"] && [resp hasSuffix:@"\nEND\n"]) {
 			struct ann_settings_state fresh;
 			ann_settings_init_defaults(&fresh);
 			NSString *bootargs = @"";
@@ -462,6 +479,7 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 						if (d != NULL && ann_parse_int32(vs.UTF8String, &val) &&
 						    ann_setting_value_valid(d, val)) {
 							fresh.values[d->id] = val;
+							self->_available[d->id] = YES;
 						}
 					}
 				} else if ([line hasPrefix:@"BOOTARGS "]) {
@@ -473,6 +491,7 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 			self->_lastError = nil;
 		} else {
 			/* Fallback: read persisted plist & live sysctls in read-only mode. */
+			self->_daemonConnected = NO;
 			(void)ann_settings_load_plist(ANN_SETTINGS_PLIST_DEFAULT, &self->_state);
 			for (size_t i = 0; i < ANN_SET_COUNT; i++) {
 				const struct ann_setting_desc *d = ann_settings_desc((enum ann_setting_id)i);
@@ -602,62 +621,51 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 	});
 }
 
-- (void)resetGroup:(enum ann_setting_group)group
-        completion:(AnnibaleActionCompletion)completion
+- (void)resetGroup:(enum ann_setting_group)group completion:(AnnibaleActionCompletion)completion
 {
-	const char *gname = ann_group_name(group);
-	if (gname == NULL) {
-		if (completion != nil) completion(NO, NO, NO, @"无效分组");
+	if (group >= ANN_GROUP_COUNT || ann_group_name(group) == NULL) {
+		if (completion) completion(NO, NO, NO, @"无效分组");
 		return;
 	}
-	NSString *cmd = [NSString stringWithFormat:@"RESET_GROUP %s", gname];
-	dispatch_async(_ioQueue, ^{
-		NSString *err = nil;
-		NSString *resp = [self sendCommandLocked:cmd errorOut:&err];
-		BOOL ok = (resp != nil && [resp hasPrefix:@"OK"]);
-		if (ok) {
-			BOOL hadStaged = (self->_stagedBootargs.length > 0);
-			ann_settings_reset_group(&self->_state, group);
-			[self syncBootargsLocked];
-			if (hadStaged && (group == ANN_GROUP_GENERAL || group == ANN_GROUP_DEVELOPER)) {
-				self->_bootargsEditedInSession = YES;
-			}
-			self->_lastError = nil;
-		} else {
-			self->_lastError = err ?: resp;
-		}
-		NSString *msg = ok ? nil : (self->_lastError ?: @"重置失败");
-		if (completion != nil) {
-			dispatch_async(dispatch_get_main_queue(), ^{
-				completion(ok, ok, NO, msg);
-			});
-		}
-	});
+	[self resetSettings:group completion:completion];
 }
 
 - (void)resetAllWithCompletion:(AnnibaleActionCompletion)completion
 {
+	[self resetSettings:ANN_GROUP_COUNT completion:completion];
+}
+
+- (void)resetSettings:(enum ann_setting_group)group completion:(AnnibaleActionCompletion)completion
+{
+	BOOL all = group == ANN_GROUP_COUNT;
+	NSString *cmd = all ? @"RESET_ALL" : [NSString stringWithFormat:@"RESET_GROUP %s", ann_group_name(group)];
 	dispatch_async(_ioQueue, ^{
 		NSString *err = nil;
-		NSString *resp = [self sendCommandLocked:@"RESET_ALL" errorOut:&err];
-		BOOL ok = (resp != nil && [resp hasPrefix:@"OK"]);
+		NSString *resp = [self sendCommandLocked:cmd errorOut:&err];
+		BOOL ok = [resp hasPrefix:@"OK "];
+		NSString *msg = nil;
+		int skipped = 0, rollbackErrors = 0;
 		if (ok) {
-			BOOL hadStaged = (self->_stagedBootargs.length > 0);
-			ann_settings_init_defaults(&self->_state);
+			BOOL hadStaged = self->_stagedBootargs.length > 0;
+			if (all) ann_settings_init_defaults(&self->_state);
+			else ann_settings_reset_group(&self->_state, group);
 			[self syncBootargsLocked];
-			if (hadStaged) {
-				self->_bootargsEditedInSession = YES;
+			if (hadStaged && ann_group_has_bootargs(group)) self->_bootargsEditedInSession = YES;
+			if (parse_kv_int(resp.UTF8String, "skipped=", &skipped) && skipped > 0) {
+				msg = @"默认设置已保存。当前固件不支持的选项已跳过。";
 			}
 			self->_lastError = nil;
 		} else {
-			self->_lastError = err ?: resp;
+			if (resp && parse_kv_int(resp.UTF8String, "rollback_errors=", &rollbackErrors) && rollbackErrors) {
+				msg = @"未保存默认设置。部分运行时选项无法恢复，请重启后核对。";
+			} else {
+				msg = err ?: @"未能恢复默认设置，已保留原配置。";
+			}
+			self->_lastError = msg;
 		}
-		NSString *msg = ok ? nil : (self->_lastError ?: @"全部重置失败");
-		if (completion != nil) {
-			dispatch_async(dispatch_get_main_queue(), ^{
-				completion(ok, ok, NO, msg);
-			});
-		}
+		if (completion) dispatch_async(dispatch_get_main_queue(), ^{
+			completion(ok, ok && !skipped, NO, msg);
+		});
 	});
 }
 
@@ -745,6 +753,8 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 		else if ([k isEqualToString:@"jb_enabled"]) jb.jbEnabled = (v.intValue != 0);
 		else if ([k isEqualToString:@"jb_present"]) jb.jbPresent = (v.intValue != 0);
 		else if ([k isEqualToString:@"jb_linked"]) jb.jbLinked = (v.intValue != 0);
+		else if ([k isEqualToString:@"jb_conflict"]) jb.prefixInUse = (v.intValue != 0);
+		else if ([k isEqualToString:@"jb_installer"]) jb.installerAvailable = (v.intValue != 0);
 		else if ([k isEqualToString:@"injector_installed"]) jb.injectorInstalled = (v.intValue != 0);
 		else if ([k isEqualToString:@"tweaks_enabled"]) jb.tweaksEnabled = (v.intValue != 0);
 		else if ([k isEqualToString:@"tweaks_effective"]) jb.tweaksEffective = (v.intValue != 0);
@@ -823,7 +833,13 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 		if (ok) {
 			(void)[self parseExtendedStateLocked:[self sendCommandLocked:@"GET_STATE" errorOut:nil]];
 		}
-		NSString *msg = ok ? nil : (err ?: (resp ?: @"切换无根环境失败"));
+		NSString *msg = nil;
+		if (!ok) {
+			if ([resp containsString:@"jb_missing"]) msg = @"尚未安装无根环境，开关保持关闭。";
+			else if ([resp containsString:@"safemode_active"]) msg = @"请在正常启动后开启无根环境。";
+			else if ([resp containsString:@"jb_conflict"]) msg = @"无根目录已被其他安装占用，原有内容已保留。";
+			else msg = err ?: @"切换无根环境失败";
+		}
 		if (completion != nil) {
 			dispatch_async(dispatch_get_main_queue(), ^{
 				completion(ok, ok, NO, msg);
@@ -844,7 +860,9 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 		}
 		NSString *msg = nil;
 		if (!ok) {
-			if (resp != nil && [resp rangeOfString:@"jb_not_enabled"].location != NSNotFound) {
+			if ([resp containsString:@"safemode_active"]) {
+				msg = @"请先退出安全模式。";
+			} else if (resp != nil && [resp rangeOfString:@"jb_not_enabled"].location != NSNotFound) {
 				msg = @"请先开启无根环境 (/var/jb)";
 			} else if (resp != nil && [resp rangeOfString:@"injector_missing"].location != NSNotFound) {
 				msg = @"未检测到 ElleKit 挂钩库 (/var/jb/usr/lib/libellekit.dylib)";
@@ -860,22 +878,41 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 	});
 }
 
+- (void)managePackages:(BOOL)install completion:(AnnibaleActionCompletion)completion
+{
+	// Keep the settings queue free while the service validates and expands the two archives.
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		NSString *err = nil;
+		NSString *resp = [AnnibaleSettingsClient request:(install ? @"INSTALL_JB" : @"WIPE_JB") timeout:300 errorOut:&err];
+		BOOL ok = [resp hasPrefix:@"OK "];
+		NSString *msg = nil;
+		if (!ok) {
+			if ([resp containsString:@"package_busy"]) msg = @"另一项安装或清理操作正在进行。";
+			else if ([resp containsString:@"safemode_active"]) msg = @"请在正常启动后重试。";
+			else if ([resp containsString:@"permission_denied"]) msg = @"控制服务无法确认请求来自本应用。";
+			else if ([resp containsString:@"package_activation_failed"]) msg = @"文件已安装，开启失败。请检查目录状态。";
+			else if ([resp containsString:@"stage=10"]) msg = @"可用空间不足，请腾出空间后重试。";
+			else if ([resp containsString:@"stage=11"] || [resp containsString:@"jb_conflict"]) msg = @"目标目录已被占用，原有内容已保留。";
+			else if ([resp containsString:@"stage=12"]) msg = @"下载文件未通过校验，请重新下载。";
+			else if ([resp containsString:@"stage=13"]) msg = @"软件包的用户数据库初始化失败。";
+			else if ([resp containsString:@"stage=14"]) msg = @"Sileo 安装失败，请检查应用安装服务。";
+			else if ([resp containsString:@"unknown_command"]) msg = @"需要使用包含安装服务的新版固件。";
+			else msg = err ?: (install ? @"安装未完成，请检查可用空间和固件版本。" : @"清除未完成，请检查应用和目录状态。");
+		}
+		[self refreshExtendedStateWithCompletion:^(__unused BOOL refreshed) {
+			if (completion != nil) completion(ok, ok, NO, msg);
+		}];
+	});
+}
+
+- (void)installJBWithCompletion:(AnnibaleActionCompletion)completion
+{
+	[self managePackages:YES completion:completion];
+}
+
 - (void)wipeJBWithCompletion:(AnnibaleActionCompletion)completion
 {
-	dispatch_async(_ioQueue, ^{
-		NSString *err = nil;
-		NSString *resp = [self sendCommandLocked:@"WIPE_JB" errorOut:&err];
-		BOOL ok = (resp != nil && [resp hasPrefix:@"OK "]);
-		if (ok) {
-			(void)[self parseExtendedStateLocked:[self sendCommandLocked:@"GET_STATE" errorOut:nil]];
-		}
-		NSString *msg = ok ? nil : (err ?: (resp ?: @"清除无根环境失败"));
-		if (completion != nil) {
-			dispatch_async(dispatch_get_main_queue(), ^{
-				completion(ok, ok, NO, msg);
-			});
-		}
-	});
+	[self managePackages:NO completion:completion];
 }
 
 - (void)fetchDeviceInfoWithCompletion:(AnnibaleDeviceInfoCompletion)completion

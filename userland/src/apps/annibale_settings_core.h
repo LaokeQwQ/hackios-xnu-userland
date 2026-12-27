@@ -45,6 +45,7 @@ extern "C" {
 #define ANN_FOD_STYLE_SOFT_HALO         2
 #define ANN_FOD_STYLE_HIDDEN            3
 #define ANN_FOD_STYLE_COUNT             4
+#define ANN_FOD_STYLE_DEF               ANN_FOD_STYLE_MINIMAL_RING
 
 #define ANN_FOD_COLOR_CYAN              0
 #define ANN_FOD_COLOR_WHITE             1
@@ -52,6 +53,7 @@ extern "C" {
 #define ANN_FOD_COLOR_EMERALD           3
 #define ANN_FOD_COLOR_AMBER             4
 #define ANN_FOD_COLOR_COUNT             5
+#define ANN_FOD_COLOR_DEF               ANN_FOD_COLOR_WHITE
 
 #define ANN_FOD_SCALE_MIN               70
 #define ANN_FOD_SCALE_MAX               140
@@ -74,7 +76,9 @@ enum ann_setting_group {
 	ANN_GROUP_TOUCHID_UI = 2,
 	ANN_GROUP_GENERAL = 3,
 	ANN_GROUP_DEVELOPER = 4,
-	ANN_GROUP_COUNT = 5,
+	ANN_GROUP_PERFORMANCE = 5,
+	ANN_GROUP_OVERLAY = 6,
+	ANN_GROUP_COUNT,
 };
 
 enum ann_setting_kind {
@@ -151,6 +155,11 @@ enum ann_setting_id {
 	ANN_SET_ANNIBALE_USB,
 	ANN_SET_PMIC_ADC5,
 
+	ANN_SET_FB_PCC,
+	ANN_SET_FB_FRAMEPHASE,
+	ANN_SET_LAUNCH_BOOST,
+	ANN_SET_FB_OVERLAY_ITEMS,
+
 	ANN_SET_COUNT
 };
 
@@ -196,6 +205,12 @@ const struct ann_setting_desc *ann_settings_desc(enum ann_setting_id id);
 const struct ann_setting_desc *ann_settings_find(const char *key);
 const char *ann_group_name(enum ann_setting_group group);
 bool ann_group_from_name(const char *name, enum ann_setting_group *out_group);
+
+/* ANN_GROUP_COUNT includes every group. */
+bool ann_group_has_bootargs(enum ann_setting_group group);
+
+/* A zero mask follows the selected mode. Only an explicit reset writes zero. */
+uint8_t ann_overlay_items(int32_t mode, uint8_t stored);
 
 /* State initialization, reset, validation & mutation. */
 void ann_settings_init_defaults(struct ann_settings_state *st);

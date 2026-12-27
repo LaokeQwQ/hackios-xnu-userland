@@ -37,6 +37,7 @@ ann_fod_palette_for(uint32_t preset)
 {
 	switch (preset) {
 	case ANN_FOD_COLOR_WHITE:
+	default:
 		return (struct ann_fod_palette){
 			.accent    = { 0.94, 0.96, 0.99, 1.0 },
 			.highlight = { 1.00, 1.00, 1.00, 1.0 },
@@ -61,7 +62,6 @@ ann_fod_palette_for(uint32_t preset)
 			.shadow    = { 0.52, 0.30, 0.02, 1.0 },
 		};
 	case ANN_FOD_COLOR_CYAN:
-	default:
 		return (struct ann_fod_palette){
 			.accent    = { 0.05, 0.65, 0.91, 1.0 },
 			.highlight = { 0.49, 0.83, 0.99, 1.0 },
@@ -141,10 +141,10 @@ ann_fod_style_title(uint32_t style)
 {
 	switch (style) {
 	case ANN_FOD_STYLE_CLASSIC:      return "经典指纹纹路";
+	default:
 	case ANN_FOD_STYLE_MINIMAL_RING: return "极简液态玻璃环";
 	case ANN_FOD_STYLE_SOFT_HALO:    return "柔光定位点";
 	case ANN_FOD_STYLE_HIDDEN:       return "隐藏图标";
-	default:                         return "经典指纹纹路";
 	}
 }
 
@@ -153,10 +153,10 @@ ann_fod_style_subtitle(uint32_t style)
 {
 	switch (style) {
 	case ANN_FOD_STYLE_CLASSIC:      return "同心指纹脊线与超声波扩散脉冲";
+	default:
 	case ANN_FOD_STYLE_MINIMAL_RING: return "通透磨砂光环配细微高光描边";
 	case ANN_FOD_STYLE_SOFT_HALO:    return "柔和中心光点与双层羽化外晕";
 	case ANN_FOD_STYLE_HIDDEN:       return "不显示界面图标，指纹解锁仍保持可用";
-	default:                         return "";
 	}
 }
 
@@ -165,11 +165,11 @@ ann_fod_color_title(uint32_t preset)
 {
 	switch (preset) {
 	case ANN_FOD_COLOR_CYAN:    return "超声波青";
+	default:
 	case ANN_FOD_COLOR_WHITE:   return "纯白";
 	case ANN_FOD_COLOR_BLUE:    return "系统蓝";
 	case ANN_FOD_COLOR_EMERALD: return "翠绿";
 	case ANN_FOD_COLOR_AMBER:   return "琥珀";
-	default:                    return "超声波青";
 	}
 }
 

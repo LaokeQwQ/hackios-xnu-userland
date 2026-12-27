@@ -51,18 +51,18 @@ fragment DepthOut fs_depth_store() {
 """
 
 
-def find_replay_build() -> tuple[pathlib.Path, pathlib.Path]:
-    builds = sorted(REPLAY_DIR.glob("build-*"))
-    srcs = sorted(REPLAY_DIR.glob("mesa-26.2.5-*"))
-    assert builds and srcs, f"missing host replay build in {REPLAY_DIR}; run tools/air/mk-replay.sh"
-    return builds[-1], srcs[-1]
+def find_replay_build(air2nir: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+    # mk-replay.sh links air2nir to build-<stamp>/src/compiler/air/air2nir.
+    build = air2nir.resolve(strict=True).parents[3]
+    src = build.with_name("mesa-26.2.5-" + build.name.removeprefix("build-"))
+    assert (src / "src/gallium/air_fd_hints.c").is_file(), "refresh the host build with tools/air/mk-replay.sh"
+    return build, src
 
 
 def build_air_metal_test(build_dir: pathlib.Path, src_dir: pathlib.Path, tmp: pathlib.Path) -> pathlib.Path:
     inc = [
         f"-I{src_dir}/include",
         f"-I{src_dir}/include/drm-uapi",
-        f"-I{ROOT}/tools/mesa/annibale-drm",
         f"-I{src_dir}/src",
         f"-I{src_dir}/src/compiler",
         f"-I{src_dir}/src/compiler/nir",
@@ -92,20 +92,18 @@ def build_air_metal_test(build_dir: pathlib.Path, src_dir: pathlib.Path, tmp: pa
     ]
     air_metal_o = tmp / "air_metal.o"
     air_test_o = tmp / "air_metal_test.o"
-    drm_stub_c = tmp / "drm_stub.c"
-    drm_stub_o = tmp / "drm_stub.o"
+    hints_o = tmp / "air_fd_hints.o"
     bin_path = tmp / "air_metal_test"
-    drm_stub_c.write_text("int drmIoctl(int fd, unsigned long req, void *arg) { (void)fd; (void)req; (void)arg; return -1; }\n")
 
     subprocess.run(
         [
             "clang", "-O2", "-std=c11", *defs, *inc,
-            "-include", "drm_fourcc.h", "-include", "xf86drm.h",
             "-c", str(AIR_DIR / "air_metal.c"), "-o", str(air_metal_o),
         ],
         check=True,
     )
-    subprocess.run(["clang", "-O2", "-c", str(drm_stub_c), "-o", str(drm_stub_o)], check=True)
+    # Use the same attachment hints as the software replay library. Softpipe has no GMEM.
+    subprocess.run(["clang", "-O2", "-c", str(src_dir / "src/gallium/air_fd_hints.c"), "-o", str(hints_o)], check=True)
     subprocess.run(
         ["clang", "-O2", "-std=c11", *defs, *inc, "-c", str(AIR_DIR / "air_metal_test.c"), "-o", str(air_test_o)],
         check=True,
@@ -127,7 +125,7 @@ def build_air_metal_test(build_dir: pathlib.Path, src_dir: pathlib.Path, tmp: pa
     ).strip()
     subprocess.run(
         [
-            "clang++", "-O2", str(air_metal_o), str(air_test_o), str(drm_stub_o),
+            "clang++", "-O2", str(air_metal_o), str(air_test_o), str(hints_o),
             *[str(lib) for lib in libs],
             "-L/opt/homebrew/opt/zstd/lib", "-lzstd",
             f"-L{llvm_libdir}", "-lLLVM",
@@ -140,9 +138,9 @@ def build_air_metal_test(build_dir: pathlib.Path, src_dir: pathlib.Path, tmp: pa
 
 
 def main() -> int:
-    build_dir, src_dir = find_replay_build()
     air2nir = REPLAY_DIR / "air2nir"
     assert air2nir.is_file(), f"missing {air2nir}"
+    build_dir, src_dir = find_replay_build(air2nir)
 
     with tempfile.TemporaryDirectory(prefix="air-depth-filter-") as td:
         tmp = pathlib.Path(td)

@@ -1,16 +1,13 @@
-/*
- * control_app_jb_vc.m - Opt-in rootless /var/jb environment, separate tweak
- * injection toggle (gated on jb_enabled + installed ElleKit injector), and
- * SpringBoard crash-loop Safe Mode recovery UI (Post-v0.3.6 P2).
- *
- * Zero third-party binaries are bundled in HackiOS; upstream components are
- * managed separately by the user.
- */
+/* User-initiated installation, recovery and removal of the optional environment. */
 #import "control_app_client.h"
+#include "control_app_download.inc"
 
 @implementation AnnibaleRootlessViewController {
 	AnnibaleSafeModeState *_sm;
 	AnnibaleJBState *_jb;
+	AnnibalePackageDownload *_download;
+	NSString *_activity;
+	BOOL _ready;
 }
 
 - (instancetype)init
@@ -37,7 +34,12 @@
 
 - (void)reloadState
 {
-	[[AnnibaleSettingsClient sharedClient] refreshExtendedStateWithCompletion:^(__unused BOOL ok) {
+	if (_activity) return;
+	_ready = NO;
+	self.navigationItem.rightBarButtonItem.enabled = NO;
+	[[AnnibaleSettingsClient sharedClient] refreshExtendedStateWithCompletion:^(BOOL ok) {
+		self->_ready = ok;
+		self.navigationItem.rightBarButtonItem.enabled = YES;
 		self->_sm = [AnnibaleSettingsClient sharedClient].safeModeState;
 		self->_jb = [AnnibaleSettingsClient sharedClient].jbState;
 		[self.tableView reloadData];
@@ -52,33 +54,125 @@
 	[self presentViewController:ac animated:YES completion:nil];
 }
 
+- (void)viewDidDisappear:(BOOL)animated
+{
+	[super viewDidDisappear:animated];
+	[_download cancel];
+}
+
+- (void)setActivity:(NSString *)activity
+{
+	_activity = activity;
+	self.navigationItem.rightBarButtonItem.enabled = activity == nil;
+	[self.tableView reloadData];
+}
+
+- (void)finishInstallation:(BOOL)success message:(NSString *)message
+{
+	[self.navigationItem setHidesBackButton:NO animated:YES];
+	[self setActivity:nil];
+	[self reloadState];
+	if (message && self.view.window) {
+		[self showAlertTitle:success ? @"无根环境已开启" : @"未能开启无根环境" message:message];
+	}
+}
+
+- (void)openSileo
+{
+	[[UIApplication sharedApplication] openURL:[NSURL URLWithString:@"sileo://"] options:@{}
+	    completionHandler:^(BOOL opened) {
+		if (!opened && self.view.window) {
+			[self showAlertTitle:@"无法打开 Sileo" message:@"请确认 Sileo 仍然安装在本机。"];
+		}
+	}];
+}
+
+- (void)installDownloadedPackages
+{
+	[self.navigationItem setHidesBackButton:YES animated:YES];
+	[self setActivity:@"正在安装 Procursus 和 Sileo…"];
+	AnnibaleSettingsClient *client = [AnnibaleSettingsClient sharedClient];
+	[client refreshExtendedStateWithCompletion:^(BOOL ready) {
+		if (!ready || client.safeModeState.active || client.jbState.jbPresent || client.jbState.prefixInUse) {
+			[self finishInstallation:NO message:@"设备状态已变化或无法读取。请刷新后再试，原有配置已保留。"];
+			return;
+		}
+		[client installJBWithCompletion:^(BOOL ok, __unused BOOL applied, __unused BOOL reboot, NSString *message) {
+			if (!ok) {
+				NSString *reason = message.length ? message : @"安装未完成。";
+				[self finishInstallation:NO message:[reason stringByAppendingString:@"\n已校验的文件会保留，重新开启可重试。"]];
+				return;
+			}
+			BOOL cleared = AnnClearDownloads();
+			[self finishInstallation:YES message:cleared ? @"已安装 Procursus 和 Sileo。插件注入保持关闭。" :
+			    @"已安装 Procursus 和 Sileo，部分下载文件未能清理。"];
+		}];
+	}];
+}
+
+- (void)downloadPackages
+{
+	_download = [[AnnibalePackageDownload alloc] init];
+	[self setActivity:@"正在检查已有下载…"];
+	__weak typeof(self) weakSelf = self;
+	[_download startWithProgress:^(NSString *name, NSUInteger percent) {
+		typeof(self) owner = weakSelf;
+		if (!owner) return;
+		owner->_activity = [NSString stringWithFormat:@"%@ · 总进度 %lu%%", name, (unsigned long)percent];
+		NSIndexPath *row = [NSIndexPath indexPathForRow:0 inSection:1];
+		[owner.tableView reloadRowsAtIndexPaths:@[row] withRowAnimation:UITableViewRowAnimationNone];
+	} completion:^(BOOL ok, NSString *failure) {
+		typeof(self) owner = weakSelf;
+		if (!owner) return;
+		owner->_download = nil;
+		if (ok && owner.view.window) {
+			[owner installDownloadedPackages];
+		} else {
+			NSString *message = failure ? [failure stringByAppendingString:@"\n重新开启可重试，已校验的文件会保留。"] : nil;
+			[owner finishInstallation:NO message:message];
+		}
+	}];
+}
+
 - (void)jbSwitchChanged:(UISwitch *)sw
 {
 	BOOL target = sw.isOn;
-	if (target) {
-		UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"启用可选无根环境 (/var/jb)？"
-		    message:@"本系统不包含第三方越狱二进制。开启后将在 /private/var/annibale-jb/procursus 维护持久化无根前缀并建立 /var/jb 符号链接，Procursus 与 Sileo 需从上游源（apt.procurs.us、github.com/Sileo）获取。关闭时自动保留已安装包数据。"
-		    preferredStyle:UIAlertControllerStyleAlert];
-		[ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:^(__unused UIAlertAction *a) {
-			sw.on = NO;
-		}]];
-		[ac addAction:[UIAlertAction actionWithTitle:@"确认开启" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
-			[[AnnibaleSettingsClient sharedClient] setJBEnabled:YES completion:^(BOOL ok, __unused BOOL ap, __unused BOOL rb, NSString *msg) {
-				[self reloadState];
-				if (!ok) [self showAlertTitle:@"开启失败" message:(msg ?: @"无法更新无根状态")];
-			}];
-		}]];
-		[self presentViewController:ac animated:YES completion:nil];
+	sw.on = _jb.jbEnabled;
+	if (!_ready || _activity || (target && _sm.active)) return;
+	if (target && _jb.prefixInUse) {
+		[self showAlertTitle:@"已有其他目录" message:@"无根环境需要的目录已被占用。请先确认原有内容的来源，本次未下载或改动文件。"];
 		return;
 	}
-	[[AnnibaleSettingsClient sharedClient] setJBEnabled:NO completion:^(BOOL ok, __unused BOOL ap, __unused BOOL rb, NSString *msg) {
-		[self reloadState];
-		if (!ok) {
-			[self showAlertTitle:@"关闭失败" message:(msg ?: @"无法停用无根环境")];
-		} else {
-			[self showAlertTitle:@"已停用 /var/jb" message:@"已移除 /var/jb 链接并关闭插件注入，原用户包与配置仍保存在 /private/var/annibale-jb/procursus。"];
+	BOOL install = target && !_jb.jbPresent;
+	if (install && !_jb.installerAvailable) {
+		[self showAlertTitle:@"需要更新固件" message:@"当前固件没有提供安装服务。更新固件后再开启无根环境。"];
+		return;
+	}
+	NSString *title = target ? @"启用无根环境？" : @"停用无根环境？";
+	NSString *message = target ? @"继续使用已安装的软件包和配置。插件注入保持关闭。" :
+	    @"同时关闭插件注入，保留已安装的软件包和配置。再次开启时可继续使用。";
+	if (install) {
+		title = @"下载并启用无根环境？";
+		message = @"从 apt.procurs.us 下载 Procursus，从 GitHub 的 Sileo 项目和发布服务下载 Sileo 2.5.1。若无法建立连接，将尝试从 apt.procurs.us 获取同一份文件。\n\n"
+		    @"下载约 24 MB，安装后约占 111 MB。控制应用会核对文件大小和 SHA-256。请仅安装可信软件包，第三方软件可能影响系统稳定性。\n\n"
+		    @"Procursus 构建脚本采用 0BSD 许可，各软件包遵循各自许可。Sileo 采用 BSD 四条款许可。";
+	}
+	UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
+	[alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+	NSString *action = install ? @"下载并启用" : target ? @"确认启用" : @"确认停用";
+	[alert addAction:[UIAlertAction actionWithTitle:action style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+		if (install) {
+			[self downloadPackages];
+			return;
 		}
-	}];
+		[self setActivity:target ? @"正在启用…" : @"正在停用…"];
+		[[AnnibaleSettingsClient sharedClient] setJBEnabled:target completion:^(BOOL ok, __unused BOOL ap, __unused BOOL rb, NSString *msg) {
+			[self setActivity:nil];
+			[self reloadState];
+			if (!ok) [self showAlertTitle:target ? @"开启失败" : @"停用失败" message:msg ?: @"请刷新后确认当前状态并重试。"];
+		}];
+	}]];
+	[self presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)tweaksSwitchChanged:(UISwitch *)sw
@@ -91,14 +185,14 @@
 		}];
 		return;
 	}
-	if (!_jb.jbEnabled || !_jb.injectorInstalled) {
+	if (_sm.active || !_jb.jbEnabled || !_jb.injectorInstalled) {
 		sw.on = NO;
 		[self showAlertTitle:@"不满足开启条件"
-		             message:@"插件注入要求先开启无根环境 (/var/jb) 并从上游（ellekit.space）安装 ElleKit 挂钩库。"];
+		             message:@"请退出安全模式、开启无根环境并确认已安装 ElleKit。"];
 		return;
 	}
 	UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"确认开启插件注入？"
-	    message:@"插件由用户自行承担稳定性风险。系统已内置 19 个核心守护进程硬排除列表（含「K90 控制」），若 SpringBoard 在 60 秒内连续异常退出 2 次将自动切入安全模式并记录嫌疑插件。"
+	    message:@"第三方插件可能导致应用或主屏幕异常退出。主屏幕在 60 秒内连续异常退出两次时，系统会自动进入安全模式。"
 	    preferredStyle:UIAlertControllerStyleAlert];
 	[ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:^(__unused UIAlertAction *a) {
 		sw.on = NO;
@@ -117,20 +211,23 @@
 	[[AnnibaleSettingsClient sharedClient] clearSafeModeWithCompletion:^(BOOL ok, __unused BOOL ap, __unused BOOL rb, NSString *msg) {
 		[self reloadState];
 		[self showAlertTitle:(ok ? @"已清除崩溃安全模式" : @"清除失败")
-		             message:(ok ? @"安全模式标记已清除，注销桌面或重启后生效。" : (msg ?: @""))];
+		             message:(ok ? @"重新载入主屏幕或重启后生效。" : (msg ?: @""))];
 	}];
 }
 
 - (void)confirmWipeJB
 {
 	UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"彻底清除无根环境？"
-	    message:@"将删除 /private/var/annibale-jb/procursus 中的全部包与配置、移除 /var/jb 链接并关闭插件注入，不影响系统数据、照片与普通已安装应用。"
+	    message:@"将关闭两个开关，永久删除无根环境中的软件包、插件、配置和下载文件，并移除由本应用安装的 Sileo。单独安装的应用会保留。"
 	    preferredStyle:UIAlertControllerStyleActionSheet];
 	[ac addAction:[UIAlertAction actionWithTitle:@"彻底清除无根环境" style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *a) {
+		[self setActivity:@"正在清除…"];
 		[[AnnibaleSettingsClient sharedClient] wipeJBWithCompletion:^(BOOL ok, __unused BOOL ap, __unused BOOL rb, NSString *msg) {
+			BOOL cleared = ok && AnnClearDownloads();
+			[self setActivity:nil];
 			[self reloadState];
 			[self showAlertTitle:(ok ? @"已彻底清除" : @"清除失败")
-			             message:(ok ? @"已删除 /private/var/annibale-jb/procursus 与相关开关标记。" : (msg ?: @""))];
+			             message:(ok ? (cleared ? @"两个开关均已关闭。" : @"两个开关均已关闭，部分下载文件未能清理。") : msg ?: @"请刷新状态后重试。")];
 		}];
 	}]];
 	[ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
@@ -148,7 +245,7 @@
 {
 	switch (section) {
 	case 0: return @"当前状态";
-	case 1: return @"可选开关（默认全部关闭）";
+	case 1: return @"无根环境与插件";
 	default: return @"安全模式与维护";
 	}
 }
@@ -156,7 +253,9 @@
 - (NSString *)tableView:(__unused UITableView *)tableView titleForFooterInSection:(NSInteger)section
 {
 	if (section == 1) {
-		return @"「无根环境」与「插件注入」彼此解耦：可仅启用命令行与包管理，保持插件注入关闭。";
+		if (!_ready) return @"请刷新以获取当前状态。";
+		if (_sm.active) return @"安全模式下只能停用。";
+		return @"无根环境和插件注入默认关闭。可单独使用包管理功能。";
 	}
 	return nil;
 }
@@ -165,8 +264,8 @@
 {
 	switch (section) {
 	case 0: return 4;
-	case 1: return 2;
-	default: return _sm.crashSafeMode ? 2 : 1;
+	case 1: return (_download || _jb.jbLinked) ? 3 : 2;
+	default: return (_sm.crashSafeMode ? 1 : 0) + (_jb.prefixInUse ? 0 : 1);
 	}
 }
 
@@ -177,12 +276,13 @@
 		cell.selectionStyle = UITableViewCellSelectionStyleNone;
 		UIListContentConfiguration *cfg = [UIListContentConfiguration valueCellConfiguration];
 		if (indexPath.row == 0) {
-			cfg.text = @"无根目录状态";
-			if (!_jb.jbPresent) cfg.secondaryText = @"未部署前缀";
-			else if (_jb.jbLinked) cfg.secondaryText = @"已链接 (/var/jb)";
-			else cfg.secondaryText = @"已留存（未启用）";
+			cfg.text = @"无根环境";
+			if (_jb.prefixInUse) cfg.secondaryText = @"目录已占用";
+			else if (!_jb.jbPresent) cfg.secondaryText = @"未安装";
+			else if (_jb.jbLinked) cfg.secondaryText = @"已启用";
+			else cfg.secondaryText = @"已安装，未启用";
 		} else if (indexPath.row == 1) {
-			cfg.text = @"ElleKit 挂钩库";
+			cfg.text = @"ElleKit";
 			cfg.secondaryText = _jb.injectorInstalled ? @"已就绪" : @"未安装";
 		} else if (indexPath.row == 2) {
 			cfg.text = @"已安装插件数";
@@ -190,7 +290,7 @@
 		} else {
 			cfg.text = @"安全模式状态";
 			if (_sm.bootSafeMode) cfg.secondaryText = _sm.bootSafeGfx ? @"单次安全启动（保守图形）" : @"单次安全启动";
-			else if (_sm.crashSafeMode) cfg.secondaryText = _sm.culprit.length > 0 ? [NSString stringWithFormat:@"崩溃熔断（%@）", _sm.culprit] : @"崩溃熔断已触发";
+			else if (_sm.crashSafeMode) cfg.secondaryText = _sm.culprit.length > 0 ? [NSString stringWithFormat:@"异常退出（%@）", _sm.culprit] : @"异常退出保护";
 			else cfg.secondaryText = @"正常";
 		}
 		cell.contentConfiguration = cfg;
@@ -202,19 +302,28 @@
 		cell.selectionStyle = UITableViewCellSelectionStyleNone;
 		UIListContentConfiguration *cfg = [cell defaultContentConfiguration];
 		cfg.secondaryTextProperties.color = UIColor.secondaryLabelColor;
+		if (indexPath.row == 2) {
+			cfg.text = _download ? @"取消下载" : @"打开 Sileo";
+			cfg.textProperties.color = _download ? UIColor.systemRedColor : UIColor.systemBlueColor;
+			cell.userInteractionEnabled = _download || (_ready && !_activity);
+			cell.contentConfiguration = cfg;
+			return cell;
+		}
 		UISwitch *sw = [[UISwitch alloc] init];
 		if (indexPath.row == 0) {
-			cfg.text = @"无根环境 (/var/jb)";
-			cfg.secondaryText = @"持久化位于 /private/var/annibale-jb/procursus";
+			cfg.text = @"无根环境";
+			cfg.secondaryText = _activity ?: (_jb.prefixInUse ? @"原有目录会保留，暂时无法启用" :
+			    (_jb.jbPresent ? @"停用后保留软件包和配置" : @"首次开启将下载 Procursus 和 Sileo"));
+			sw.enabled = _ready && !_activity && (_jb.jbEnabled || (!_sm.active && !_jb.prefixInUse));
 			sw.on = _jb.jbEnabled;
 			[sw addTarget:self action:@selector(jbSwitchChanged:) forControlEvents:UIControlEventValueChanged];
 		} else {
 			cfg.text = @"插件注入";
 			cfg.secondaryText = (_jb.jbEnabled && _jb.injectorInstalled)
-			    ? @"受 19 项系统进程保护与崩溃自动安全模式约束"
+			    ? @"异常退出时可通过安全模式恢复"
 			    : @"需先开启无根环境并安装 ElleKit";
 			sw.on = _jb.tweaksEnabled;
-			sw.enabled = (_jb.jbEnabled && _jb.injectorInstalled) || _jb.tweaksEnabled;
+			sw.enabled = _ready && !_activity && ((_jb.jbLinked && _jb.jbEnabled && _jb.injectorInstalled && !_sm.active) || _jb.tweaksEnabled);
 			[sw addTarget:self action:@selector(tweaksSwitchChanged:) forControlEvents:UIControlEventValueChanged];
 		}
 		cell.contentConfiguration = cfg;
@@ -240,7 +349,12 @@
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
 {
 	[tableView deselectRowAtIndexPath:indexPath animated:YES];
-	if (indexPath.section != 2) return;
+	if (indexPath.section == 1 && indexPath.row == 2) {
+		if (_download) [_download cancel];
+		else if (_jb.jbLinked && _ready && !_activity) [self openSileo];
+		return;
+	}
+	if (indexPath.section != 2 || !_ready || _activity) return;
 	if (_sm.crashSafeMode && indexPath.row == 0) {
 		[self confirmClearSafeMode];
 	} else {

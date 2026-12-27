@@ -1,5 +1,5 @@
 /*
- * annibale_settings_catalog.inc - Declarative 40-item settings catalog, explicit
+ * annibale_settings_catalog.inc - Declarative settings catalog, explicit
  * boot-arg denylist, and group names. Included by annibale_settings_core.c.
  *
  * Every runtime default matches the exact K90 XNU kernel default verified in
@@ -11,7 +11,7 @@ static const struct ann_setting_desc kCatalog[ANN_SET_COUNT] = {
 	[ANN_SET_FB_OVERLAY] = {
 		.id = ANN_SET_FB_OVERLAY,
 		.key = "fb_overlay",
-		.group = ANN_GROUP_POWER_HUD,
+		.group = ANN_GROUP_OVERLAY,
 		.kind = ANN_KIND_ENUM,
 		.delivery = ANN_DELIV_SYSCTL_INT,
 		.flags = ANN_FLAG_PERSIST,
@@ -148,7 +148,7 @@ static const struct ann_setting_desc kCatalog[ANN_SET_COUNT] = {
 	[ANN_SET_FB_FRAMEINFO] = {
 		.id = ANN_SET_FB_FRAMEINFO,
 		.key = "fb_frameinfo",
-		.group = ANN_GROUP_DISPLAY_ISLAND,
+		.group = ANN_GROUP_PERFORMANCE,
 		.kind = ANN_KIND_BOOL,
 		.delivery = ANN_DELIV_SYSCTL_INT,
 		.flags = ANN_FLAG_PERSIST,
@@ -163,7 +163,7 @@ static const struct ann_setting_desc kCatalog[ANN_SET_COUNT] = {
 	[ANN_SET_FB_FRAMEINFO_HOLD] = {
 		.id = ANN_SET_FB_FRAMEINFO_HOLD,
 		.key = "fb_frameinfo_hold",
-		.group = ANN_GROUP_DISPLAY_ISLAND,
+		.group = ANN_GROUP_PERFORMANCE,
 		.kind = ANN_KIND_BOOL,
 		.delivery = ANN_DELIV_SYSCTL_INT,
 		.flags = ANN_FLAG_PERSIST,
@@ -184,7 +184,7 @@ static const struct ann_setting_desc kCatalog[ANN_SET_COUNT] = {
 		.kind = ANN_KIND_ENUM,
 		.delivery = ANN_DELIV_FOD_NOTIFY,
 		.flags = ANN_FLAG_PERSIST,
-		.default_val = ANN_FOD_STYLE_CLASSIC,
+		.default_val = ANN_FOD_STYLE_DEF,
 		.min_val = 0,
 		.max_val = ANN_FOD_STYLE_COUNT - 1,
 		.step = 1,
@@ -220,7 +220,7 @@ static const struct ann_setting_desc kCatalog[ANN_SET_COUNT] = {
 		.step = 5,
 		.target_name = ANN_SETTINGS_FOD_STYLE_NOTIFY,
 		.title = "图标不透明度",
-		.subtitle = "透明度范围 20% 至 100%",
+		.subtitle = "不透明度从 20% 到 100%",
 	},
 	[ANN_SET_FOD_COLOR_PRESET] = {
 		.id = ANN_SET_FOD_COLOR_PRESET,
@@ -229,7 +229,7 @@ static const struct ann_setting_desc kCatalog[ANN_SET_COUNT] = {
 		.kind = ANN_KIND_ENUM,
 		.delivery = ANN_DELIV_FOD_NOTIFY,
 		.flags = ANN_FLAG_PERSIST,
-		.default_val = ANN_FOD_COLOR_CYAN,
+		.default_val = ANN_FOD_COLOR_DEF,
 		.min_val = 0,
 		.max_val = ANN_FOD_COLOR_COUNT - 1,
 		.step = 1,
@@ -287,7 +287,7 @@ static const struct ann_setting_desc kCatalog[ANN_SET_COUNT] = {
 	[ANN_SET_CPUFREQ_PARK] = {
 		.id = ANN_SET_CPUFREQ_PARK,
 		.key = "cpufreq_park",
-		.group = ANN_GROUP_GENERAL,
+		.group = ANN_GROUP_PERFORMANCE,
 		.kind = ANN_KIND_BOOL,
 		.delivery = ANN_DELIV_SYSCTL_INT,
 		.flags = ANN_FLAG_PERSIST,
@@ -302,17 +302,17 @@ static const struct ann_setting_desc kCatalog[ANN_SET_COUNT] = {
 	[ANN_SET_CPUFREQ_BOOST] = {
 		.id = ANN_SET_CPUFREQ_BOOST,
 		.key = "cpufreq_boost",
-		.group = ANN_GROUP_GENERAL,
+		.group = ANN_GROUP_PERFORMANCE,
 		.kind = ANN_KIND_INT,
 		.delivery = ANN_DELIV_SYSCTL_INT,
-		.flags = ANN_FLAG_PERSIST | ANN_FLAG_ZERO_OR_RANGE,
+		.flags = ANN_FLAG_PERSIST,
 		.default_val = 1500, /* annibale_cpufreq.c: BOOST_MHZ = 1500 */
 		.min_val = 600,
 		.max_val = 3000,
 		.step = 100,
 		.target_name = "kern.annibale.cpufreq_boost",
 		.title = "触摸升频基线 (MHz)",
-		.subtitle = "滑动与交互时的最低处理器频率（0 为关闭）",
+		.subtitle = "触摸或连续出帧时请求的最低处理器频率",
 	},
 	[ANN_SET_TORCH_MAX_S] = {
 		.id = ANN_SET_TORCH_MAX_S,
@@ -332,7 +332,7 @@ static const struct ann_setting_desc kCatalog[ANN_SET_COUNT] = {
 	[ANN_SET_CPUFREQ_MHZ] = {
 		.id = ANN_SET_CPUFREQ_MHZ,
 		.key = "cpufreq_mhz",
-		.group = ANN_GROUP_GENERAL,
+		.group = ANN_GROUP_PERFORMANCE,
 		.kind = ANN_KIND_INT,
 		.delivery = ANN_DELIV_BOOT_ARG,
 		.flags = ANN_FLAG_PERSIST | ANN_FLAG_REBOOT | ANN_FLAG_ZERO_OR_RANGE,
@@ -616,6 +616,66 @@ static const struct ann_setting_desc kCatalog[ANN_SET_COUNT] = {
 		.title = "PMIC ADC5 探针模式",
 		.subtitle = "0 关闭 / 1 只读探针 / 2 主动采样（重启生效）",
 	},
+	[ANN_SET_FB_FRAMEPHASE] = {
+		.id = ANN_SET_FB_FRAMEPHASE,
+		.key = "fb_framephase",
+		.group = ANN_GROUP_PERFORMANCE,
+		.kind = ANN_KIND_BOOL,
+		.delivery = ANN_DELIV_SYSCTL_INT,
+		.flags = ANN_FLAG_PERSIST,
+		.default_val = 0,
+		.min_val = 0,
+		.max_val = 1,
+		.step = 1,
+		.target_name = "kern.annibale.fb_framephase",
+		.title = "自适应帧时序",
+		.subtitle = "根据近期帧耗时调整下一帧的提前量",
+	},
+	[ANN_SET_LAUNCH_BOOST] = {
+		.id = ANN_SET_LAUNCH_BOOST,
+		.key = "launch_boost",
+		.group = ANN_GROUP_PERFORMANCE,
+		.kind = ANN_KIND_BOOL,
+		.delivery = ANN_DELIV_SYSCTL_INT,
+		.flags = ANN_FLAG_PERSIST,
+		.default_val = 0,
+		.min_val = 0,
+		.max_val = 1,
+		.step = 1,
+		.target_name = "kern.annibale.launch_boost",
+		.title = "应用启动提速",
+		.subtitle = "应用冷启动时短暂提高大核性能",
+	},
+	[ANN_SET_FB_PCC] = {
+		.id = ANN_SET_FB_PCC,
+		.key = "fb_pcc",
+		.group = ANN_GROUP_DISPLAY_ISLAND,
+		.kind = ANN_KIND_BOOL,
+		.delivery = ANN_DELIV_SYSCTL_INT,
+		.flags = ANN_FLAG_PERSIST,
+		.default_val = 0,
+		.min_val = 0,
+		.max_val = 1,
+		.step = 1,
+		.target_name = "kern.annibale.fb_pcc",
+		.title = "原彩与夜览色彩调整",
+		.subtitle = "让系统的原彩显示与夜览设置调节屏幕色温",
+	},
+	[ANN_SET_FB_OVERLAY_ITEMS] = {
+		.id = ANN_SET_FB_OVERLAY_ITEMS,
+		.key = "fb_overlay_items",
+		.group = ANN_GROUP_OVERLAY,
+		.kind = ANN_KIND_INT,
+		.delivery = ANN_DELIV_SYSCTL_INT,
+		.flags = ANN_FLAG_PERSIST,
+		.default_val = 0,
+		.min_val = 0,
+		.max_val = 255,
+		.step = 1,
+		.target_name = "kern.annibale.fb_overlay_items",
+		.title = "悬浮窗显示内容",
+		.subtitle = "自选悬浮窗显示项，包括帧率、帧时间、CPU、GPU、内存、温度、功耗和充电信息",
+	},
 };
 
 /* Explicit hard denylist of boot-critical parameters that may NEVER be persisted via NVRAM. */
@@ -654,4 +714,6 @@ static const char *const kGroupNames[ANN_GROUP_COUNT] = {
 	[ANN_GROUP_TOUCHID_UI] = "touchid_ui",
 	[ANN_GROUP_GENERAL] = "general",
 	[ANN_GROUP_DEVELOPER] = "developer",
+	[ANN_GROUP_PERFORMANCE] = "performance",
+	[ANN_GROUP_OVERLAY] = "overlay",
 };

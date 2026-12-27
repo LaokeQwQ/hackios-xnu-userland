@@ -594,27 +594,70 @@ is_regular_file(const char *path)
 	return path != NULL && lstat(path, &st) == 0 && S_ISREG(st.st_mode);
 }
 
-static bool
-is_real_dir(const char *path)
+static int
+open_store_parent(const struct ann_jb_paths *paths, const char **name)
 {
-	struct stat st;
-	return path != NULL && lstat(path, &st) == 0 && S_ISDIR(st.st_mode);
+	const char *slash = strrchr(paths->store_dir, '/');
+	if (paths->store_dir[0] != '/' || slash == paths->store_dir || strcmp(slash + 1, "procursus") != 0) {
+		errno = EINVAL;
+		return -1;
+	}
+	char parent[sizeof(paths->store_dir)];
+	size_t n = (size_t)(slash - paths->store_dir);
+	memcpy(parent, paths->store_dir, n);
+	parent[n] = '\0';
+	*name = slash + 1;
+	return open(parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
 }
 
-static bool
-is_expected_jb_symlink(const struct ann_jb_paths *paths)
+/* Only the importer publishes the version marker. A pre-existing dpkg database
+ * alone cannot establish ownership for activation or removal. */
+static int
+jb_store_status(const struct ann_jb_paths *paths)
 {
+	const char *name;
+	int parent = open_store_parent(paths, &name);
+	if (parent < 0) return errno;
 	struct stat st;
-	if (lstat(paths->jb_link, &st) != 0 || !S_ISLNK(st.st_mode)) {
-		return false;
+	if (fstat(parent, &st) || st.st_uid != geteuid() || (st.st_mode & 0022)) {
+		close(parent);
+		return EACCES;
 	}
-	char target[512];
-	ssize_t n = readlink(paths->jb_link, target, sizeof(target) - 1);
-	if (n <= 0) {
-		return false;
+	int fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	int err = errno;
+	close(parent);
+	if (fd < 0) return err;
+	int marker = openat(fd, ".annibale-bootstrap", O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+	char version[3];
+	bool managed = marker >= 0 && !fstat(fd, &st) && st.st_uid == geteuid() && !(st.st_mode & 0022) &&
+	    !fstat(marker, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() && !(st.st_mode & 0022) &&
+	    st.st_nlink == 1 && read(marker, version, sizeof(version)) == 2 && !memcmp(version, "1\n", 2);
+	if (marker >= 0) close(marker);
+	if (!managed) {
+		close(fd);
+		return EEXIST;
 	}
-	target[n] = '\0';
-	return strcmp(target, paths->store_dir) == 0;
+	const char *const dirs[] = { "Library", "dpkg" };
+	for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+		int next = openat(fd, dirs[i], O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+		close(fd);
+		if (next < 0) return EIO;
+		fd = next;
+	}
+	bool present = fstatat(fd, "status", &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
+	close(fd);
+	return present ? 0 : EIO;
+}
+
+static int
+jb_link_status(const struct ann_jb_paths *paths)
+{
+	char target[sizeof(paths->store_dir)];
+	ssize_t n = readlink(paths->jb_link, target, sizeof(target));
+	if (n < 0) {
+		return errno == EINVAL ? EEXIST : errno;
+	}
+	return (size_t)n == strlen(paths->store_dir) && memcmp(target, paths->store_dir, (size_t)n) == 0 ? 0 : EEXIST;
 }
 
 static bool
@@ -656,41 +699,28 @@ count_installed_tweaks(const struct ann_jb_paths *paths)
 static int
 unlink_jb_symlink_only(const struct ann_jb_paths *paths)
 {
-	struct stat st;
-	if (lstat(paths->jb_link, &st) != 0) {
-		return (errno == ENOENT) ? 0 : errno;
-	}
-	if (!S_ISLNK(st.st_mode)) {
-		return EEXIST; /* never clobber a non-symlink path */
+	/* A pre-existing installation owns its own prefix, even on a normal boot. */
+	int rc = jb_link_status(paths);
+	if (rc != 0) {
+		return (rc == ENOENT || rc == EEXIST) ? 0 : rc;
 	}
 	return unlink(paths->jb_link) == 0 ? 0 : errno;
 }
 
 static int
-link_jb_symlink(const struct ann_jb_paths *paths)
+link_jb_symlink(const struct ann_jb_paths *paths, bool *created)
 {
-	if (!is_real_dir(paths->store_dir)) {
-		return 0; /* enabled before bootstrap download finishes */
-	}
-	struct stat st;
-	if (lstat(paths->jb_link, &st) == 0) {
-		if (!S_ISLNK(st.st_mode)) {
-			return EEXIST;
-		}
-		if (is_expected_jb_symlink(paths)) {
-			return 0;
-		}
-		if (unlink(paths->jb_link) != 0) {
-			return errno;
-		}
-	} else if (errno != ENOENT) {
-		return errno;
-	}
-	int rc = ensure_parent_dir(paths->jb_link);
-	if (rc != 0) {
+	int rc = jb_link_status(paths);
+	if (rc != ENOENT) {
 		return rc;
 	}
-	return symlink(paths->store_dir, paths->jb_link) == 0 ? 0 : errno;
+	if (symlink(paths->store_dir, paths->jb_link) != 0) {
+		return errno;
+	}
+	if (created != NULL) {
+		*created = true;
+	}
+	return 0;
 }
 
 void
@@ -705,11 +735,14 @@ ann_jb_query_state(const struct ann_jb_paths *paths, bool boot_safemode,
 		return;
 	}
 	out->jb_enabled = is_regular_file(paths->jb_flag);
-	out->jb_present = is_real_dir(paths->store_dir);
-	out->jb_linked = is_expected_jb_symlink(paths);
+	int status = jb_store_status(paths);
+	out->jb_present = status == 0;
+	int link_status = jb_link_status(paths);
+	out->jb_linked = out->jb_present && link_status == 0;
+	out->jb_conflict = (link_status != ENOENT && link_status != 0) || (status != 0 && status != ENOENT);
 	out->injector_installed = out->jb_present && injector_readable(paths);
 	out->tweaks_enabled = out->jb_enabled && is_regular_file(paths->tweaks_flag);
-	out->tweaks_effective = out->jb_enabled && out->tweaks_enabled &&
+	out->tweaks_effective = out->jb_linked && out->tweaks_enabled &&
 	    out->injector_installed && !boot_safemode && !crash_safemode;
 	if (out->jb_present) {
 		out->tweak_count = count_installed_tweaks(paths);
@@ -723,10 +756,22 @@ ann_jb_reconcile_boot(const struct ann_jb_paths *paths, bool boot_safemode)
 		return EINVAL;
 	}
 	bool enabled = is_regular_file(paths->jb_flag);
+	/* Recover a power loss during first-install database generation. */
+	char target[sizeof(paths->store_dir) + 4];
+	ssize_t n = readlink(paths->jb_link, target, sizeof(target));
+	size_t len = strlen(paths->store_dir);
+	if (n == (ssize_t)(len + 4) && !memcmp(target, paths->store_dir, len) && !memcmp(target + len, ".new", 4)) {
+		if (unlink(paths->jb_link) != 0) return errno;
+	}
 	if (boot_safemode || !enabled) {
 		return unlink_jb_symlink_only(paths);
 	}
-	return link_jb_symlink(paths);
+	int status = jb_store_status(paths);
+	if (status != 0) {
+		int rc = unlink_jb_symlink_only(paths);
+		return rc != 0 ? rc : status;
+	}
+	return link_jb_symlink(paths, NULL);
 }
 
 int
@@ -736,20 +781,32 @@ ann_jb_set_enabled(const struct ann_jb_paths *paths, bool enabled, bool boot_saf
 		return EINVAL;
 	}
 	if (!enabled) {
-		(void)unlink(paths->tweaks_flag);
+		int rc = ann_jb_set_tweaks_enabled(paths, false);
+		if (rc != 0) {
+			return rc;
+		}
 		if (unlink(paths->jb_flag) != 0 && errno != ENOENT) {
 			return errno;
 		}
 		return unlink_jb_symlink_only(paths);
 	}
-	if (!boot_safemode && is_real_dir(paths->store_dir)) {
-		int lrc = link_jb_symlink(paths);
-		if (lrc != 0) {
-			return lrc;
-		}
+	if (boot_safemode) {
+		return EPERM;
+	}
+	int status = jb_store_status(paths);
+	if (status) return status;
+	bool created = false;
+	int rc = link_jb_symlink(paths, &created);
+	if (rc != 0) {
+		return rc;
 	}
 	const char body[] = "enabled\n";
-	return atomic_write_text(paths->jb_flag, body, sizeof(body) - 1, 0644);
+	rc = atomic_write_text(paths->jb_flag, body, sizeof(body) - 1, 0644);
+	if (rc != 0 && created) {
+		int undo_rc = unlink_jb_symlink_only(paths);
+		if (undo_rc != 0) return undo_rc;
+	}
+	return rc;
 }
 
 int
@@ -768,7 +825,7 @@ ann_jb_set_tweaks_enabled(const struct ann_jb_paths *paths, bool enabled)
 	if (!is_regular_file(paths->jb_flag)) {
 		return EPERM;
 	}
-	if (!is_real_dir(paths->store_dir) || !injector_readable(paths)) {
+	if (jb_store_status(paths) || jb_link_status(paths) || !injector_readable(paths)) {
 		return ENOENT;
 	}
 	const char body[] = "enabled\n";
@@ -776,61 +833,56 @@ ann_jb_set_tweaks_enabled(const struct ann_jb_paths *paths, bool enabled)
 }
 
 static int
-rm_tree_nofollow(const char *path, int depth)
+rm_tree_nofollow(int parent, const char *name, int depth)
 {
-	if (depth > 32) {
-		return ELOOP;
-	}
+	if (depth > 32) return ELOOP;
 	struct stat st;
-	if (lstat(path, &st) != 0) {
-		return (errno == ENOENT) ? 0 : errno;
+	if (fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+		return errno == ENOENT ? 0 : errno;
 	}
 	if (!S_ISDIR(st.st_mode)) {
-		return unlink(path) == 0 ? 0 : errno;
+		if (depth == 0) return ENOTDIR;
+		return unlinkat(parent, name, 0) == 0 ? 0 : errno;
 	}
-	DIR *dir = opendir(path);
+	int fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0) return errno;
+	DIR *dir = fdopendir(fd);
 	if (dir == NULL) {
-		return errno;
+		int rc = errno;
+		close(fd);
+		return rc;
 	}
-	int first_err = 0;
-	struct dirent *de;
-	while ((de = readdir(dir)) != NULL) {
-		if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) {
-			continue;
+	int rc = 0;
+	while (rc == 0) {
+		errno = 0;
+		struct dirent *de = readdir(dir);
+		if (de == NULL) {
+			rc = errno;
+			break;
 		}
-		char child[1024];
-		int n = snprintf(child, sizeof(child), "%s/%s", path, de->d_name);
-		if (n < 0 || (size_t)n >= sizeof(child)) {
-			if (first_err == 0) {
-				first_err = ENAMETOOLONG;
-			}
-			continue;
-		}
-		int rc = rm_tree_nofollow(child, depth + 1);
-		if (rc != 0 && first_err == 0) {
-			first_err = rc;
-		}
+		if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+		rc = rm_tree_nofollow(dirfd(dir), de->d_name, depth + 1);
 	}
 	closedir(dir);
-	if (rmdir(path) != 0 && first_err == 0) {
-		first_err = errno;
-	}
-	return first_err;
+	if (rc != 0) return rc;
+	return unlinkat(parent, name, AT_REMOVEDIR) == 0 ? 0 : errno;
 }
 
 int
 ann_jb_wipe(const struct ann_jb_paths *paths)
 {
-	if (paths == NULL || paths->store_dir[0] != '/' || strlen(paths->store_dir) < 8) {
-		return EINVAL;
+	if (paths == NULL) return EINVAL;
+	if (is_regular_file(paths->jb_flag) || is_regular_file(paths->tweaks_flag) || jb_link_status(paths) != ENOENT) {
+		return EBUSY;
 	}
-	(void)unlink(paths->tweaks_flag);
-	(void)unlink(paths->jb_flag);
-	int lrc = unlink_jb_symlink_only(paths);
-	if (lrc != 0 && lrc != EEXIST) {
-		return lrc;
-	}
-	return rm_tree_nofollow(paths->store_dir, 0);
+	int status = jb_store_status(paths);
+	if (status) return status == ENOENT ? 0 : status;
+	const char *name;
+	int fd = open_store_parent(paths, &name);
+	if (fd < 0) return errno == ENOENT ? 0 : errno;
+	int rc = rm_tree_nofollow(fd, name, 0);
+	close(fd);
+	return rc;
 }
 
 /* --- E. Masked Device Info --- */
