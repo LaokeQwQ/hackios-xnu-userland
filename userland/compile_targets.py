@@ -125,6 +125,12 @@ TARGETS = [
     {"name": "lsprobe", "type": "exe", "sources": ["src/apps/lsprobe.m"], "flags": ["-O1", "-framework", "Foundation"]},
     {"name": "orientd", "type": "exe", "sources": ["src/apps/orientd.c"], "flags": ["-O1", "-Wall", "-Wextra", "-Werror"]},
     {
+        "name": "annibale-jpegd",
+        "type": "exe",
+        "sources": ["src/services/annibale_jpegd.c"],
+        "flags": ["-O2", "-Wall", "-Wextra", "-Werror", "-Wno-four-char-constants", "-framework", "CoreFoundation", "-framework", "IOSurface"],
+    },
+    {
         "name": "annibale-settingsd",
         "type": "exe",
         "sources": [

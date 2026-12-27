@@ -29,6 +29,7 @@ HARNESS = r"""
 #include <CoreGraphics/CoreGraphics.h>
 
 #include "annibale_jpeg_codec.inc"
+#include "annibale_jpeg_decode.inc"
 
 /* Exact 23G90 CMPhoto 0x1a74cf394 natural-order luma/chroma quantization tables. */
 static const uint8_t k_cmphoto_q_luma[64] = {
@@ -232,6 +233,63 @@ int main(void)
 	    &src, out_buf, out_cap, &encoded) == APPLEJPEG_IORET_SUCCESS);
 	dec = decode_jpeg_rgba(out_buf, encoded, 320u, 180u);
 	free(dec);
+
+	/* 4b. AppleJPEG.framework decode round-trip ('420f', '420v', 'BGRA', 'L008') */
+	{
+		uint32_t dw = 320u, dh = 180u;
+		uint8_t *dy = calloc((size_t)dw * dh, 1u);
+		uint8_t *duv = calloc((size_t)dw * (dh / 2u), 1u);
+		struct annibale_jpeg_dec_dst ddst = {
+			.pixel_format = ANN_JPEG_DFMT_420F, .width = dw, .height = dh,
+			.plane0 = dy, .plane0_stride = dw, .plane0_size = (size_t)dw * dh,
+			.plane1 = duv, .plane1_stride = dw, .plane1_size = (size_t)dw * (dh / 2u),
+		};
+		assert(annibale_jpeg_decode_applejpeg(out_buf, encoded, &ddst) == APPLEJPEG_IORET_SUCCESS);
+		/* Verify decoded luma is non-zero and smooth */
+		size_t nz = 0u;
+		for (size_t i = 0u; i < (size_t)dw * dh; i++) nz += (dy[i] != 0u);
+		assert(nz > (size_t)dw * dh / 2u);
+
+		/* '420v' video-range decode stays in [16..235] luma and [16..240] chroma */
+		ddst.pixel_format = ANN_JPEG_DFMT_420V;
+		assert(annibale_jpeg_decode_applejpeg(out_buf, encoded, &ddst) == APPLEJPEG_IORET_SUCCESS);
+		for (size_t i = 0u; i < (size_t)dw * dh; i++) assert(dy[i] >= 16u && dy[i] <= 235u);
+		for (size_t i = 0u; i < (size_t)dw * (dh / 2u); i++) assert(duv[i] >= 16u && duv[i] <= 240u);
+
+		/* 'BGRA' decode */
+		uint8_t *dbgra = calloc((size_t)dw * dh, 4u);
+		struct annibale_jpeg_dec_dst bdst = {
+			.pixel_format = ANN_JPEG_DFMT_BGRA, .width = dw, .height = dh,
+			.plane0 = dbgra, .plane0_stride = (size_t)dw * 4u, .plane0_size = (size_t)dw * dh * 4u,
+		};
+		assert(annibale_jpeg_decode_applejpeg(out_buf, encoded, &bdst) == APPLEJPEG_IORET_SUCCESS);
+		assert(dbgra[3] == 255u);
+
+		/* 'L008' decode and unsupported format rejection */
+		struct annibale_jpeg_dec_dst ldst = {
+			.pixel_format = ANN_JPEG_DFMT_L008, .width = dw, .height = dh,
+			.plane0 = dy, .plane0_stride = dw, .plane0_size = (size_t)dw * dh,
+		};
+		assert(annibale_jpeg_decode_applejpeg(out_buf, encoded, &ldst) == APPLEJPEG_IORET_SUCCESS);
+		ldst.pixel_format = 0x11223344u;
+		assert(annibale_jpeg_decode_applejpeg(out_buf, encoded, &ldst) == APPLEJPEG_IORET_UNSUPPORTED);
+		assert(annibale_jpeg_decode_applejpeg(NULL, 0u, &ldst) == APPLEJPEG_IORET_BAD_ARG);
+		/* Undersized plane0/plane1 stride or size rejected fail-closed */
+		struct annibale_jpeg_dec_dst bad_dst = bdst;
+		bad_dst.plane0_stride = dw * 4u - 1u;
+		assert(annibale_jpeg_decode_applejpeg(out_buf, encoded, &bad_dst) == APPLEJPEG_IORET_BAD_ARG);
+		bad_dst = bdst;
+		bad_dst.plane0_size = (size_t)(dh - 1u) * (dw * 4u) + dw * 4u - 1u;
+		assert(annibale_jpeg_decode_applejpeg(out_buf, encoded, &bad_dst) == APPLEJPEG_IORET_BAD_ARG);
+		bad_dst = ddst;
+		bad_dst.plane1_stride = dw - 1u;
+		assert(annibale_jpeg_decode_applejpeg(out_buf, encoded, &bad_dst) == APPLEJPEG_IORET_BAD_ARG);
+		bad_dst = ddst;
+		bad_dst.plane1_size = (size_t)(dh / 2u - 1u) * dw + dw - 1u;
+		assert(annibale_jpeg_decode_applejpeg(out_buf, encoded, &bad_dst) == APPLEJPEG_IORET_BAD_ARG);
+		printf("320x180 AppleJPEG.framework decode round-trip (420f/420v/BGRA/L008): OK\n");
+		free(dbgra); free(dy); free(duv);
+	}
 	free(y); free(uv); free(ref);
 
 	/* 5. 640x480 'BGRA' selector 3 with packed quality (4 << 16) | 9 */
@@ -299,6 +357,9 @@ int main(void)
 def main():
     if sys.platform != "darwin":
         raise SystemExit(77)
+    khdr = KERNEL_INC / "sys/annibale_jpeg.h"
+    uhdr = SERVICES / "annibale_jpeg.h"
+    assert khdr.read_bytes() == uhdr.read_bytes(), "kernel and userland annibale_jpeg.h differ"
     with tempfile.TemporaryDirectory(prefix="applejpeg-contract-") as td:
         src = Path(td) / "test.c"
         exe = Path(td) / "test"
@@ -307,7 +368,7 @@ def main():
             "xcrun", "--sdk", "macosx", "clang", "-O2", "-std=c11",
             "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
             "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
-            "-I", str(SERVICES), "-I", str(KERNEL_INC),
+            "-I", str(SERVICES),
             str(src), "-framework", "CoreFoundation", "-framework", "ImageIO",
             "-framework", "CoreGraphics", "-o", str(exe),
         ], check=True)

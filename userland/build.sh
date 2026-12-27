@@ -224,7 +224,7 @@ done
 
 if [ -d $IOS/rootfs/usr/lib ]; then
 	for t in hello_dyn bbfw_extract svc_test svcprobe surf_test drawable_test anntouch annsh gnsslog irtool nfctool fptool annsig framewatch lsprobe mg_test \
-		cpu_test cow_test cg_test metal_dev metal_stubdev metal_drv_test ubo_test metal_caps metal_props orientd annibale-settingsd \
+		cpu_test cow_test cg_test metal_dev metal_stubdev metal_drv_test ubo_test metal_caps metal_props orientd annibale-settingsd annibale-jpegd \
 		shm_test apfs_mmap_test dpw_test fhw_test vol_ls snap_test font_test metal_test net_test store_test \
 		battery_test keychain_test attn_test wifipw_test a80211_test sound_test torch_test camera_test camera_avtest \
 		record_test video_decode_test video_encode_test video_player_test video_combined_test; do
@@ -488,7 +488,7 @@ PY
 	rm -f root/etc/quiet
 	[ -n "$QUIET" ] && : > root/etc/quiet
 
-	cp com.annibale.demo.plist com.annibale.wifi.plist com.annibale.trollstore.plist com.annibale.orientd.plist com.annibale.settingsd.plist root/LaunchDaemons/
+	cp com.annibale.demo.plist com.annibale.wifi.plist com.annibale.trollstore.plist com.annibale.orientd.plist com.annibale.settingsd.plist com.annibale.jpegd.plist root/LaunchDaemons/
 	VOLUME=""
 	[ -n "$FLASHBOOT" ] && [ -f $IOS/rootfs.slt ] && VOLUME="--root-volume $IOS/rootfs.slt"
 	[ "${THERMALMONITORD:-0}" = "1" ] && IOS_JOBS="${IOS_JOBS:+$IOS_JOBS }com.apple.thermalmonitord"

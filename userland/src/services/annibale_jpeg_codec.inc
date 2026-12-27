@@ -14,7 +14,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include <string.h>
-#include <sys/annibale_jpeg.h>
+#include "annibale_jpeg.h"
 
 #define ANN_JPEG_FMT_420F  0x34323066u  /* '420f' */
 #define ANN_JPEG_FMT_420V  0x34323076u  /* '420v' */
