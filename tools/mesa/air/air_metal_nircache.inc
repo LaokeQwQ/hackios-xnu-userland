@@ -41,8 +41,9 @@
  * link rewrites the fragment inputs by varying name (air_metal_render_create.inc);
  * and the fragment input's name is the fragment_input semantic string rather than
  * the argument spelling. 5: compute kernels with static threadgroup memory prepend a
- * parallel workgroup zero-initialization loop and barrier in air_entry.inc. */
-#define NIRC_VERSION       5u
+ * parallel workgroup zero-initialization loop and barrier in air_entry.inc. 6: varyings
+ * pack components across 32 vec4 slots when count > 32 and serialize air_varying.component. */
+#define NIRC_VERSION       6u
 #define NIRC_MAX_FILE_SIZE (64u << 20)
 #define NIRC_MAX_ARRAY_LEN 65536u
 #define NIRC_MAX_REFL_DEPTH 64u
@@ -422,6 +423,7 @@ nircache_write_info(struct blob *blob, const struct air_shader_info *info)
       const struct air_varying *v = &info->varyings[i];
       nircache_write_str(blob, v->name);
       blob_write_uint32(blob, v->slot);
+      blob_write_uint32(blob, v->component);
       blob_write_uint32(blob, v->components);
       blob_write_uint8(blob, v->flat);
       blob_write_uint8(blob, v->centroid);
@@ -566,6 +568,7 @@ nircache_read_info(void *mem_ctx, struct blob_reader *blob,
          struct air_varying *v = &info->varyings[i];
          v->name = nircache_read_str(mem_ctx, blob);
          v->slot = blob_read_uint32(blob);
+         v->component = blob_read_uint32(blob);
          v->components = blob_read_uint32(blob);
          v->flat = blob_read_uint8(blob) != 0;
          v->centroid = blob_read_uint8(blob) != 0;

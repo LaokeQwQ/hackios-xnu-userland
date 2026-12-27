@@ -245,8 +245,8 @@ def shape(verbose, chip_id=CHIP_ID):
                     bad += 1
                     continue
                 code = ir3.stdout + ir3.stderr
-                kills = len(re.findall(r"^\s*kill ", code, re.M))
-                demotes = len(re.findall(r"^\s*demote ", code, re.M))
+                kills = len(re.findall(r"^\s*(?:\([^)]*\)\s*)*kill\b", code, re.M))
+                demotes = len(re.findall(r"^\s*(?:\([^)]*\)\s*)*demote\b", code, re.M))
                 here = "ir3 ok (%d kill, %d demote in the Adreno code)" % (kills, demotes)
                 ir3_compiled += 1
             else:
@@ -270,7 +270,7 @@ def shape(verbose, chip_id=CHIP_ID):
                   % (case["id"], here))
             if verbose:
                 for line in (nir + "\n" + code).splitlines():
-                    if re.match(r"^\s*(kill|demote) ", line):
+                    if re.match(r"^\s*(?:\([^)]*\)\s*)*(kill|demote)\b", line):
                         print("          %s" % line.strip())
 
     print()

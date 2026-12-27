@@ -348,7 +348,14 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
       c.num_outputs = num_fields;
       c.outputs = rzalloc_array(ctx, __typeof__(*c.outputs), MAX2(num_fields, 1));
 
-      unsigned next_out_varying = 0, next_in_varying = 0;
+      unsigned out_varyings = 0;
+      if (out_node && out_node->num_ops == num_fields) {
+         for (unsigned i = 0; i < num_fields; i++) {
+            if (out_node->ops[i] && md_key(out_node->ops[i], "air.vertex_output") >= 0)
+               out_varyings++;
+         }
+      }
+      struct air_varying_packer out_packer = { .pack = out_varyings > AIR_MAX_VARYING_SLOTS };
       if (out_node && out_node->num_ops != num_fields && num_fields) {
          air_error(&c, "interface: %u outputs for %u result fields", out_node->num_ops,
                    num_fields);
@@ -359,14 +366,25 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
                air_error(&c, "interface: result field %u has no metadata", i);
                break;
             }
-            translate_output(&c, out_node->ops[i], i, ft, &next_out_varying);
+            translate_output(&c, out_node->ops[i], i, ft, &out_packer);
          }
       }
 
       /* the inputs */
       in_node = (!wrap && entry->num_ops > 2) ? entry->ops[2] : NULL;
+      unsigned in_varyings = 0;
+      if (stage == MESA_SHADER_FRAGMENT && in_node) {
+         for (unsigned i = 0; i < in_node->num_ops; i++) {
+            const struct air_md *n = in_node->ops[i];
+            if (n && (md_key(n, "air.fragment_input") >= 0 ||
+                      md_key(n, "air.vertex_input") >= 0 ||
+                      md_key(n, "air.stage_in") >= 0))
+               in_varyings++;
+         }
+      }
+      struct air_varying_packer in_packer = { .pack = in_varyings > AIR_MAX_VARYING_SLOTS };
       for (unsigned i = 0; i < (in_node ? in_node->num_ops : 0) && !c.error[0]; i++)
-         translate_input(&c, in_node->ops[i], &next_in_varying);
+         translate_input(&c, in_node->ops[i], &in_packer);
 
       /* Now that every direct argument's Metal index is known, the members of the
        * argument buffers can be given bindings that cannot collide with them --
