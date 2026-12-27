@@ -218,12 +218,14 @@ ann_sm_parse_bootargs(const char *bootargs, bool *out_safemode, bool *out_safe_g
 	}
 }
 
-/* --- B. 19-Process Hard System Denylist (Design §3.2) --- */
+/* --- B. 21-Process Hard System Denylist (Design §3.2) --- */
 
 static const char *const kProcessDenylist[] = {
 	"launchd",
 	"xpcproxy",
 	"annibale-settingsd",
+	"annibale-jpegd",
+	"annibale-bootstrap",
 	"trollstorehelper",
 	"AnnibaleControl",
 	"input26-service",
@@ -689,24 +691,64 @@ injector_readable(const struct ann_jb_paths *paths)
 static uint32_t
 count_installed_tweaks(const struct ann_jb_paths *paths)
 {
-	char p[640];
-	int n = snprintf(p, sizeof(p), "%s/%s", paths->store_dir, ANN_JB_TWEAKS_DIR_REL);
-	if (n < 0 || (size_t)n >= sizeof(p)) {
-		return 0;
-	}
-	DIR *dir = opendir(p);
-	if (dir == NULL) {
-		return 0;
-	}
+	const char *rels[2] = { ANN_JB_TWEAKS_DIR_REL, ANN_JB_SUBSTRATE_DIR_REL };
+	char seen[128][128];
+	size_t nseen = 0;
 	uint32_t count = 0;
-	struct dirent *de;
-	while ((de = readdir(dir)) != NULL) {
-		size_t len = strlen(de->d_name);
-		if (len > 6 && strcmp(de->d_name + len - 6, ".dylib") == 0) {
+
+	for (size_t d = 0; d < 2; d++) {
+		char p[640];
+		int n = snprintf(p, sizeof(p), "%s/%s", paths->store_dir, rels[d]);
+		if (n < 0 || (size_t)n >= sizeof(p)) {
+			continue;
+		}
+		struct stat dst;
+		if (d > 0 && lstat(p, &dst) == 0 && S_ISLNK(dst.st_mode)) {
+			continue; /* symlink to TweakInject: avoid double counting */
+		}
+		DIR *dir = opendir(p);
+		if (dir == NULL) {
+			continue;
+		}
+		struct dirent *de;
+		while ((de = readdir(dir)) != NULL) {
+			size_t len = strlen(de->d_name);
+			if (len < 7 || strcmp(de->d_name + len - 6, ".plist") != 0) {
+				continue;
+			}
+			size_t stem_len = len - 6;
+			char dylib[768];
+			int dn = snprintf(dylib, sizeof(dylib), "%s/%.*s.dylib",
+			    p, (int)stem_len, de->d_name);
+			if (dn < 0 || (size_t)dn >= sizeof(dylib)) {
+				continue;
+			}
+			struct stat st;
+			if (stat(dylib, &st) != 0 || !S_ISREG(st.st_mode)) {
+				continue;
+			}
+			if (stem_len < sizeof(seen[0])) {
+				bool dup = false;
+				for (size_t i = 0; i < nseen; i++) {
+					if (strlen(seen[i]) == stem_len &&
+					    memcmp(seen[i], de->d_name, stem_len) == 0) {
+						dup = true;
+						break;
+					}
+				}
+				if (dup) {
+					continue;
+				}
+				if (nseen < sizeof(seen) / sizeof(seen[0])) {
+					memcpy(seen[nseen], de->d_name, stem_len);
+					seen[nseen][stem_len] = '\0';
+					nseen++;
+				}
+			}
 			count++;
 		}
+		closedir(dir);
 	}
-	closedir(dir);
 	return count;
 }
 

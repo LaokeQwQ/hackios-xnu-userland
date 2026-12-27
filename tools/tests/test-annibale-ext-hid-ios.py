@@ -155,9 +155,30 @@ static int test_gamepad_and_stylus_props(void)
 	CHECK(check_usage_pair(p, 0, 0x01, 0x05));
 	CHECK(check_usage_pair(p, 1, 0x0c, 0x01));
 	CHECK(check_bool(p, CFSTR("Built-In"), false));
+	CHECK(check_bool(p, CFSTR("GameControllerSupportedHIDDevice"), true));
 	CHECK(check_str(p, CFSTR("GameControllerCategory"), "switch"));
+	CHECK(check_str(p, CFSTR("ProductCategory"), "Switch Pro Controller"));
 	CHECK(check_str(p, CFSTR("JoyConControllerType"), "Pro Controller"));
 	CHECK(check_int(p, CFSTR("BatteryLevel"), 82));
+	CFRelease(p);
+
+	struct annibale_ext_hid_device_desc xbox;
+	memset(&xbox, 0, sizeof(xbox));
+	xbox.abi_version = ANNIBALE_EXT_HID_ABI_VERSION;
+	xbox.kind = ANNIBALE_EXT_HID_KIND_GAMEPAD;
+	xbox.transport = ANNIBALE_EXT_HID_TRANSPORT_BLUETOOTH;
+	xbox.present = 1u;
+	xbox.vendor_id = 0x045eu;
+	xbox.product_id = 0x0b13u;
+	xbox.gamepad_profile = annibale_ext_hid_classify_gamepad(xbox.vendor_id, xbox.product_id);
+	xbox.battery_pct = ANNIBALE_EXT_HID_BATTERY_UNKNOWN;
+	snprintf(xbox.unique_id, sizeof(xbox.unique_id), "00000000-0000-0000-0000-000000000005");
+	snprintf(xbox.product_name, sizeof(xbox.product_name), "Xbox Wireless Controller");
+	p = annibale_ext_hid_copy_service_properties(&xbox);
+	CHECK(p != NULL);
+	CHECK(check_bool(p, CFSTR("GameControllerSupportedHIDDevice"), true));
+	CHECK(check_str(p, CFSTR("GameControllerCategory"), "xbox"));
+	CHECK(check_str(p, CFSTR("ProductCategory"), "Xbox One"));
 	CFRelease(p);
 
 	struct annibale_ext_hid_device_desc pen;

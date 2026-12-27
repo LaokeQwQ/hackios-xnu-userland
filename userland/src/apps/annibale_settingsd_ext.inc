@@ -70,6 +70,43 @@ set_next_safemode(struct ann_daemon_ctx *ctx, const char *value)
 	return ctx->ops.nvram_set_str(ctx->ops.opaque, ANN_SAFEMODE_NVRAM_KEY, value);
 }
 
+static void
+ann_settingsd_sync_exec_inject(struct ann_daemon_ctx *ctx)
+{
+	if (ctx == NULL || ctx->ops.sysctl_get_str == NULL || ctx->ops.sysctl_set_str == NULL) {
+		return;
+	}
+	char cur[ANN_EXEC_INJECT_MAX_LEN + 2u];
+	memset(cur, 0, sizeof(cur));
+	if (ctx->ops.sysctl_get_str(ctx->ops.opaque, ANN_EXEC_INJECT_SYSCTL, cur, sizeof(cur)) != 0) {
+		return;
+	}
+	bool crash_sm = ann_sm_read_active(ctx->sm_active_path, NULL);
+	struct ann_jb_state jb;
+	ann_jb_query_state(&ctx->jb_paths, ctx->boot_safemode, crash_sm, &jb);
+
+	char next[ANN_EXEC_INJECT_MAX_LEN + 2u];
+	memset(next, 0, sizeof(next));
+	int rc;
+	if (!ctx->boot_safemode && !crash_sm && jb.tweaks_effective) {
+		char targets[ANN_EXEC_INJECT_MAX_TARGETS][ANN_EXEC_INJECT_TOKEN_MAX];
+		const char *ptrs[ANN_EXEC_INJECT_MAX_TARGETS];
+		size_t ntargets = 0;
+		ann_exec_inject_collect_targets(&ctx->jb_paths, &ctx->exec_inject_opts,
+		    targets, ANN_EXEC_INJECT_MAX_TARGETS, &ntargets);
+		for (size_t i = 0; i < ntargets; i++) {
+			ptrs[i] = targets[i];
+		}
+		rc = ann_exec_inject_build(cur, ANN_TWEAKS_DYLIB_PATH, ptrs, ntargets,
+		    next, sizeof(next), NULL);
+	} else {
+		rc = ann_exec_inject_strip_clause(cur, ANN_TWEAKS_DYLIB_PATH, next, sizeof(next));
+	}
+	if (rc == 0 && strcmp(cur, next) != 0) {
+		(void)ctx->ops.sysctl_set_str(ctx->ops.opaque, ANN_EXEC_INJECT_SYSCTL, next);
+	}
+}
+
 static int
 ann_settingsd_load_and_apply_boot(struct ann_daemon_ctx *ctx)
 {
@@ -96,6 +133,7 @@ ann_settingsd_load_and_apply_boot(struct ann_daemon_ctx *ctx)
 		bool crash_sm = ann_sm_read_active(ctx->sm_active_path, NULL);
 		(void)ann_jbd_boot_start(&ctx->jbd, &ctx->jb_paths, false, crash_sm, NULL);
 	}
+	ann_settingsd_sync_exec_inject(ctx);
 	if (args_rc != 0 || rc != 0) {
 		fprintf(stderr, "annibale-settingsd: bootargs=%d safe=%d reconcile=%d\n", args_rc, ctx->boot_safemode, rc);
 		ctx->last_boot.applied_err++;
@@ -202,6 +240,7 @@ ann_settingsd_handle_ext_request(struct ann_daemon_ctx *ctx, int argc, char **ar
 			snprintf(resp, resp_cap, "ERR %d clear_failed\n", rc);
 			return true;
 		}
+		ann_settingsd_sync_exec_inject(ctx);
 		snprintf(resp, resp_cap, "OK cleared=1\n");
 		return true;
 	}
@@ -220,8 +259,11 @@ ann_settingsd_handle_ext_request(struct ann_daemon_ctx *ctx, int argc, char **ar
 			snprintf(resp, resp_cap, "ERR %d sm_boot_failed\n", rc);
 			return true;
 		}
-		if (tripped && ctx->ops.notify_publish_u64 != NULL) {
-			(void)ctx->ops.notify_publish_u64(ctx->ops.opaque, ANN_SM_NOTIFY_TRIGGERED, 1ULL);
+		if (tripped) {
+			ann_settingsd_sync_exec_inject(ctx);
+			if (ctx->ops.notify_publish_u64 != NULL) {
+				(void)ctx->ops.notify_publish_u64(ctx->ops.opaque, ANN_SM_NOTIFY_TRIGGERED, 1ULL);
+			}
 		}
 		snprintf(resp, resp_cap, "OK active=%d tripped=%d crashes=%u culprit=%s\n",
 		    (act.active || ctx->boot_safemode) ? 1 : 0,
@@ -333,6 +375,7 @@ ann_settingsd_handle_ext_request(struct ann_daemon_ctx *ctx, int argc, char **ar
 		} else {
 			(void)ann_jbd_boot_start(&ctx->jbd, &ctx->jb_paths, ctx->boot_safemode, crash_sm, NULL);
 		}
+		ann_settingsd_sync_exec_inject(ctx);
 		struct ann_jb_state jb;
 		ann_jb_query_state(&ctx->jb_paths, ctx->boot_safemode, crash_sm, &jb);
 		snprintf(resp, resp_cap, "OK jb_enabled=%d jb_present=%d jb_linked=%d tweaks_enabled=%d\n",
@@ -364,6 +407,7 @@ ann_settingsd_handle_ext_request(struct ann_daemon_ctx *ctx, int argc, char **ar
 			snprintf(resp, resp_cap, "ERR %d tweaks_toggle_failed\n", rc);
 			return true;
 		}
+		ann_settingsd_sync_exec_inject(ctx);
 		struct ann_jb_state jb;
 		bool crash_sm = ann_sm_read_active(ctx->sm_active_path, NULL);
 		ann_jb_query_state(&ctx->jb_paths, ctx->boot_safemode, crash_sm, &jb);
@@ -386,6 +430,7 @@ ann_settingsd_handle_ext_request(struct ann_daemon_ctx *ctx, int argc, char **ar
 			snprintf(resp, resp_cap, "ERR %d wipe_failed\n", rc);
 			return true;
 		}
+		ann_settingsd_sync_exec_inject(ctx);
 		snprintf(resp, resp_cap, "OK wiped=1\n");
 		return true;
 	}
@@ -446,6 +491,7 @@ ann_settingsd_handle_ext_request(struct ann_daemon_ctx *ctx, int argc, char **ar
 			snprintf(resp, resp_cap, "ERR %d unsupported\n", ENOTSUP);
 			return true;
 		}
+		ann_settingsd_sync_exec_inject(ctx);
 		int rc = ctx->ops.respring(ctx->ops.opaque);
 		if (rc != 0) {
 			snprintf(resp, resp_cap, "ERR %d respring_failed\n", rc);

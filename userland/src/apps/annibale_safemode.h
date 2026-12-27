@@ -36,6 +36,7 @@ extern "C" {
 #define ANN_TWEAKS_FLAG_DEFAULT         "/private/var/annibale-settings/tweaks.enabled"
 #define ANN_JB_INJECTOR_REL             "usr/lib/libellekit.dylib"
 #define ANN_JB_TWEAKS_DIR_REL           "usr/lib/TweakInject"
+#define ANN_JB_SUBSTRATE_DIR_REL        "Library/MobileSubstrate/DynamicLibraries"
 
 #define ANN_CRASH_PREVIEW_MAX_BYTES     (32u * 1024u)
 #define ANN_CRASH_LIST_LIMIT            32u
@@ -81,7 +82,7 @@ struct ann_crash_entry {
 /* Parse kern.bootargs for exact annibale_safemode=1 and annibale_safe_gfx=1 tokens. */
 void ann_sm_parse_bootargs(const char *bootargs, bool *out_safemode, bool *out_safe_gfx);
 
-/* Returns true if proc_name is in the 19-process critical system denylist. */
+/* Returns true if proc_name is in the 21-process critical system denylist. */
 bool ann_sm_is_process_denylisted(const char *proc_name);
 
 /* SpringBoard crash-loop Safe Mode state machine (event-driven, zero polling). */

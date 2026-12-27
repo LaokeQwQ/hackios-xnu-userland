@@ -16,6 +16,7 @@
 #include "annibale_builtin_app.h"
 #include "annibale_safemode.h"
 #include "annibale_jb_daemons.h"
+#include "annibale_exec_inject.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -79,6 +80,7 @@ struct ann_daemon_ctx {
 	char sm_active_path[512];
 	struct ann_jb_paths jb_paths;
 	struct ann_jbd_mgr jbd;
+	struct ann_exec_inject_scan_opts exec_inject_opts;
 	bool boot_safemode;
 	bool boot_safe_gfx;
 	pthread_t package_thread;
@@ -330,6 +332,7 @@ ann_daemon_ctx_init(struct ann_daemon_ctx *ctx)
 	snprintf(ctx->sm_active_path, sizeof(ctx->sm_active_path), "%s", ANN_SM_ACTIVE_FILE_DEFAULT);
 	ann_jb_paths_init_default(&ctx->jb_paths);
 	ann_jbd_mgr_init(&ctx->jbd);
+	ann_exec_inject_opts_init_default(&ctx->exec_inject_opts);
 	ctx->enforce_peercred = true;
 	ann_settings_init_defaults(&ctx->state);
 #ifndef ANN_SETTINGSD_NO_DARWIN_IO

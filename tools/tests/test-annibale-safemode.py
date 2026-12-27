@@ -44,8 +44,11 @@ HARNESS_C = r'''
 
 struct mock_env {
 	char bootargs[512];
+	char exec_inject[4096];
 	char serial[64];
 	int sysctl_set_calls;
+	int exec_inject_set_calls;
+	int respring_calls;
 	int nvram_set_calls;
 	int nvram_error;
 	int bootargs_error;
@@ -66,6 +69,10 @@ static int m_get_str(void *op, const char *name, char *buf, size_t cap) {
 		snprintf(buf, cap, "%s", m->bootargs);
 		return 0;
 	}
+	if (strcmp(name, "kern.exec_inject") == 0) {
+		snprintf(buf, cap, "%s", m->exec_inject);
+		return 0;
+	}
 	if (strcmp(name, "hw.model") == 0) {
 		snprintf(buf, cap, "V57AP");
 		return 0;
@@ -79,6 +86,22 @@ static int m_get_str(void *op, const char *name, char *buf, size_t cap) {
 		return 0;
 	}
 	return ENOENT;
+}
+
+static int m_set_str(void *op, const char *name, const char *val) {
+	struct mock_env *m = (struct mock_env *)op;
+	if (strcmp(name, "kern.exec_inject") == 0) {
+		snprintf(m->exec_inject, sizeof(m->exec_inject), "%s", val);
+		m->exec_inject_set_calls++;
+		return 0;
+	}
+	return ENOENT;
+}
+
+static int m_respring(void *op) {
+	struct mock_env *m = (struct mock_env *)op;
+	m->respring_calls++;
+	return 0;
 }
 
 static int m_set_int(void *op, const char *name, int32_t val) {
@@ -140,14 +163,17 @@ static void test_bootargs_and_denylist(void) {
 	ann_sm_parse_bootargs("annibale_safemode=1 annibale_safemode=0", &sm, &gfx);
 	assert(!sm && !gfx);
 
-	/* All 19 critical system processes must be denylisted. */
+	/* All 21 critical system processes must be denylisted. */
 	const char *must_deny[] = {
-		"launchd", "xpcproxy", "annibale-settingsd", "trollstorehelper",
+		"launchd", "xpcproxy", "annibale-settingsd", "annibale-jpegd",
+		"annibale-bootstrap", "trollstorehelper",
 		"AnnibaleControl", "input26-service", "orientd", "annsh",
 		"backboardd", "WindowServer", "CommCenter", "bluetoothd",
 		"wifid", "securityd", "containermanagerd", "lsd", "installd",
 		"mobileactivationd", "sapd",
 		"/Applications/AnnibaleControl.app/AnnibaleControl",
+		"/annibale/bin/annibale-jpegd",
+		"/annibale/bin/annibale-bootstrap",
 		NULL, "",
 	};
 	for (size_t i = 0; i < sizeof(must_deny) / sizeof(must_deny[0]); i++) {
@@ -162,7 +188,7 @@ static void test_bootargs_and_denylist(void) {
 	assert(strcmp(masked, "C02****ABCD") == 0);
 	ann_device_mask_serial("", masked, sizeof(masked));
 	assert(strcmp(masked, "--") == 0);
-	puts("  [PASS] bootargs token parser, 19-process denylist, and serial masking");
+	puts("  [PASS] bootargs token parser, 21-process denylist, and serial masking");
 }
 
 static void test_safemode_boot_and_rpc(const char *tmp) {
@@ -170,6 +196,8 @@ static void test_safemode_boot_and_rpc(const char *tmp) {
 	memset(&env, 0, sizeof(env));
 	env.fake_now = 1000000;
 	snprintf(env.serial, sizeof(env.serial), "C02TEST9876");
+	snprintf(env.exec_inject, sizeof(env.exec_inject),
+	    "/annibale/lib/libannibale-sb26.dylib SpringBoard Preferences; /annibale/lib/libannibale-bb.dylib CommCenter");
 
 	struct ann_daemon_ctx ctx;
 	ann_daemon_ctx_init(&ctx);
@@ -183,10 +211,16 @@ static void test_safemode_boot_and_rpc(const char *tmp) {
 	snprintf(ctx.jb_paths.tweaks_flag, sizeof(ctx.jb_paths.tweaks_flag), "%s/tweaks.enabled", tmp);
 	snprintf(ctx.crash_dir_mobile, sizeof(ctx.crash_dir_mobile), "%s/crashes_m", tmp);
 	snprintf(ctx.crash_dir_root, sizeof(ctx.crash_dir_root), "%s/crashes_r", tmp);
+	snprintf(ctx.exec_inject_opts.app_dir_0, sizeof(ctx.exec_inject_opts.app_dir_0), "%s/mock-apps", tmp);
+	snprintf(ctx.exec_inject_opts.app_dir_1, sizeof(ctx.exec_inject_opts.app_dir_1), "%s/mock-sysapps", tmp);
+	snprintf(ctx.exec_inject_opts.container_root, sizeof(ctx.exec_inject_opts.container_root), "%s/mock-containers", tmp);
+	ctx.exec_inject_opts.cf_version = 2500.0;
 	ctx.ops.sysctl_get_str = m_get_str;
+	ctx.ops.sysctl_set_str = m_set_str;
 	ctx.ops.sysctl_set_int = m_set_int;
 	ctx.ops.nvram_set_str = m_nvram_set;
 	ctx.ops.manage_packages = m_packages;
+	ctx.ops.respring = m_respring;
 	ctx.ops.notify_publish_u64 = m_notify;
 	ctx.ops.read_serial = m_read_serial;
 	ctx.ops.now_epoch_sec = m_now;
@@ -287,13 +321,51 @@ static void test_safemode_boot_and_rpc(const char *tmp) {
 	ann_settingsd_handle_request(&ctx, "SET_TWEAKS 1", resp, sizeof(resp));
 	assert(strstr(resp, "injector_missing") != NULL);
 
-	/* Install mock libellekit.dylib + one tweak -> now SET_TWEAKS 1 succeeds. */
+	/* Install mock libellekit.dylib + paired tweaks (TweakInject + DynamicLibraries) + bare helper. */
 	snprintf(fpath, sizeof(fpath), "%s/usr/lib/libellekit.dylib", ctx.jb_paths.store_dir);
 	write_file(fpath, "mock-ellekit");
 	snprintf(fpath, sizeof(fpath), "%s/usr/lib/TweakInject/Demo.dylib", ctx.jb_paths.store_dir);
 	write_file(fpath, "mock-tweak");
+	snprintf(fpath, sizeof(fpath), "%s/usr/lib/TweakInject/Demo.plist", ctx.jb_paths.store_dir);
+	write_file(fpath,
+	    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+	    "<plist version=\"1.0\"><dict><key>Filter</key><dict>"
+	    "<key>Executables</key><array><string>akd</string><string>annibale-jpegd</string></array>"
+	    "<key>Bundles</key><array><string>com.example.custom</string></array>"
+	    "</dict></dict></plist>\n");
+	/* Bare .dylib without companion .plist must not be counted. */
+	snprintf(fpath, sizeof(fpath), "%s/usr/lib/TweakInject/HelperOnly.dylib", ctx.jb_paths.store_dir);
+	write_file(fpath, "helper-no-plist");
+	/* Second non-symlink substrate directory with one paired tweak. */
+	snprintf(dir, sizeof(dir), "%s/Library/MobileSubstrate", ctx.jb_paths.store_dir); mkdir(dir, 0755);
+	snprintf(dir, sizeof(dir), "%s/Library/MobileSubstrate/DynamicLibraries", ctx.jb_paths.store_dir); mkdir(dir, 0755);
+	snprintf(fpath, sizeof(fpath), "%s/Library/MobileSubstrate/DynamicLibraries/SubTweak.dylib", ctx.jb_paths.store_dir);
+	write_file(fpath, "sub-tweak");
+	snprintf(fpath, sizeof(fpath), "%s/Library/MobileSubstrate/DynamicLibraries/SubTweak.plist", ctx.jb_paths.store_dir);
+	write_file(fpath,
+	    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+	    "<plist version=\"1.0\"><dict><key>Filter</key><dict>"
+	    "<key>Executables</key><array><string>MobileSafari</string><string>AnnibaleControl</string></array>"
+	    "</dict></dict></plist>\n");
+	/* Mock container app for com.example.custom -> CustomAppExec. */
+	mkdir(ctx.exec_inject_opts.container_root, 0755);
+	snprintf(dir, sizeof(dir), "%s/UUID-1", ctx.exec_inject_opts.container_root); mkdir(dir, 0755);
+	snprintf(dir, sizeof(dir), "%s/UUID-1/Custom.app", ctx.exec_inject_opts.container_root); mkdir(dir, 0755);
+	snprintf(fpath, sizeof(fpath), "%s/UUID-1/Custom.app/Info.plist", ctx.exec_inject_opts.container_root);
+	write_file(fpath,
+	    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+	    "<plist version=\"1.0\"><dict>"
+	    "<key>CFBundleIdentifier</key><string>com.example.custom</string>"
+	    "<key>CFBundleExecutable</key><string>CustomAppExec</string>"
+	    "</dict></plist>\n");
+
 	ann_settingsd_handle_request(&ctx, "SET_TWEAKS 1", resp, sizeof(resp));
 	assert(strstr(resp, "OK tweaks_enabled=1 tweaks_effective=1") != NULL);
+	/* Dynamic kern.exec_inject must append sorted non-denylisted targets and preserve base clauses. */
+	assert(strstr(env.exec_inject, "/annibale/lib/libannibale-sb26.dylib SpringBoard Preferences") != NULL);
+	assert(strstr(env.exec_inject, "; /annibale/lib/libannibale-tweaks.dylib CustomAppExec MobileSafari akd") != NULL);
+	assert(strstr(env.exec_inject, "annibale-jpegd") == NULL);
+	assert(strstr(env.exec_inject, "AnnibaleControl") == NULL);
 
 	/* 3. Safe-mode boot: clears annibale-safemode NVRAM, skips sysctl replay, unlinks /var/jb, preserves store_dir. */
 	env.sysctl_set_calls = 0;
@@ -321,7 +393,10 @@ static void test_safemode_boot_and_rpc(const char *tmp) {
 	assert(strstr(resp, "safemode_boot=1") != NULL);
 	assert(strstr(resp, "safemode_gfx=1") != NULL);
 	assert(strstr(resp, "tweaks_effective=0") != NULL);
-	assert(strstr(resp, "tweak_count=1") != NULL);
+	assert(strstr(resp, "tweak_count=2") != NULL);
+	/* Boot safe mode must strip the dynamic tweaks clause while keeping base clauses. */
+	assert(strstr(env.exec_inject, "libannibale-tweaks.dylib") == NULL);
+	assert(strstr(env.exec_inject, "/annibale/lib/libannibale-sb26.dylib SpringBoard Preferences") != NULL);
 	ann_settingsd_handle_request(&ctx, "INSTALL_JB", resp, sizeof(resp));
 	assert(strstr(resp, "safemode_active") && env.installs == 2);
 	ann_settingsd_handle_request(&ctx, "SET_JB 1", resp, sizeof(resp));
@@ -349,6 +424,7 @@ static void test_safemode_boot_and_rpc(const char *tmp) {
 	assert(ann_settingsd_load_and_apply_boot(&ctx) == 0);
 	assert(!ctx.boot_safemode);
 	assert(lstat(ctx.jb_paths.jb_link, &lst) == 0 && S_ISLNK(lst.st_mode));
+	assert(strstr(env.exec_inject, "; /annibale/lib/libannibale-tweaks.dylib CustomAppExec MobileSafari akd") != NULL);
 
 	/* First SpringBoard boot loads GoodTweak, survives 25 s -> stable resets counter. */
 	env.fake_now = 2000;
@@ -381,6 +457,8 @@ static void test_safemode_boot_and_rpc(const char *tmp) {
 	assert(strstr(resp, "active=1 tripped=1 crashes=2 culprit=BadTweak.dylib") != NULL);
 	assert(env.notify_calls == 1);
 	assert(strcmp(env.last_notify, "com.annibale.safemode.triggered") == 0);
+	/* Crash-loop Safe Mode trip must strip dynamic tweaks clause immediately. */
+	assert(strstr(env.exec_inject, "libannibale-tweaks.dylib") == NULL);
 
 	ann_settingsd_handle_request(&ctx, "GET_STATE", resp, sizeof(resp));
 	assert(strstr(resp, "safemode_active=1") != NULL);
@@ -388,18 +466,33 @@ static void test_safemode_boot_and_rpc(const char *tmp) {
 	assert(strstr(resp, "safemode_culprit=BadTweak.dylib") != NULL);
 	assert(strstr(resp, "tweaks_effective=0") != NULL);
 
-	/* Clear crash Safe Mode. */
+	/* Clear crash Safe Mode restores dynamic targets; RESPRING picks up newly installed tweaks. */
 	int before_clear = env.nvram_set_calls;
 	ann_settingsd_handle_request(&ctx, "CLEAR_SAFEMODE", resp, sizeof(resp));
 	assert(strstr(resp, "OK cleared=1") != NULL);
 	assert(env.nvram_set_calls == before_clear);
+	assert(strstr(env.exec_inject, "; /annibale/lib/libannibale-tweaks.dylib CustomAppExec MobileSafari akd") != NULL);
+	snprintf(fpath, sizeof(fpath), "%s/usr/lib/TweakInject/LateTweak.dylib", ctx.jb_paths.store_dir);
+	write_file(fpath, "late-tweak");
+	snprintf(fpath, sizeof(fpath), "%s/usr/lib/TweakInject/LateTweak.plist", ctx.jb_paths.store_dir);
+	write_file(fpath,
+	    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+	    "<plist version=\"1.0\"><dict><key>Filter</key><dict>"
+	    "<key>Executables</key><array><string>AccountAuthenticationDialog</string></array>"
+	    "</dict></dict></plist>\n");
+	ann_settingsd_handle_request(&ctx, "RESPRING", resp, sizeof(resp));
+	assert(strstr(resp, "OK respring=1") != NULL && env.respring_calls == 1);
+	assert(strstr(env.exec_inject, "AccountAuthenticationDialog") != NULL);
+
 	ann_settingsd_handle_request(&ctx, "GET_STATE", resp, sizeof(resp));
 	assert(strstr(resp, "safemode_active=0") != NULL);
 	assert(strstr(resp, "tweaks_effective=1") != NULL);
+	assert(strstr(resp, "tweak_count=3") != NULL);
 
-	/* Disable /var/jb preserves user packages & disables tweaks; WIPE_JB deletes store_dir. */
+	/* Disable /var/jb preserves user packages, disables tweaks, and strips dynamic targets. */
 	ann_settingsd_handle_request(&ctx, "SET_JB 0", resp, sizeof(resp));
 	assert(strstr(resp, "OK jb_enabled=0 jb_present=1 jb_linked=0 tweaks_enabled=0") != NULL);
+	assert(strstr(env.exec_inject, "libannibale-tweaks.dylib") == NULL);
 	snprintf(fpath, sizeof(fpath), "%s/user-pkg.txt", ctx.jb_paths.store_dir);
 	assert(access(fpath, F_OK) == 0);
 

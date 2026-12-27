@@ -176,6 +176,18 @@ annibale_ext_hid_cf_scroll_group(uint8_t scroll_axes)
 	return group;
 }
 
+static inline const char *
+annibale_ext_hid_product_category(uint8_t profile)
+{
+	switch (profile) {
+	case ANNIBALE_EXT_HID_PAD_XBOX:   return "Xbox One";
+	case ANNIBALE_EXT_HID_PAD_PS4:    return "DualShock 4";
+	case ANNIBALE_EXT_HID_PAD_PS5:    return "DualSense";
+	case ANNIBALE_EXT_HID_PAD_SWITCH: return "Switch Pro Controller";
+	default:                          return "MFi";
+	}
+}
+
 /*
  * Build the IOHIDVirtualServiceClient registration property dictionary for a
  * validated external peripheral descriptor. Caller owns the returned dictionary.
@@ -281,8 +293,11 @@ annibale_ext_hid_copy_service_properties(const struct annibale_ext_hid_device_de
 			CFRelease(scr);
 		}
 	} else if (ok && d->kind == ANNIBALE_EXT_HID_KIND_GAMEPAD) {
+		CFDictionarySetValue(props, CFSTR("GameControllerSupportedHIDDevice"), kCFBooleanTrue);
 		ok = annibale_ext_hid_cf_set_cstr(props, CFSTR("GameControllerCategory"),
-		    annibale_ext_hid_gamepad_category(d->gamepad_profile));
+		    annibale_ext_hid_gamepad_category(d->gamepad_profile)) &&
+		    annibale_ext_hid_cf_set_cstr(props, CFSTR("ProductCategory"),
+		    annibale_ext_hid_product_category(d->gamepad_profile));
 		if (ok && d->battery_pct != ANNIBALE_EXT_HID_BATTERY_UNKNOWN) {
 			ok = annibale_ext_hid_cf_set_int(props, CFSTR("BatteryLevel"), (int)d->battery_pct);
 		}

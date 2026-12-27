@@ -16,16 +16,20 @@
  * for SpringBoard). Loading it twice is harmless: the second time does nothing.
  *
  * A Filter says any of:
- *   Bundles       the identifier of the program's main bundle (com.apple.springboard)
- *   Executables   the file name of the program (SpringBoard)
- *   Classes       an Objective-C class the program has
- * and takes the tweak if any of them matches, unless Mode is "Any", where all must. A list with no
- * Filter at all belongs in every program, as it does on a phone.
+ *   Bundles               the identifier of the program's main bundle (com.apple.springboard)
+ *   Executables           the file name of the program (SpringBoard)
+ *   Classes               an Objective-C class the program has
+ *   CoreFoundationVersion [min] or [min, max) mandatory version gate
+ * Matching follows Cydia Substrate / ElleKit rules: by default (no Mode or "All"), every specified
+ * target category must match (AND); with Mode = "Any", any matching target category suffices (OR).
+ * A Filter dict with no target categories fails closed. A list with no Filter key at all belongs
+ * in every non-denylisted program, as it does on a phone.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <dirent.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <objc/runtime.h>
@@ -42,6 +46,7 @@
 
 #include "annibale_safemode.h"
 #include "annibale_settings_core.h"
+#include "annibale_tweak_filter.h"
 
 /*
  * Both places a package may put a tweak: the one ElleKit uses now, and the one Cydia Substrate used,
@@ -101,85 +106,53 @@ bundle_identifier(char *out, size_t size)
 	return identifier != NULL && CFStringGetCString(identifier, out, (CFIndex)size, kCFStringEncodingUTF8);
 }
 
-/* Does this array of strings hold `want`? */
 static bool
-array_has(CFArrayRef array, const char *want)
+objc_class_exists(const char *cls_name, void *ctx)
 {
-	CFIndex count = array != NULL ? CFArrayGetCount(array) : 0;
-
-	for (CFIndex i = 0; i < count; i++) {
-		CFStringRef string = CFArrayGetValueAtIndex(array, i);
-		char text[256];
-
-		if (CFGetTypeID(string) == CFStringGetTypeID() &&
-		    CFStringGetCString(string, text, sizeof(text), kCFStringEncodingUTF8) && strcmp(text, want) == 0) {
-			return true;
-		}
-	}
-	return false;
-}
-
-static bool
-array_has_class(CFArrayRef array)
-{
-	CFIndex count = array != NULL ? CFArrayGetCount(array) : 0;
-
-	for (CFIndex i = 0; i < count; i++) {
-		CFStringRef string = CFArrayGetValueAtIndex(array, i);
-		char text[256];
-
-		if (CFGetTypeID(string) == CFStringGetTypeID() &&
-		    CFStringGetCString(string, text, sizeof(text), kCFStringEncodingUTF8) && objc_getClass(text) != NULL) {
-			return true;
-		}
-	}
-	return false;
-}
-
-static CFArrayRef
-filter_array(CFDictionaryRef filter, const char *key)
-{
-	CFStringRef name = CFStringCreateWithCString(NULL, key, kCFStringEncodingUTF8);
-	CFArrayRef array = NULL;
-
-	if (name != NULL) {
-		CFTypeRef value = CFDictionaryGetValue(filter, name);
-
-		if (value != NULL && CFGetTypeID(value) == CFArrayGetTypeID()) {
-			array = value;
-		}
-		CFRelease(name);
-	}
-	return array;
+	(void)ctx;
+	return cls_name != NULL && objc_getClass(cls_name) != NULL;
 }
 
 /* Whether the list at `path` names this program. */
 static bool
 wanted_here(const char *path, const char *name, const char *identifier)
 {
-	CFDictionaryRef plist, filter;
-	CFArrayRef bundles, executables, classes;
-	CFStringRef mode_key, filter_key;
+	CFPropertyListRef plist;
 	CFDataRef data;
-	CFTypeRef mode;
-	bool all, hits[3], wanted;
-	int fd, used = 0;
+	bool wanted;
+	int fd;
 	uint8_t buffer[65536];
-	ssize_t n;
+	size_t got = 0;
 
 	fd = open(path, O_RDONLY);
-	n = fd >= 0 ? read(fd, buffer, sizeof(buffer)) : -1;
-	if (fd >= 0) {
-		close(fd);
-	}
-	if (n <= 0) {
+	if (fd < 0) {
 		return false;
 	}
-	data = CFDataCreate(NULL, buffer, (CFIndex)n);
+	while (got < sizeof(buffer)) {
+		ssize_t r = read(fd, buffer + got, sizeof(buffer) - got);
+		if (r < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			close(fd);
+			return false;
+		}
+		if (r == 0) {
+			break;
+		}
+		got += (size_t)r;
+	}
+	uint8_t extra = 0;
+	bool too_large = (got == sizeof(buffer) && read(fd, &extra, 1) > 0);
+	close(fd);
+	if (got == 0 || too_large) {
+		return false;
+	}
+	data = CFDataCreate(NULL, buffer, (CFIndex)got);
 	if (data == NULL) {
 		return false;
 	}
-	plist = (CFDictionaryRef)CFPropertyListCreateWithData(NULL, data, kCFPropertyListImmutable, NULL, NULL);
+	plist = CFPropertyListCreateWithData(NULL, data, kCFPropertyListImmutable, NULL, NULL);
 	CFRelease(data);
 	if (plist == NULL || CFGetTypeID(plist) != CFDictionaryGetTypeID()) {
 		if (plist != NULL) {
@@ -188,31 +161,8 @@ wanted_here(const char *path, const char *name, const char *identifier)
 		say("annibale: tweaks: %s is not a property list\n", path);
 		return false;
 	}
-	filter_key = CFSTR("Filter");
-	filter = CFDictionaryGetValue(plist, filter_key);
-	if (filter == NULL || CFGetTypeID(filter) != CFDictionaryGetTypeID()) {
-		CFRelease(plist);                       /* no Filter: it belongs everywhere */
-		return true;
-	}
-	bundles = filter_array(filter, "Bundles");
-	executables = filter_array(filter, "Executables");
-	classes = filter_array(filter, "Classes");
-	hits[0] = bundles != NULL && identifier != NULL && array_has(bundles, identifier);
-	hits[1] = executables != NULL && name != NULL && array_has(executables, name);
-	hits[2] = classes != NULL && array_has_class(classes);
-	/* Mode "Any" means every kind that is given has to match; by default one is enough. */
-	mode_key = CFSTR("Mode");
-	mode = CFDictionaryGetValue(filter, mode_key);
-	all = mode != NULL && CFGetTypeID(mode) == CFStringGetTypeID() &&
-	    CFStringCompare(mode, CFSTR("Any"), 0) == kCFCompareEqualTo;
-	used = (bundles != NULL) + (executables != NULL) + (classes != NULL);
-	if (used == 0) {
-		wanted = true;
-	} else if (all) {
-		wanted = (bundles == NULL || hits[0]) && (executables == NULL || hits[1]) && (classes == NULL || hits[2]);
-	} else {
-		wanted = hits[0] || hits[1] || hits[2];
-	}
+	wanted = ann_tweak_filter_match_plist((CFDictionaryRef)plist, name, identifier,
+	    kCFCoreFoundationVersionNumber, objc_class_exists, NULL);
 	CFRelease(plist);
 	return wanted;
 }

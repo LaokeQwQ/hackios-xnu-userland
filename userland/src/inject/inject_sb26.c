@@ -911,6 +911,72 @@ sb26_ensure_watchdog_preferences(void)
     }
 }
 
+static void
+sb26_parse_safemode_active(const char *path, char *culprit, size_t culprit_cap,
+    char *candidates, size_t candidates_cap)
+{
+    culprit[0] = '\0';
+    candidates[0] = '\0';
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return;
+    char buf[1024];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return;
+    buf[n] = '\0';
+    char *p = buf;
+    while (*p != '\0') {
+        char *nl = strchr(p, '\n');
+        if (nl) *nl = '\0';
+        if (strncmp(p, "culprit=", 8) == 0) {
+            snprintf(culprit, culprit_cap, "%s", p + 8);
+        } else if (strncmp(p, "candidates=", 11) == 0) {
+            snprintf(candidates, candidates_cap, "%s", p + 11);
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+}
+
+static void
+sb26_schedule_safemode_notice_if_active(void)
+{
+    static const char *kSafeModeActivePath = "/private/var/annibale-settings/safemode.active";
+    if (access(kSafeModeActivePath, F_OK) != 0) return;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC)),
+            dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            if (access(kSafeModeActivePath, F_OK) != 0) return;
+            typedef SInt32 (*DisplayNoticeFn)(CFTimeInterval, CFOptionFlags, CFURLRef, CFURLRef,
+                CFURLRef, CFStringRef, CFStringRef, CFStringRef);
+            DisplayNoticeFn display_notice = NULL;
+            *(void **)&display_notice = dlsym(RTLD_DEFAULT, "CFUserNotificationDisplayNotice");
+            if (display_notice == NULL) return;
+            char culprit[128], candidates[256], msg[640];
+            sb26_parse_safemode_active(kSafeModeActivePath, culprit, sizeof(culprit),
+                candidates, sizeof(candidates));
+            if (culprit[0] != '\0') {
+                snprintf(msg, sizeof(msg),
+                    "检测到桌面连续异常退出，已暂停加载全部插件。疑似故障插件：%s。请打开「K90 控制」或 Sileo 卸载故障插件后退出安全模式。",
+                    culprit);
+            } else if (candidates[0] != '\0') {
+                snprintf(msg, sizeof(msg),
+                    "检测到桌面连续异常退出，已暂停加载全部插件。候选插件：%s。请打开「K90 控制」或 Sileo 排查后退出安全模式。",
+                    candidates);
+            } else {
+                snprintf(msg, sizeof(msg),
+                    "检测到桌面连续异常退出，已暂停加载全部插件。请打开「K90 控制」排查或关闭插件注入后退出安全模式。");
+            }
+            CFStringRef cf_msg = CFStringCreateWithCString(kCFAllocatorDefault, msg, kCFStringEncodingUTF8);
+            if (cf_msg == NULL) return;
+            (void)display_notice(0.0, 1 /* kCFUserNotificationNoteAlertLevel */, NULL, NULL, NULL,
+                CFSTR("安全模式已启动"), cf_msg, CFSTR("好"));
+            CFRelease(cf_msg);
+        });
+    });
+}
+
 __attribute__((constructor)) static void
 install_sb26(void)
 {
@@ -994,4 +1060,5 @@ install_sb26(void)
         access("/private/var/annibale-settings/jb.enabled", F_OK) == 0) {
         (void)dlopen("/annibale/lib/libannibale-tweaks.dylib", RTLD_NOW | RTLD_GLOBAL);
     }
+    sb26_schedule_safemode_notice_if_active();
 }

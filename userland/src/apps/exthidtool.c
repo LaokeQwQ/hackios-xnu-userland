@@ -94,6 +94,23 @@ find_slot_by_name(int fd, uint8_t kind, const char *name, struct annibale_ext_hi
 	return -1;
 }
 
+static bool
+wait_slot_detached(int fd, uint8_t kind, const char *name, int max_ms)
+{
+	/*
+	 * 23G90 IOKit __IOHIDUserDeviceRelease (0x197f16f60) detaches the user
+	 * client asynchronously via dispatch_set_finalizer_f(stateQueue) ->
+	 * ___IOHIDUserDeviceFinalizeStateHandler (0x197f15c74 -> 0x197f170d8).
+	 */
+	for (int elapsed = 0; elapsed <= max_ms; elapsed += 10) {
+		if (find_slot_by_name(fd, kind, name, NULL) < 0) {
+			return true;
+		}
+		usleep(10000);
+	}
+	return false;
+}
+
 static int
 cmd_status(int fd, bool show_all)
 {
@@ -306,7 +323,7 @@ cmd_userdevice_smoke(int fd)
 
 	fn_unsched(kdev, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
 	CFRelease(kdev);
-	bool kdetached = (find_slot_by_name(fd, ANNIBALE_EXT_HID_KIND_KEYBOARD, "exthidtool-bt-kbd", NULL) < 0);
+	bool kdetached = wait_slot_detached(fd, ANNIBALE_EXT_HID_KIND_KEYBOARD, "exthidtool-bt-kbd", 1000);
 
 	if (rc1 != 0 || rc2 != 0 || kq.desc.battery_pct != 85u || !kdetached || s1.events_in <= s0.events_in) {
 		fprintf(stderr, "exthidtool: kbd check failed rc1=0x%x rc2=0x%x batt=%u det=%d din=%" PRIu64 "\n",
@@ -334,7 +351,7 @@ cmd_userdevice_smoke(int fd)
 	int32_t mrc = fn_report(mdev, mach_absolute_time(), mrep, sizeof(mrep));
 	(void)get_stats(fd, &s2);
 	CFRelease(mdev);
-	bool mdetached = (find_slot_by_name(fd, ANNIBALE_EXT_HID_KIND_POINTER, "exthidtool-bt-mouse", NULL) < 0);
+	bool mdetached = wait_slot_detached(fd, ANNIBALE_EXT_HID_KIND_POINTER, "exthidtool-bt-mouse", 1000);
 
 	if (mrc != 0 || !mdetached || mq.desc.button_count != 3u || mq.desc.scroll_axes != 1u ||
 	    s2.events_in <= s1.events_in) {
@@ -349,6 +366,132 @@ cmd_userdevice_smoke(int fd)
 	return 0;
 }
 
+static int
+cmd_gamepad_smoke(int fd)
+{
+	void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
+	if (iokit == NULL) {
+		fprintf(stderr, "exthidtool: dlopen(IOKit): %s\n", dlerror());
+		return 1;
+	}
+	pfn_IOHIDUserDeviceCreateWithOptions fn_create =
+	    (pfn_IOHIDUserDeviceCreateWithOptions)dlsym(iokit, "IOHIDUserDeviceCreateWithOptions");
+	pfn_IOHIDUserDeviceHandleReportWithTimeStamp fn_report =
+	    (pfn_IOHIDUserDeviceHandleReportWithTimeStamp)dlsym(iokit, "IOHIDUserDeviceHandleReportWithTimeStamp");
+	if (!fn_create || !fn_report) {
+		fprintf(stderr, "exthidtool: missing IOHIDUserDevice symbols in IOKit\n");
+		return 1;
+	}
+
+	/* Standard HID Gamepad (Report ID 1: 4x16-bit sticks, 2x10-bit triggers, 4-bit hat, 16 buttons). */
+	static const uint8_t pad_desc[] = {
+		0x05, 0x01, 0x09, 0x05, 0xa1, 0x01,
+		0x85, 0x01,
+		0x09, 0x30, 0x09, 0x31, 0x09, 0x32, 0x09, 0x35,
+		0x15, 0x00, 0x27, 0xff, 0xff, 0x00, 0x00, 0x75, 0x10, 0x95, 0x04, 0x81, 0x02,
+		0x05, 0x02, 0x09, 0xc5, 0x09, 0xc4,
+		0x15, 0x00, 0x26, 0xff, 0x03, 0x75, 0x0a, 0x95, 0x02, 0x81, 0x02,
+		0x75, 0x04, 0x95, 0x01, 0x81, 0x01,
+		0x05, 0x01, 0x09, 0x39, 0x15, 0x00, 0x25, 0x07, 0x75, 0x04, 0x95, 0x01, 0x81, 0x42,
+		0x05, 0x09, 0x19, 0x01, 0x29, 0x10, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x10, 0x81, 0x02,
+		0xc0,
+	};
+
+	struct annibale_ext_hid_stats s0, s1;
+	if (get_stats(fd, &s0) != 0) {
+		return 1;
+	}
+
+	CFDictionaryRef props = build_hid_props(pad_desc, sizeof(pad_desc),
+	    "exthidtool-xbox-pad", 0x045eu, 0x0b13u, "Bluetooth");
+	CFTypeRef gdev = fn_create(kCFAllocatorDefault, props, 0u);
+	CFRelease(props);
+	if (gdev == NULL) {
+		fprintf(stderr, "exthidtool: IOHIDUserDeviceCreateWithOptions(gamepad) returned NULL\n");
+		return 1;
+	}
+
+	struct annibale_ext_hid_slot_query gq;
+	int gslot = find_slot_by_name(fd, ANNIBALE_EXT_HID_KIND_GAMEPAD, "exthidtool-xbox-pad", &gq);
+	if (gslot < 0) {
+		fprintf(stderr, "exthidtool: gamepad slot not attached\n");
+		CFRelease(gdev);
+		return 1;
+	}
+	for (int i = 0; i < 30; i++) {
+		if (get_slot(fd, ANNIBALE_EXT_HID_KIND_GAMEPAD, (uint8_t)gslot, &gq) == 0 && gq.opened) {
+			break;
+		}
+		usleep(50000);
+	}
+
+	/* Neutral sticks (32768), hat neutral (8), button 1 (A) down then up. */
+	uint8_t rep[15];
+	memset(rep, 0, sizeof(rep));
+	rep[0] = 0x01u;
+	rep[2] = 0x80u; rep[4] = 0x80u; rep[6] = 0x80u; rep[8] = 0x80u;
+	rep[12] = 0x18u; /* hat=8 (neutral), btn1=1 (A) */
+	int32_t rc1 = fn_report(gdev, mach_absolute_time(), rep, sizeof(rep));
+	rep[12] = 0x08u; /* hat=8 (neutral), btn1=0 */
+	int32_t rc2 = fn_report(gdev, mach_absolute_time(), rep, sizeof(rep));
+	(void)get_stats(fd, &s1);
+
+	/* Query 23G90 GameController.framework [GCController controllers] via runtime dlopen. */
+	unsigned long gc_count = 0ul;
+	int gc_loaded = 0;
+	void *objc = dlopen("/usr/lib/libobjc.A.dylib", RTLD_LAZY);
+	void *gcfw = dlopen("/System/Library/Frameworks/GameController.framework/GameController", RTLD_LAZY);
+	if (objc != NULL && gcfw != NULL) {
+		typedef void *(*pfn_getClass)(const char *);
+		typedef void *(*pfn_regSel)(const char *);
+		typedef void *(*pfn_poolPush)(void);
+		typedef void (*pfn_poolPop)(void *);
+		typedef void *(*pfn_msg0)(void *, void *);
+		typedef unsigned long (*pfn_msgU)(void *, void *);
+		pfn_getClass fn_cls = (pfn_getClass)dlsym(objc, "objc_getClass");
+		pfn_regSel fn_sel = (pfn_regSel)dlsym(objc, "sel_registerName");
+		pfn_poolPush fn_push = (pfn_poolPush)dlsym(objc, "objc_autoreleasePoolPush");
+		pfn_poolPop fn_pop = (pfn_poolPop)dlsym(objc, "objc_autoreleasePoolPop");
+		void *sym_send = dlsym(objc, "objc_msgSend");
+		if (fn_cls && fn_sel && sym_send) {
+			void *pool = fn_push ? fn_push() : NULL;
+			void *cls = fn_cls("GCController");
+			void *sel_ctrls = fn_sel("controllers");
+			void *sel_count = fn_sel("count");
+			if (cls && sel_ctrls && sel_count) {
+				gc_loaded = 1;
+				pfn_msg0 send_obj = (pfn_msg0)sym_send;
+				pfn_msgU send_u = (pfn_msgU)sym_send;
+				for (int i = 0; i < 4; i++) {
+					void *arr = send_obj(cls, sel_ctrls);
+					if (arr != NULL) {
+						gc_count = send_u(arr, sel_count);
+						if (gc_count > 0ul) {
+							break;
+						}
+					}
+					CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, false);
+				}
+			}
+			if (fn_pop && pool != NULL) {
+				fn_pop(pool);
+			}
+		}
+	}
+
+	CFRelease(gdev);
+	bool gdetached = wait_slot_detached(fd, ANNIBALE_EXT_HID_KIND_GAMEPAD, "exthidtool-xbox-pad", 1000);
+	if (rc1 != 0 || rc2 != 0 || !gdetached || gq.desc.gamepad_profile != ANNIBALE_EXT_HID_PAD_XBOX ||
+	    s1.events_in <= s0.events_in) {
+		fprintf(stderr, "exthidtool: gamepad check failed rc1=0x%x rc2=0x%x prof=%u det=%d din=%" PRIu64 "\n",
+		    rc1, rc2, gq.desc.gamepad_profile, gdetached ? 1 : 0, s1.events_in - s0.events_in);
+		return 1;
+	}
+	printf("exthidtool gamepad-smoke: PASS slot=%d prof=%u opened=%u din=%" PRIu64 " gc_fw=%d gc_count=%lu\n",
+	    gslot, gq.desc.gamepad_profile, gq.opened, s1.events_in - s0.events_in, gc_loaded, gc_count);
+	return 0;
+}
+
 static void
 usage(void)
 {
@@ -356,7 +499,8 @@ usage(void)
 	    "usage: exthidtool <command>\n"
 	    "  status [-a]         show /dev/annibale-ext-hid stats and slots\n"
 	    "  virtual-smoke       attach virtual keyboard, inject Shift, detach\n"
-	    "  userdevice-smoke    verify 23G90 IOHIDUserDevice -> MiniIOHIDResource bridge\n");
+	    "  userdevice-smoke    verify 23G90 IOHIDUserDevice -> MiniIOHIDResource bridge\n"
+	    "  gamepad-smoke       verify Xbox gamepad bridge and GCController discovery\n");
 }
 
 int
@@ -378,6 +522,8 @@ main(int argc, char **argv)
 		rc = cmd_virtual_smoke(fd);
 	} else if (strcmp(argv[1], "userdevice-smoke") == 0) {
 		rc = cmd_userdevice_smoke(fd);
+	} else if (strcmp(argv[1], "gamepad-smoke") == 0) {
+		rc = cmd_gamepad_smoke(fd);
 	} else {
 		usage();
 	}

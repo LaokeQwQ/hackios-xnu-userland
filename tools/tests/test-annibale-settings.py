@@ -94,6 +94,9 @@ struct mock_state {
 
 static int mock_get_bootargs(void *opaque, const char *name, char *buf, size_t cap) {
     (void)opaque;
+    if (strcmp(name, "kern.exec_inject") == 0) {
+        return ENOENT;
+    }
     assert(strcmp(name, "kern.bootargs") == 0 && cap > 0);
     buf[0] = 0;
     return 0;
@@ -369,7 +372,7 @@ static void test_plist_persistence(const char *tmpdir) {
     assert(loaded.values[ANN_SET_FB_OVERLAY_ITEMS] == 0);
     assert(loaded.values[ANN_SET_LAUNCH_BOOST] == 0);
     assert(loaded.values[ANN_SET_FB_FRAMEPHASE] == 0);
-    assert(loaded.values[ANN_SET_FB_PCC] == 0);
+    assert(loaded.values[ANN_SET_FB_PCC] == 1);
     assert(loaded.values[ANN_SET_FOD_SCALE_PCT] == 120);
     /* An explicit choice from the previous release survives a default change. */
     const char *ring = "<dict><key>fod_style</key><integer>1</integer></dict>";
@@ -381,7 +384,7 @@ static void test_plist_persistence(const char *tmpdir) {
     assert(ann_settings_set_value(&st, ANN_SET_FB_OVERLAY_ITEMS, 5));
     assert(ann_settings_set_value(&st, ANN_SET_LAUNCH_BOOST, 1));
     assert(ann_settings_set_value(&st, ANN_SET_FB_FRAMEPHASE, 1));
-    assert(ann_settings_set_value(&st, ANN_SET_FB_PCC, 1));
+    assert(ann_settings_set_value(&st, ANN_SET_FB_PCC, 0));
     assert(ann_settings_set_value(&st, ANN_SET_FOD_STYLE, ANN_FOD_STYLE_CLASSIC));
     assert(ann_settings_set_value(&st, ANN_SET_FOD_COLOR_PRESET, ANN_FOD_COLOR_CYAN));
     assert(ann_settings_set_value(&st, ANN_SET_FOD_SCALE_PCT, 120));
@@ -398,7 +401,7 @@ static void test_plist_persistence(const char *tmpdir) {
     assert(loaded.values[ANN_SET_FB_OVERLAY_ITEMS] == 5);
     assert(loaded.values[ANN_SET_LAUNCH_BOOST] == 1);
     assert(loaded.values[ANN_SET_FB_FRAMEPHASE] == 1);
-    assert(loaded.values[ANN_SET_FB_PCC] == 1);
+    assert(loaded.values[ANN_SET_FB_PCC] == 0);
     assert(loaded.values[ANN_SET_FOD_STYLE] == ANN_FOD_STYLE_CLASSIC);
     assert(loaded.values[ANN_SET_FOD_COLOR_PRESET] == ANN_FOD_COLOR_CYAN);
     assert(loaded.values[ANN_SET_FOD_SCALE_PCT] == 120);
@@ -659,8 +662,8 @@ static void test_daemon_socket_rpc(const char *tmpdir, const char *sockdir) {
     rpc_call(ctx.sock_path, "SET fb_framephase 1\n", resp, sizeof(resp));
     assert(strstr(resp, "OK fb_framephase=1 applied=1 reboot=0 rc=0"));
     assert(strcmp(mock.last_sysctl_name, "kern.annibale.fb_framephase") == 0);
-    rpc_call(ctx.sock_path, "SET fb_pcc 1\n", resp, sizeof(resp));
-    assert(strstr(resp, "OK fb_pcc=1 applied=1 reboot=0 rc=0"));
+    rpc_call(ctx.sock_path, "SET fb_pcc 0\n", resp, sizeof(resp));
+    assert(strstr(resp, "OK fb_pcc=0 applied=1 reboot=0 rc=0"));
     assert(strcmp(mock.last_sysctl_name, "kern.annibale.fb_pcc") == 0);
     rpc_call(ctx.sock_path, "SET cpufreq_mhz 2400\n", resp, sizeof(resp));
     assert(strstr(mock.last_nvram_val, "cpufreq_mhz=2400"));
@@ -669,7 +672,7 @@ static void test_daemon_socket_rpc(const char *tmpdir, const char *sockdir) {
     assert(strcmp(mock.last_nvram_val, "syssleep=1") == 0);
     rpc_call(ctx.sock_path, "GET_ALL\n", resp, sizeof(resp));
     assert(strstr(resp, "SET launch_boost=0\n") && strstr(resp, "SET fb_framephase=0\n"));
-    assert(strstr(resp, "SET fb_pcc=1\n") && strstr(resp, "SET fb_overlay_items=5\n"));
+    assert(strstr(resp, "SET fb_pcc=0\n") && strstr(resp, "SET fb_overlay_items=5\n"));
     rpc_call(ctx.sock_path, "SET fb_overlay_items 0\n", resp, sizeof(resp));
     rpc_call(ctx.sock_path, "GET_ALL\n", resp, sizeof(resp));
     assert(strstr(resp, "SET fb_overlay=2\n") && strstr(resp, "SET fb_overlay_items=0\n"));
@@ -719,6 +722,7 @@ static void test_daemon_socket_rpc(const char *tmpdir, const char *sockdir) {
     assert(mock.live_overlay == 0 && mock.live_overlay_items == 0 && mock.live_battery_only == 0);
     rpc_call(ctx.sock_path, "GET_ALL\n", resp, sizeof(resp));
     assert(strstr(resp, "SET fb_overlay=0\n") != NULL);
+    assert(strstr(resp, "SET fb_pcc=1\n") != NULL);
     assert(strstr(resp, "SET annibale_usb=0\n") != NULL);
     assert(strstr(resp, "SET fb_island_x=415\n") != NULL);
     assert(strstr(resp, "SET fod_style=4\n") != NULL);
