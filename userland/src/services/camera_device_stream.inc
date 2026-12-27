@@ -3,6 +3,7 @@
  * and /dev/annibale-camera worker thread (included by camera_device.c).
  */
 #include <sys/sysctl.h>
+#include "camera_preview_pool.h"
 
 /*
  * ModuleInfo follows V57/CameraSetup.plist's ModuleIDSchemeVersion 1 and BWFigVideoCaptureDevice.
@@ -449,8 +450,12 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
 	}
 	CVPixelBufferLockBaseAddress(pb, 0);
 	began = mach_absolute_time();
-	dispatch_apply_f(job.pieces, dispatch_get_global_queue(governed ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INTERACTIVE, 0), &job,
-	    render_piece);
+	if (!still) {
+		camera_preview_pool_apply(camera_preview_active_pool, job.pieces, &job, render_piece);
+	} else {
+		dispatch_apply_f(job.pieces, dispatch_get_global_queue(governed ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INTERACTIVE, 0), &job,
+		    render_piece);
+	}
 	applied = mach_absolute_time();
 	if (job.still) {
 		/* (the picture as made, 8 bits a value, every 16th pixel each way: what the photograph starts from) */

@@ -446,6 +446,10 @@ worker(void *context)
 	if (rt_kr != KERN_SUCCESS) {
 		say("worker: realtime policy failed (%d)", (int)rt_kr);
 	}
+	struct camera_preview_pool preview_pool;
+	camera_preview_pool_init(&preview_pool, &tb, profile.fps_milli,
+	    camera_preview_pool_online_cpus(), worker_set_realtime);
+	camera_preview_active_pool = &preview_pool;
 	isp_init(&isp);
 	isp.mains_hz = mains_hz();
 	say("stream: exposures of whole flashes of lamps on %u Hz mains", isp.mains_hz);
@@ -757,6 +761,8 @@ worker(void *context)
 	if (s->still_deliver_queue != NULL) {
 		dispatch_sync(s->still_deliver_queue, ^{});
 	}
+	camera_preview_active_pool = NULL;
+	camera_preview_pool_destroy(&preview_pool);
 	free(buffer);
 	isp_destroy(&isp);
 	if (ae_trace_torch >= 0) {
