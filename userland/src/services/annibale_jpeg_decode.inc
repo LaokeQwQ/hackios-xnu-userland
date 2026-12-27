@@ -37,10 +37,22 @@ struct aj_dec_buf {
 	size_t size;
 };
 
+struct aj_dec_rect {
+	uint32_t x;
+	uint32_t y;
+	uint32_t w;
+	uint32_t h;
+};
+
 struct annibale_jpeg_dec_dst {
 	uint32_t pixel_format;
 	uint32_t width;
 	uint32_t height;
+	bool crop_enabled;
+	uint32_t crop_x;
+	uint32_t crop_y;
+	uint32_t crop_w;
+	uint32_t crop_h;
 	uint8_t *plane0;
 	size_t plane0_stride;
 	size_t plane0_size;
@@ -56,6 +68,7 @@ struct aj_dec_api {
 	int (*open_mem)(void *dec, const struct aj_dec_buf *buf);
 	int (*set_outformat)(void *dec, int fmt);
 	int (*set_outsize)(void *dec, int scale, uint32_t w, uint32_t h);
+	int (*set_crop)(void *dec, struct aj_dec_rect rect);
 	int (*set_stride)(void *dec, const size_t strides[4]);
 	int (*image_all)(void *dec, struct aj_dec_buf *planes, int nplanes, void *out_desc);
 	void (*destroy)(void *dec);
@@ -78,6 +91,7 @@ aj_dec_load_api(void)
 	g_aj_dec_api.open_mem = (int (*)(void *, const struct aj_dec_buf *))dlsym(h, "applejpeg_decode_open_mem");
 	g_aj_dec_api.set_outformat = (int (*)(void *, int))dlsym(h, "applejpeg_decode_set_option_outformat");
 	g_aj_dec_api.set_outsize = (int (*)(void *, int, uint32_t, uint32_t))dlsym(h, "applejpeg_decode_set_option_outsize");
+	g_aj_dec_api.set_crop = (int (*)(void *, struct aj_dec_rect))dlsym(h, "applejpeg_decode_set_option_crop");
 	g_aj_dec_api.set_stride = (int (*)(void *, const size_t[4]))dlsym(h, "applejpeg_decode_set_option_stride");
 	g_aj_dec_api.image_all = (int (*)(void *, struct aj_dec_buf *, int, void *))dlsym(h, "applejpeg_decode_image_all");
 	g_aj_dec_api.destroy = (void (*)(void *))dlsym(h, "applejpeg_decode_destroy");
@@ -191,6 +205,17 @@ annibale_jpeg_decode_applejpeg(const uint8_t *jpeg_bytes, size_t jpeg_size,
 	if (g_aj_dec_api.set_outformat(dec, aj_fmt) != 0) {
 		g_aj_dec_api.destroy(dec);
 		return APPLEJPEG_IORET_UNSUPPORTED;
+	}
+	if (dst->crop_enabled) {
+		if (g_aj_dec_api.set_crop == NULL || dst->crop_w == 0u || dst->crop_h == 0u) {
+			g_aj_dec_api.destroy(dec);
+			return APPLEJPEG_IORET_BAD_ARG;
+		}
+		struct aj_dec_rect rect = { dst->crop_x, dst->crop_y, dst->crop_w, dst->crop_h };
+		if (g_aj_dec_api.set_crop(dec, rect) != 0) {
+			g_aj_dec_api.destroy(dec);
+			return APPLEJPEG_IORET_BAD_ARG;
+		}
 	}
 	if (g_aj_dec_api.set_outsize != NULL) {
 		(void)g_aj_dec_api.set_outsize(dec, 0, dst->width, dst->height);

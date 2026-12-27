@@ -364,6 +364,12 @@ annibale_jpeg_encode_baseline(uint32_t selector, const struct applejpeg_encode_e
 	if (selector == APPLEJPEG_SEL_ENCODE_EXT && (p->flags & APPLEJPEG_FLAG_CUSTOM_QTABLES) != 0u) {
 		memcpy(qy, ext->luma_qtable, 64u);
 		memcpy(qc, ext->chroma_qtable, 64u);
+	} else if (selector == APPLEJPEG_SEL_ENCODE_V2 && (p->flags & APPLEJPEG_FLAG_CUSTOM_QTABLES) != 0u) {
+		const struct applejpeg_encode_v2 *v2 = (const struct applejpeg_encode_v2 *)(const void *)ext;
+		for (size_t i = 0u; i < 64u; i++) {
+			qy[i] = (uint8_t)v2->luma_qtable16[i];
+			qc[i] = (uint8_t)v2->chroma_qtable16[i];
+		}
 	} else {
 		uint32_t q = applejpeg_unpack_quality(p->quality);
 		aj_scale_qtable(qy, aj_std_luma, q);

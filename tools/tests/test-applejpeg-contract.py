@@ -234,6 +234,54 @@ int main(void)
 	dec = decode_jpeg_rgba(out_buf, encoded, 320u, 180u);
 	free(dec);
 
+	/* 4a. Selector 6 (0xda0 = 3488 B, 23G90 default 16-bit qtables) encode & validation */
+	{
+		struct applejpeg_encode_ext v2buf;
+		memset(&v2buf, 0, sizeof(v2buf));
+		struct applejpeg_encode_v2 *v2 = (struct applejpeg_encode_v2 *)(void *)&v2buf;
+		v2->base.src_surface_id = 12u; v2->base.src_alloc_size = (uint32_t)(w * h * 3u / 2u);
+		v2->base.dst_surface_id = 13u; v2->base.dst_alloc_size = (uint32_t)out_cap;
+		v2->base.width = w; v2->base.height = h; v2->base.quality = 0u;
+		v2->base.flags = APPLEJPEG_FLAG_CUSTOM_QTABLES; v2->base.version = 1u;
+		for (size_t i = 0u; i < 64u; i++) {
+			v2->luma_qtable16[i] = k_cmphoto_q_luma[i];
+			v2->chroma_qtable16[i] = k_cmphoto_q_chroma[i];
+		}
+		assert(annibale_jpeg_encode_baseline(APPLEJPEG_SEL_ENCODE_V2, &v2buf, APPLEJPEG_V2_SIZE,
+		    &src, out_buf, out_cap, &encoded) == APPLEJPEG_IORET_SUCCESS);
+		dec = decode_jpeg_rgba(out_buf, encoded, w, h);
+		psnr = calc_psnr_rgb(ref, dec, w, h);
+		printf("1080p 420v sel6 (0xda0) 16-bit CMPhoto qtables: %u bytes, ImageIO PSNR=%.2f dB\n", encoded, psnr);
+		assert(psnr > 38.0);
+		free(dec);
+
+		/* Selector 6 fail-closed qtable16 bounds: 0 -> BAD_ARG, >255 (12-bit) -> UNSUPPORTED */
+		v2->luma_qtable16[0] = 0u;
+		assert(applejpeg_validate_encode_req(APPLEJPEG_SEL_ENCODE_V2, &v2buf, APPLEJPEG_V2_SIZE) == APPLEJPEG_IORET_BAD_ARG);
+		v2->luma_qtable16[0] = 256u;
+		assert(applejpeg_validate_encode_req(APPLEJPEG_SEL_ENCODE_V2, &v2buf, APPLEJPEG_V2_SIZE) == APPLEJPEG_IORET_UNSUPPORTED);
+		v2->luma_qtable16[0] = k_cmphoto_q_luma[0];
+		assert(applejpeg_validate_encode_req(APPLEJPEG_SEL_ENCODE_V2, &v2buf, APPLEJPEG_PARAMS_SIZE) == APPLEJPEG_IORET_BAD_ARG);
+
+		/* Re-encode 320x180 via sel6 for sel7 decode tests below */
+		v2->base.crop_x = 16u; v2->base.crop_y = 16u; v2->base.width = 320u; v2->base.height = 180u;
+		assert(annibale_jpeg_encode_baseline(APPLEJPEG_SEL_ENCODE_V2, &v2buf, APPLEJPEG_V2_SIZE,
+		    &src, out_buf, out_cap, &encoded) == APPLEJPEG_IORET_SUCCESS);
+
+		/* Selector 7 (0xda0) decode validation: sync OK, async callback (+0x30) UNSUPPORTED, bad crop BAD_ARG */
+		struct applejpeg_decode_v2 dv2;
+		memset(&dv2, 0, sizeof(dv2));
+		dv2.base.src_surface_id = 13u; dv2.base.src_alloc_size = encoded;
+		dv2.base.dst_surface_id = 14u; dv2.base.dst_alloc_size = 320u * 180u * 4u;
+		assert(applejpeg_validate_decode_req(APPLEJPEG_SEL_DECODE_V2, &dv2.base, APPLEJPEG_V2_SIZE) == APPLEJPEG_IORET_SUCCESS);
+		dv2.crop_enabled = 1u; dv2.crop_x = 16u; dv2.crop_y = 16u; dv2.crop_w = 160u; dv2.crop_h = 96u;
+		assert(applejpeg_validate_decode_req(APPLEJPEG_SEL_DECODE_V2, &dv2.base, APPLEJPEG_V2_SIZE) == APPLEJPEG_IORET_SUCCESS);
+		dv2.crop_w = 0u;
+		assert(applejpeg_validate_decode_req(APPLEJPEG_SEL_DECODE_V2, &dv2.base, APPLEJPEG_V2_SIZE) == APPLEJPEG_IORET_BAD_ARG);
+		dv2.crop_enabled = 0u; dv2.base.reserved_30[0] = 1u;
+		assert(applejpeg_validate_decode_req(APPLEJPEG_SEL_DECODE_V2, &dv2.base, APPLEJPEG_V2_SIZE) == APPLEJPEG_IORET_UNSUPPORTED);
+	}
+
 	/* 4b. AppleJPEG.framework decode round-trip ('420f', '420v', 'BGRA', 'L008') */
 	{
 		uint32_t dw = 320u, dh = 180u;
@@ -256,13 +304,20 @@ int main(void)
 		for (size_t i = 0u; i < (size_t)dw * dh; i++) assert(dy[i] >= 16u && dy[i] <= 235u);
 		for (size_t i = 0u; i < (size_t)dw * (dh / 2u); i++) assert(duv[i] >= 16u && duv[i] <= 240u);
 
-		/* 'BGRA' decode */
+		/* 'BGRA' decode (full + sel7 crop rect) */
 		uint8_t *dbgra = calloc((size_t)dw * dh, 4u);
 		struct annibale_jpeg_dec_dst bdst = {
 			.pixel_format = ANN_JPEG_DFMT_BGRA, .width = dw, .height = dh,
 			.plane0 = dbgra, .plane0_stride = (size_t)dw * 4u, .plane0_size = (size_t)dw * dh * 4u,
 		};
 		assert(annibale_jpeg_decode_applejpeg(out_buf, encoded, &bdst) == APPLEJPEG_IORET_SUCCESS);
+		assert(dbgra[3] == 255u);
+		struct annibale_jpeg_dec_dst cdst = {
+			.pixel_format = ANN_JPEG_DFMT_BGRA, .width = 160u, .height = 96u,
+			.crop_enabled = true, .crop_x = 16u, .crop_y = 16u, .crop_w = 160u, .crop_h = 96u,
+			.plane0 = dbgra, .plane0_stride = 160u * 4u, .plane0_size = 160u * 96u * 4u,
+		};
+		assert(annibale_jpeg_decode_applejpeg(out_buf, encoded, &cdst) == APPLEJPEG_IORET_SUCCESS);
 		assert(dbgra[3] == 255u);
 
 		/* 'L008' decode and unsupported format rejection */

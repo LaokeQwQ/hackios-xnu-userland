@@ -153,6 +153,17 @@ handle_decode_job(struct annibale_jpeg_job *job)
 	if (p->height > 0u && p->height <= jdst.height) {
 		jdst.height = p->height;
 	}
+	if (job->selector == APPLEJPEG_SEL_DECODE_V2) {
+		const struct applejpeg_decode_v2 *dv2 =
+		    (const struct applejpeg_decode_v2 *)(const void *)&job->payload;
+		if (dv2->crop_enabled != 0u) {
+			jdst.crop_enabled = true;
+			jdst.crop_x = dv2->crop_x;
+			jdst.crop_y = dv2->crop_y;
+			jdst.crop_w = dv2->crop_w;
+			jdst.crop_h = dv2->crop_h;
+		}
+	}
 
 	size_t pcount = IOSurfaceGetPlaneCount(dst);
 	if (pcount >= 2u) {
@@ -246,10 +257,12 @@ main(int argc, char **argv)
 			fprintf(stderr, "annibale-jpegd: WAIT_JOB failed: %s\n", strerror(errno));
 			break;
 		}
-		if (job->selector == APPLEJPEG_SEL_DECODE) {
+		if (job->selector == APPLEJPEG_SEL_DECODE ||
+		    job->selector == APPLEJPEG_SEL_DECODE_V2) {
 			job->io_return = handle_decode_job(job);
 		} else if (job->selector == APPLEJPEG_SEL_ENCODE ||
-		           job->selector == APPLEJPEG_SEL_ENCODE_EXT) {
+		           job->selector == APPLEJPEG_SEL_ENCODE_EXT ||
+		           job->selector == APPLEJPEG_SEL_ENCODE_V2) {
 			job->io_return = handle_encode_job(job);
 		} else {
 			job->io_return = APPLEJPEG_IORET_UNSUPPORTED;
