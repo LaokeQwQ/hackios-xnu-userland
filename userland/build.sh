@@ -494,7 +494,19 @@ PY
 	[ "${THERMALMONITORD:-0}" = "1" ] && IOS_JOBS="${IOS_JOBS:+$IOS_JOBS }com.apple.thermalmonitord"
 	[ -n "$IOS_JOBS" ] && OSLOG=${OSLOG-com.apple.backboardd} ./mkjobs.py ${REST:+--rest} $VOLUME $IOS/rootfs root/LaunchDaemons $IOS_JOBS
 	for _jp in "$IOS/rootfs/System/Library/LaunchDaemons"/com.apple.jetsamproperties.*.plist; do
-		if [ -f "$_jp" ]; then install -m 0644 "$_jp" root/LaunchDaemons/; fi
+		if [ -f "$_jp" ]; then
+			install -m 0644 "$_jp" root/LaunchDaemons/
+			python3 -c '
+import plistlib, sys
+p = sys.argv[1]
+doc = plistlib.loads(open(p, "rb").read())
+ent = doc.get("Version4", {}).get("Daemon", {}).get("Override", {}).get("com.apple.iconservices.iconservicesagent")
+if isinstance(ent, dict) and isinstance(ent.get("InactiveHardMemoryLimit"), int) and not isinstance(ent.get("InactiveHardMemoryLimit"), bool) and 0 < ent["InactiveHardMemoryLimit"] < 256:
+    ent["InactiveHardMemoryLimit"] = 256
+    open(p, "wb").write(plistlib.dumps(doc, fmt=plistlib.FMT_BINARY))
+' "root/LaunchDaemons/$(basename "$_jp")"
+			chmod 0644 "root/LaunchDaemons/$(basename "$_jp")"
+		fi
 	done
 	unset _jp
 fi

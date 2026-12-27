@@ -184,7 +184,14 @@ DENY = ('watchdog', 'wifi', 'WiFi', 'bluetooth', 'BTServer', 'softwareupdate',
         # Without nfcd, NearField keeps hwSupport=0 (neither Supported=2 nor None=4), so seld still listens
         # on com.apple.seld.tsmmanager and queues deleteAllWalletAppletsAndCleanupWithTSMWithCompletion: in
         # _delayedXPCRequests forever, hanging Mode 3 Reset All Settings (DDRTaskEraseWalletPasses -> passd).
-        'com.apple.seld')
+        'com.apple.seld',
+        # com.apple.seserviced (9 MachServices) and com.apple.softposreaderd (1 MachService) are the only
+        # remaining shipped daemons tied to Apple Stockholm eSE (com.apple.seld.xpc.events,
+        # com.apple.nfcd.xpc.sesd.events, com.apple.stockholm.se.mfd, AppleSSE, libFDR). With nfcd and seld
+        # denied, seserviced parks callers in waitingForSE / SEBAA timeouts; PrivacyAndSecuritySettings and
+        # PrivacySettingsUI link SEService.framework (synchronousRemoteObjectProxy), so denying both avoids
+        # dangling Stockholm Mach receive rights while keeping passd/tccd/locationd/coreauthd active.
+        'com.apple.seserviced', 'com.apple.softposreaderd')
 
 # cameracaptured and fontservicesd must not be blocked:
 # - cameracaptured allows on-demand camera capture service for Control Center and Camera.
@@ -356,7 +363,8 @@ for label in labels:
     # it. The boot of 22 October showed what declining costs: SpringBoard's icons stopped being
     # drawn, because its layers ask for one of those formats and a refused texture is a layer
     # that never appears.
-    for env_name in ('RWA_PACKED16', 'WEBKIT_FONT_SANDBOX_UNBLOCK', 'FONT_SERVICES_UNBLOCKED'):
+    for env_name in ('RWA_PACKED16', 'WEBKIT_FONT_SANDBOX_UNBLOCK', 'FONT_SERVICES_UNBLOCKED',
+                     'CA_VIBRANT_CLAMP_LIMIT'):
         if os.environ.get(env_name):
             job.setdefault('EnvironmentVariables', {})[env_name] = os.environ[env_name]
     if 'fontservices' in label or 'WebContent' in label:
@@ -460,7 +468,8 @@ if rest:
         # it. The boot of 22 October showed what declining costs: SpringBoard's icons stopped being
         # drawn, because its layers ask for one of those formats and a refused texture is a layer
         # that never appears.
-        for env_name in ('RWA_PACKED16', 'WEBKIT_FONT_SANDBOX_UNBLOCK', 'FONT_SERVICES_UNBLOCKED'):
+        for env_name in ('RWA_PACKED16', 'WEBKIT_FONT_SANDBOX_UNBLOCK', 'FONT_SERVICES_UNBLOCKED',
+                         'CA_VIBRANT_CLAMP_LIMIT'):
             if os.environ.get(env_name):
                 job.setdefault('EnvironmentVariables', {})[env_name] = os.environ[env_name]
         if 'fontservices' in label or 'WebContent' in label:

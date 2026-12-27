@@ -24,6 +24,15 @@
 extern xpc_connection_t listen_on(const char *name, dispatch_queue_t queue, uint64_t flags)
     __asm__("_xpc_connection_create_mach_service");
 
+/*
+ * bluetoothd holds stackAccessMutex across BlueTool script execution and aborts via Watchdog_Timer
+ * after two strikes (~31 s; docs/progress/2026-11-18-ui-freeze-bluetoothd.md §3). Cap boot/init
+ * waits at 25 s (above slowest 115200-baud K90 bring-up of 22.7 s, below the 31 s watchdog) and
+ * apply the 5 s failure-pacing floor only to the remaining time so timeouts reply without extra lag.
+ */
+#define BLUETOOL_WAIT_MAX_MS	25000
+#define BLUETOOL_FAIL_PACE_MS	5000
+
 static int
 bt_flag(const char *name)
 {
@@ -39,7 +48,7 @@ wait_bt_ready(int *waited_ms)
 		if (bt_flag("kern.annibale.bt_ready")) {
 			return 1;
 		}
-		if (bt_flag("kern.annibale.bt_ended") || *waited_ms >= 40000) {
+		if (bt_flag("kern.annibale.bt_ended") || *waited_ms >= BLUETOOL_WAIT_MAX_MS) {
 			return 0;
 		}
 		usleep(50 * 1000);
@@ -53,10 +62,11 @@ answer(xpc_object_t message)
 	xpc_object_t args = xpc_dictionary_get_value(message, "kMsgArgs");
 	const char *script = args != NULL && xpc_get_type(args) == XPC_TYPE_DICTIONARY ?
 	    xpc_dictionary_get_string(args, "script") : NULL;
+	int is_boot_or_init = script != NULL && (!strcmp(script, "boot") || !strcmp(script, "init"));
 	xpc_object_t reply = xpc_dictionary_create_reply(message);
 	xpc_connection_t peer = xpc_dictionary_get_remote_connection(message);
 	int waited_ms = 0;
-	int ready = wait_bt_ready(&waited_ms);
+	int ready = is_boot_or_init ? wait_bt_ready(&waited_ms) : bt_flag("kern.annibale.bt_ready");
 
 	fprintf(stderr, "bluetool: %s, script %s: done (bt_ready=%d, waited %d ms)\n",
 	    id != NULL ? id : "(no id)", script != NULL ? script : "(none)", ready, waited_ms);
@@ -69,9 +79,10 @@ answer(xpc_object_t message)
 		xpc_dictionary_set_string(reply, "firmware", "Qualcomm WCN7850, brought up by the kernel");
 	}
 	xpc_dictionary_set_string(reply, "output", "");
-	if (peer != NULL && !ready && script != NULL && (!strcmp(script, "boot") || !strcmp(script, "init"))) {
+	if (peer != NULL && !ready && is_boot_or_init && waited_ms < BLUETOOL_FAIL_PACE_MS) {
+		uint64_t pace_ns = (uint64_t)(BLUETOOL_FAIL_PACE_MS - waited_ms) * NSEC_PER_MSEC;
 		xpc_retain(peer);
-		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)pace_ns), dispatch_get_main_queue(), ^{
 			xpc_connection_send_message(peer, reply);
 			xpc_release(peer);
 			xpc_release(reply);

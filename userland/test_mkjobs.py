@@ -455,6 +455,93 @@ class JobGenerationTest(unittest.TestCase):
                            stdout=subprocess.DEVNULL)
             self.assertTrue((dest_allow / 'com.apple.seld.plist').exists())
 
+    def test_seserviced_and_softposreaderd_denied_while_privacy_daemons_kept(self):
+        """Stockholm eSE daemons (seserviced/softposreaderd) stay denied while Privacy services stay active."""
+        script = Path(__file__).with_name('mkjobs.py')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'ios'
+            daemons = root / 'System/Library/LaunchDaemons'
+            daemons.mkdir(parents=True)
+            blocked = [
+                ('com.apple.seserviced', '/usr/libexec/seserviced',
+                 {'com.apple.seserviced': True, 'com.apple.seserviced.session': True}),
+                ('com.apple.softposreaderd', '/usr/libexec/softposreaderd',
+                 {'com.apple.softposreaderd': True}),
+            ]
+            kept = [
+                ('com.apple.tccd', '/System/Library/PrivateFrameworks/TCC.framework/Support/tccd',
+                 {'com.apple.tccd.system': True}),
+                ('com.apple.locationd', '/usr/libexec/locationd',
+                 {'com.apple.locationd.desktop.registration': True}),
+                ('com.apple.privacyaccountingd', '/usr/libexec/privacyaccountingd',
+                 {'com.apple.privacyaccountingd': True}),
+                ('com.apple.deviceaccessd', '/usr/libexec/deviceaccessd',
+                 {'com.apple.DeviceAccess.xpc': True}),
+                ('com.apple.locationaccessstored', '/usr/libexec/locationaccessstored',
+                 {'com.apple.locationaccessstored.registration': True}),
+                ('com.apple.appprotectiond', '/usr/libexec/appprotectiond',
+                 {'com.apple.appprotectiond.guard': True}),
+                ('com.apple.CoreAuthentication.daemon', '/usr/libexec/coreauthd',
+                 {'com.apple.CoreAuthentication.daemon': True}),
+            ]
+            for label, prog, services in [*blocked, *kept]:
+                binary = root / prog.lstrip('/')
+                binary.parent.mkdir(parents=True, exist_ok=True)
+                binary.touch()
+                (daemons / f'{label}.plist').write_bytes(plistlib.dumps({
+                    'Label': label, 'Program': prog, 'MachServices': services,
+                }))
+
+            for tag, allow in (('empty', ''), ('k90_default', 'com.apple.dmd audio bluetooth')):
+                dest = Path(directory) / f'out_{tag}'
+                subprocess.run([sys.executable, str(script), '--rest', str(root), str(dest)],
+                               check=True, env=dict(os.environ, ALLOW=allow),
+                               stdout=subprocess.DEVNULL)
+                for label, _, _ in blocked:
+                    self.assertFalse((dest / f'{label}.plist').exists(), f'{tag}: {label}')
+                for label, _, services in kept:
+                    job = plistlib.loads((dest / f'{label}.plist').read_bytes())
+                    self.assertEqual(job['MachServices'], services, f'{tag}: {label}')
+
+            dest_allow = Path(directory) / 'out_allow'
+            subprocess.run([sys.executable, str(script), '--rest', str(root), str(dest_allow)],
+                           check=True,
+                           env=dict(os.environ, ALLOW='com.apple.seserviced com.apple.softposreaderd'),
+                           stdout=subprocess.DEVNULL)
+            for label, _, _ in blocked:
+                self.assertTrue((dest_allow / f'{label}.plist').exists(), label)
+
+    def test_ca_vibrant_clamp_limit_forwarding(self):
+        """CA_VIBRANT_CLAMP_LIMIT is omitted by default and forwarded to explicit and --rest jobs when set."""
+        script = Path(__file__).with_name('mkjobs.py')
+        for val in (None, '1'):
+            with self.subTest(val=val), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory) / 'ios'
+                jobs = [('LaunchDaemons', 'com.apple.backboardd'),
+                        ('LaunchDaemons', 'com.example.worker'),
+                        ('LaunchAngels', 'com.example.angel')]
+                for kind, label in jobs:
+                    folder = root / 'System/Library' / kind
+                    folder.mkdir(parents=True, exist_ok=True)
+                    prog = '/usr/libexec/' + label
+                    binary = root / prog.lstrip('/')
+                    binary.parent.mkdir(parents=True, exist_ok=True)
+                    binary.touch()
+                    (folder / (label + '.plist')).write_bytes(plistlib.dumps({
+                        'Label': label, 'Program': prog, 'MachServices': {label: True},
+                    }))
+                dest = Path(directory) / 'out'
+                env = dict(os.environ)
+                env.pop('CA_VIBRANT_CLAMP_LIMIT', None)
+                if val is not None:
+                    env['CA_VIBRANT_CLAMP_LIMIT'] = val
+                subprocess.run([sys.executable, str(script), '--rest', str(root),
+                                str(dest), 'com.apple.backboardd'],
+                               env=env, check=True, stdout=subprocess.DEVNULL)
+                for _, label in jobs:
+                    data = plistlib.loads((dest / (label + '.plist')).read_bytes())
+                    self.assertEqual(data.get('EnvironmentVariables', {}).get('CA_VIBRANT_CLAMP_LIMIT'), val)
+
     def test_lskdd_fairplay_and_fileindexerd_denied_while_live_daemons_kept(self):
         """No-SEP crash-loopers (lskdd/lskdP7d/fairplayd.*/fileindexerd) stay denied while live services remain."""
         script = Path(__file__).with_name('mkjobs.py')
