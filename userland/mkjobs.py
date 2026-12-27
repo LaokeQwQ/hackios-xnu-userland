@@ -22,8 +22,9 @@ With --rest, the other jobs of iOS follow (their standard error on the console a
 only when named in OSLOG), and with them the "launch angels" (System/Library/LaunchAngels: the
 applications without an icon that draw parts of the system's own interface in a process of their
 own -- the wallpaper, the keyboard, the now playing controls -- and are reached through a Mach
-service like a daemon). These jobs retain their Mach services and XPC activities. The two Photos
-services also retain their native fast-pass tasks and scheduling criteria. RunAtLoad, KeepAlive
+service like a daemon). These jobs retain their Mach services and XPC activities. The Photos
+services also retain their native fast-pass tasks and scheduling criteria, and calaccessd retains
+its notifyd wake triggers for Calendar alerts. RunAtLoad, KeepAlive
 and the remaining startup triggers are removed. Left out: jobs without Mach services (nothing could
 ever start them), jobs whose program will not be there at run time, and those in DENY, which
 drive hardware that is not there or do things nobody wants here.
@@ -215,6 +216,9 @@ assert not any(word in 'com.apple.cloudpaird' for word in DENY), "cloudpaird mus
 assert not any(word in 'com.apple.CommCenter' for word in DENY), "CommCenter must not be in DENY"
 assert not any(word in 'com.apple.sysdiagnose' for word in DENY), "sysdiagnose must not be in DENY"
 assert not any(word in 'com.apple.systemstatusd' for word in DENY), "systemstatusd must not be in DENY"
+assert not any(word in 'com.apple.calaccessd' for word in DENY), "calaccessd must not be in DENY"
+assert not any(word in 'com.apple.usernotificationsd' for word in DENY), "usernotificationsd must not be in DENY"
+assert not any(word in 'com.apple.assetsd' for word in DENY), "assetsd must not be in DENY"
 
 # Variant-only plists that never load on standard UI iOS and would sort before and shadow the real
 # iOS plist of the same Label (e.g. com.apple.sysdiagnose.darwinos.plist before com.apple.sysdiagnose.plist).
@@ -434,11 +438,17 @@ if rest:
             attached = 'com.apple.carkit.carplay-attached'
             if attached in notifications:
                 retained['com.apple.notifyd.matching'] = {attached: notifications[attached]}
+        # calaccessd runs with EnablePressuredExit and no RunAtLoad; -[CADServer _registerForNotifications]
+        # consumes com.apple.notifyd.matching (finishedstartup, first_unlock, SignificantTimeChangeNotification,
+        # timezone/DB/preference changes) so _EKAlarmEngine arms and delivers Calendar alerts across reboots.
+        if label == 'com.apple.calaccessd' and events.get('com.apple.notifyd.matching'):
+            retained['com.apple.notifyd.matching'] = events['com.apple.notifyd.matching']
         # nsurlsessiond uses this event to wake weatherd for its background sessions.
         if label == 'com.apple.weatherd' and events.get('com.apple.nsurlsessiond-events'):
             retained['com.apple.nsurlsessiond-events'] = events['com.apple.nsurlsessiond-events']
-        # dasd resolves the Photos fast-pass completion chain across these two jobs.
-        if label in ('com.apple.cloudphotod', 'com.apple.mediaanalysisd'):
+        # dasd resolves the Photos fast-pass completion chain across these three jobs
+        # (cloudphotod initialdownload -> mediaanalysisd maintenance/scene/face and assetsd search indexing).
+        if label in ('com.apple.assetsd', 'com.apple.cloudphotod', 'com.apple.mediaanalysisd'):
             fastpass = {name: task for name, task in events.get('com.apple.bg.system.task', {}).items()
                         if 'FastPassTask' in task.get('NonRepeatingTask', {})}
             if fastpass:

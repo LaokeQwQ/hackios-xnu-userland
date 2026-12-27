@@ -148,10 +148,12 @@ class JobGenerationTest(unittest.TestCase):
             dest = Path(directory) / 'jobs'
             media = 'com.apple.mediaanalysisd'
             cloud = 'com.apple.cloudphotod'
+            assets = 'com.apple.assetsd'
             initial = cloud + '.initialdownload.fastpass'
             maintenance = media + '.photos.maintenance.fastpass'
             scene = media + '.photos.scene.fastpass'
             face = media + '.photos.face.fastpass'
+            search = assets + '.PhotosSearchIndexing.fastpass'
             task = {'NonRepeatingTask': {'FastPassTask': {'ProcessingTaskIdentifiers': ['analysis']}},
                     'RequiresBuddyComplete': True}
 
@@ -163,6 +165,7 @@ class JobGenerationTest(unittest.TestCase):
                 cloud: {initial: dict(task, RequiresNetworkConnectivity=True)},
                 media: {maintenance: dependent(initial), scene: dependent(maintenance),
                         face: dependent(maintenance)},
+                assets: {search: dict(dependent(initial), FeatureCodes=[105])},
                 'com.example.other': {initial: task},
             }
             activity = {'com.example.activity': {'Interval': 3600}}
@@ -177,7 +180,7 @@ class JobGenerationTest(unittest.TestCase):
             for label, fastpass in declarations.items():
                 job = plistlib.loads((dest / (label + '.plist')).read_bytes())
                 expected = {'com.apple.xpc.activity': activity}
-                if label in (media, cloud):
+                if label in (media, cloud, assets):
                     expected['com.apple.bg.system.task'] = fastpass
                 self.assertEqual(job['LaunchEvents'], expected)
                 self.assertNotIn('RunAtLoad', job)
@@ -695,6 +698,76 @@ class JobGenerationTest(unittest.TestCase):
             self.assertEqual(list(cache['LaunchDaemons'].keys()),
                              ['/System/Library/LaunchDaemons/com.apple.demo.plist'])
             self.assertEqual(cache['VersionNumber'], 7)
+
+    def test_rest_retains_calaccessd_notifyd_matching(self):
+        """mkjobs.py --rest preserves com.apple.calaccessd's notifyd triggers for Calendar alerts."""
+        script = Path(__file__).with_name('mkjobs.py')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'ios'
+            daemons = root / 'System/Library/LaunchDaemons'
+            daemons.mkdir(parents=True)
+            binary = root / 'usr/libexec/calworker'
+            binary.parent.mkdir(parents=True)
+            binary.touch()
+            notify_events = {
+                'com.apple.springboard.finishedstartup': {'Notification': 'com.apple.springboard.finishedstartup'},
+                'com.apple.mobile.keybagd.first_unlock': {'Notification': 'com.apple.mobile.keybagd.first_unlock'},
+                'SignificantTimeChangeNotification': {'Notification': 'SignificantTimeChangeNotification'},
+                '_CalDatabaseChangedNotification': {'Notification': '_CalDatabaseChangedNotification'},
+            }
+            activity = {'com.apple.calendar.daemon.occurrencecacheupdate': {'Interval': 86400}}
+            for label in ('com.apple.calaccessd', 'com.example.other'):
+                job = {
+                    'Label': label,
+                    'Program': '/usr/libexec/calworker',
+                    'MachServices': {label: True},
+                    'RunAtLoad': True,
+                    'KeepAlive': True,
+                    'EnablePressuredExit': True,
+                    'LaunchEvents': {
+                        'com.apple.notifyd.matching': notify_events,
+                        'com.apple.xpc.activity': activity,
+                        'com.apple.bg.system.task': {'com.example.bg': {'Priority': 'Utility'}},
+                    },
+                }
+                (daemons / (label + '.plist')).write_bytes(plistlib.dumps(job))
+
+            dest = Path(directory) / 'jobs'
+            subprocess.run([sys.executable, str(script), '--rest', str(root), str(dest)],
+                           check=True, stdout=subprocess.DEVNULL)
+
+            cal = plistlib.loads((dest / 'com.apple.calaccessd.plist').read_bytes())
+            self.assertEqual(cal['LaunchEvents'], {
+                'com.apple.xpc.activity': activity,
+                'com.apple.notifyd.matching': notify_events,
+            })
+            self.assertNotIn('RunAtLoad', cal)
+            self.assertNotIn('KeepAlive', cal)
+            self.assertTrue(cal['EnablePressuredExit'])
+
+            other = plistlib.loads((dest / 'com.example.other.plist').read_bytes())
+            self.assertEqual(other['LaunchEvents'], {'com.apple.xpc.activity': activity})
+
+        # Also validate against the extracted 23G90 rootfs when present locally.
+        rootfs = Path(__file__).resolve().parent.parent / 'ios26/rootfs'
+        if (rootfs / 'System/Library/LaunchDaemons/com.apple.calaccessd.plist').is_file():
+            with tempfile.TemporaryDirectory() as directory:
+                dest = Path(directory) / 'jobs'
+                subprocess.run([sys.executable, str(script), '--rest', str(rootfs), str(dest)],
+                               check=True, stdout=subprocess.DEVNULL)
+                cal = plistlib.loads((dest / 'com.apple.calaccessd.plist').read_bytes())
+                cal_notify = cal.get('LaunchEvents', {}).get('com.apple.notifyd.matching', {})
+                for key in (
+                    'com.apple.springboard.finishedstartup',
+                    'com.apple.mobile.keybagd.first_unlock',
+                    'SignificantTimeChangeNotification',
+                    'com.apple.mobilecal.timezonechanged',
+                    '_CalDatabaseChangedNotification',
+                ):
+                    self.assertIn(key, cal_notify)
+                assets = plistlib.loads((dest / 'com.apple.assetsd.plist').read_bytes())
+                assets_bg = assets.get('LaunchEvents', {}).get('com.apple.bg.system.task', {})
+                self.assertEqual(list(assets_bg.keys()), ['com.apple.assetsd.PhotosSearchIndexing.fastpass'])
 
 
 if __name__ == '__main__':

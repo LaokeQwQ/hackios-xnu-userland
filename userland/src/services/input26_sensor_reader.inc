@@ -36,6 +36,14 @@ sensor_reader_run(__unused void *unused)
 	return NULL;
 }
 
+#include "input26_ext_hid.h"
+
+__attribute__((weak)) void
+input26_ext_hid_start(IOHIDEventSystemClientRef client)
+{
+	(void)client;
+}
+
 static void
 start_sensor_reader(IOHIDEventSystemClientRef client, IOHIDServiceClientRef prox_service, bool mag)
 {
@@ -45,6 +53,7 @@ start_sensor_reader(IOHIDEventSystemClientRef client, IOHIDServiceClientRef prox
 	sensor_reader.client = client;
 	sensor_reader.prox_service = prox_service;
 	sensor_reader.mag = mag;
+	input26_ext_hid_start(client);
 	error = pthread_create(&thread, NULL, sensor_reader_run, NULL);
 	if (error != 0) {
 		say("input26: no sensor reader: %s\n", strerror(error));

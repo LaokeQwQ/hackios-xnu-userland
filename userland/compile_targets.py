@@ -46,7 +46,7 @@ TARGETS = [
         "name": "input26-service",
         "type": "exe",
         "sources": ["src/services/input26_service.c", "src/services/input26_mag.c",
-                    "src/services/input26_motion_fusion.c"],
+                    "src/services/input26_motion_fusion.c", "src/services/input26_ext_hid.c"],
         "flags": ["-Os", "-Wall", "-Wextra", "-Werror", "-framework", "CoreFoundation", "-framework", "IOKit"],
         "entitlements": "src/services/input26_service.entitlements",
         "check_hid": True,
