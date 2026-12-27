@@ -145,9 +145,56 @@ static int check_nv12_matrices(void)
     return 0;
 }
 
+/* At a narrow neutral stripe's peak the two immediate green gradients tie.
+ * Unequal channel gains must be applied before interpolating colour differences. */
+static int check_neutral_stripes(void)
+{
+    enum { W = 320, H = 240, STRIDE = W / 4 * 5, OUT = 240, ROWS = 180 };
+    struct annibale_camera_frame f = { .width = W, .height = H, .stride = STRIDE, .black = 64 };
+    uint8_t raw[H][STRIDE], y[OUT * ROWS], uv[OUT * ROWS / 2];
+    struct isp isp;
+    isp_init(&isp);
+    isp.wb[0] = 1.6f;
+    isp.wb[2] = 2;
+    isp.lsc.on = true;
+    for (unsigned r = 0; r < LSC_H; r++) {
+        for (unsigned x = 0; x < LSC_W; x++) {
+            isp.lsc.gain[0][r][x] = 1.25f;
+            isp.lsc.gain[1][r][x] = 1;
+            isp.lsc.gain[2][r][x] = 1.5f;
+        }
+    }
+    for (f.bayer = 0; f.bayer < 4; f.bayer++) {
+        for (int vertical = 0; vertical <= 1; vertical++) {
+            memset(raw, 0, sizeof(raw));
+            for (unsigned r = 0; r < H; r++) {
+                for (unsigned x = 0; x < W; x++) {
+                    unsigned site = ((r & 1) * 2 + (x & 1)) ^ f.bayer;
+                    unsigned level = (vertical ? x : r) % 3 == 0 ? 720 : 180;
+                    unsigned sample = f.black + level / (site == 0 ? 2 : site == 3 ? 3 : 1);
+                    uint8_t *group = raw[r] + (x / 4) * 5;
+                    group[x % 4] = sample >> 2;
+                    group[4] |= (sample & 3) << (2 * (x % 4));
+                }
+            }
+            isp_render_nv12_color(&isp, &f, raw[0], y, OUT, uv, OUT, OUT, ROWS, 0, ROWS, true, true);
+            /* Compare sites with a full stencil. Reflection at the sensor edge changes the stripe phase. */
+            for (int r = 1; r < ROWS / 2 - 1; r++) {
+                for (int x = 2; x < OUT - 2; x++) {
+                    if (uv[r * OUT + x] != 128) {
+                        fprintf(stderr, "neutral stripe CFA %u, vertical %d, UV[%d,%d]\n", f.bayer, vertical, r, x);
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 int main(void)
 {
-    if (check_focus() || check_plane_expansion() || check_nv12_matrices())
+    if (check_focus() || check_plane_expansion() || check_nv12_matrices() || check_neutral_stripes())
         return 1;
     struct isp isp;
     isp_init(&isp);

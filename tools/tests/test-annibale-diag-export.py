@@ -14,7 +14,7 @@ Verifies:
   3. Export path allowlist blocks traversal, arbitrary /etc paths, and existing
      destination symlinks (ELOOP).
   4. End-to-end ann_diag_export_to_file() and live AF_UNIX EXPORT_DIAG RPC:
-     collects settings, curated sysctls, panic.log tail (> 12 KiB truncation),
+     collects settings, curated sysctls, panic.log head and tail (12 KiB total),
      kmsgbuf tail, and CrashReporter filenames (never raw bodies); confirms
      zero raw synthetic secret tokens remain anywhere in the written 0644 file.
 """
@@ -293,15 +293,21 @@ unix_rpc(const char *sock_path, const char *req, char *resp, size_t resp_cap)
 static void
 test_export_file_and_rpc(const char *tmp_dir, const char *sock_dir)
 {
-	/* Create oversized panic.log (> 12 KiB) with secrets in tail */
+	/* Cross both clip boundaries. The tail starts in a value whose key was omitted. */
 	char panic_path[512];
 	snprintf(panic_path, sizeof(panic_path), "%s/panic.log", tmp_dir);
 	FILE *pf = fopen(panic_path, "wb");
 	assert(pf != NULL);
-	for (int i = 0; i < 600; i++) {
-		fprintf(pf, "old_panic_line_%04d: frame=0x%x\n", i, i * 16);
-	}
-	fprintf(pf, "panic_tail: host=/Users/secretuser/xnu ip=172.20.10.5 imei=356938035643809\n");
+	fputs("=== HACKIOS KERNEL CRASH LOG ===\nReason: panic_trap, Time: 41 sec\n"
+	    "--- panic report ---\npanic: lock timeout serial=SECRET_HEADER\n", pf);
+	while (ftell(pf) < 4096 - 19) fputc('\n', pf);
+	fputs("HEAD_FRAGMENT 192.0.2.111\nMIDDLE_ONLY\n", pf);
+	while (ftell(pf) < 16384 - 6) fputc('\n', pf);
+	fputs("token=SECRET_CUT_TAIL\nfirst_complete_tail_line\n", pf);
+	const char tail[] = "panic_tail: host=/Users/secretuser/xnu ip=172.20.10.5 imei=356938035643809\n";
+	while (ftell(pf) < 24576 - (long)sizeof(tail) + 1) fputc('\n', pf);
+	fputs(tail, pf);
+	assert(ftell(pf) == 24576);
 	fclose(pf);
 
 	/* Create mock CrashReporter directory with one .ips file containing a secret body that must NOT be read */
@@ -425,13 +431,20 @@ test_export_file_and_rpc(const char *tmp_dir, const char *sock_dir)
 	assert(strstr(report, "kern.apfs_wstats=commits=12 blocks=240 failures=0") != NULL);
 	assert(strstr(report, "kern.annibale.sys_sleep=enabled=1 cycles=3") != NULL);
 	assert(strstr(report, "kern.annibale.battery_soc=84") != NULL);
-	assert(strstr(report, "...(truncated to last 12288 bytes)...") != NULL);
+	assert(strstr(report, "[panic_log]\n=== HACKIOS KERNEL CRASH LOG ===\nReason: panic_trap, Time: 41 sec") != NULL);
+	assert(strstr(report, "panic: lock timeout serial=[REDACTED]") != NULL);
+	assert(strstr(report, "...(middle omitted)...\nfirst_complete_tail_line\n") != NULL);
+	assert(strstr(report, "panic_tail:") != NULL);
 	assert(strstr(report, "MiniFramebuffer: direct scanout active 120Hz") != NULL);
 	assert(strstr(report, "SpringBoard-2026-12-27.ips") != NULL);
 	assert(strstr(report, "[redaction_summary]") != NULL);
 
 	/* Confirm zero secret leakage across bootargs, panic.log, kmsgbuf, and crash bodies */
 	assert_not_contains(report, "SECRET_BA_SERIAL");
+	assert_not_contains(report, "SECRET_HEADER");
+	assert_not_contains(report, "HEAD_FRAGMENT");
+	assert_not_contains(report, "MIDDLE_ONLY");
+	assert_not_contains(report, "SECRET_CUT_");
 	assert_not_contains(report, "aa:11:bb:22:cc:33");
 	assert_not_contains(report, "/Users/secretuser");
 	assert_not_contains(report, "172.20.10.5");
@@ -442,7 +455,36 @@ test_export_file_and_rpc(const char *tmp_dir, const char *sock_dir)
 	assert_not_contains(report, "DO_NOT_READ_RAW_IPS_BODY_SECRET_TOKEN_777");
 	free(report);
 
-	printf("  [PASS] live AF_UNIX EXPORT_DIAG, 0644 perms, panic tail trim, symlink ELOOP & zero leaks\n");
+	/* A file exactly at the input limit keeps the middle and the final unterminated line. */
+	pf = fopen(panic_path, "wb");
+	assert(pf != NULL);
+	fputs("complete_head\n", pf);
+	while (ftell(pf) < 6000) fputc('\n', pf);
+	fputs("complete_middle\n", pf);
+	const char last[] = "complete_tail token=SECRET_FINAL";
+	while (ftell(pf) < 12288 - (long)sizeof(last) + 1) fputc('\n', pf);
+	fputs(last, pf);
+	assert(ftell(pf) == 12288);
+	fclose(pf);
+
+	/* The 24 KiB window starts inside a UTF-8 character in a token value. */
+	const char prefix[] = "token=\xe6\xb5\x8bSECRET_KMSG_CUT\nfirst_complete_kmsg serial=SECRET_KMSG_LINE\n";
+	char kmsg[ANN_DIAG_KMSGBUF_TAIL_MAX + sizeof("token=\xe6")];
+	memset(kmsg, '\n', sizeof(kmsg));
+	memcpy(kmsg, prefix, sizeof(prefix) - 1);
+	kmsg[sizeof(kmsg) - 1] = '\0';
+	env.kmsg = kmsg;
+	assert(ann_diag_export_to_file(ctx.diag_export_path, &st, &dops, &res) == 0);
+	report = read_whole_file(ctx.diag_export_path, NULL);
+	assert(strstr(report, "complete_head") && strstr(report, "complete_middle"));
+	assert(strstr(report, "complete_tail token=[REDACTED]\n"));
+	assert_not_contains(report, "middle omitted");
+	assert_not_contains(report, "SECRET_FINAL");
+	assert_not_contains(report, "SECRET_KMSG_");
+	assert_not_contains(report, "\xb5\x8b");
+	assert(strstr(report, "...(truncated to last 24576 bytes)...\nfirst_complete_kmsg serial=[REDACTED]\n"));
+	free(report);
+	printf("  [PASS] live AF_UNIX EXPORT_DIAG, 0644 perms, panic excerpts, symlink ELOOP & zero leaks\n");
 }
 
 int

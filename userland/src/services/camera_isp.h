@@ -1,8 +1,8 @@
 /*
  * What the phone's ISP would do with the cameras' RAW10 frames, done by the processor instead
  * (src/camera_isp.c): the levels of a frame, the exposure for the next ones (AE), the white balance
- * (AWB), and a picture: each 2x2 Bayer cell one pixel of colour, scaled to the size asked for, or
- * every pixel (bilinear demosaic) at the sensor's own size; lens shading (a grid of gains per
+ * (AWB), and a picture: demosaic at native pitch for video and stills, complete Bayer cells for
+ * outputs no larger than the cell grid; lens shading (a grid of gains per
  * colour), the white balance's and AE's gains, a colour matrix, a gamma; as 8-bit YCbCr 4:2:0 (NV12,
  * full range: CoreVideo's 420f, or video range: 420v) or BGRA.
  */

@@ -613,20 +613,24 @@ open_store_parent(const struct ann_jb_paths *paths, const char **name)
 /* Only the importer publishes the version marker. A pre-existing dpkg database
  * alone cannot establish ownership for activation or removal. */
 static int
-jb_store_status(const struct ann_jb_paths *paths)
+open_managed_prefix(const struct ann_jb_paths *paths, bool staging)
 {
 	const char *name;
 	int parent = open_store_parent(paths, &name);
-	if (parent < 0) return errno;
+	if (parent < 0) return -1;
 	struct stat st;
 	if (fstat(parent, &st) || st.st_uid != geteuid() || (st.st_mode & 0022)) {
 		close(parent);
-		return EACCES;
+		errno = EACCES;
+		return -1;
 	}
-	int fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	int fd = openat(parent, staging ? "procursus.new" : name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
 	int err = errno;
 	close(parent);
-	if (fd < 0) return err;
+	if (fd < 0) {
+		errno = err;
+		return -1;
+	}
 	int marker = openat(fd, ".annibale-bootstrap", O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
 	char version[3];
 	bool managed = marker >= 0 && !fstat(fd, &st) && st.st_uid == geteuid() && !(st.st_mode & 0022) &&
@@ -635,8 +639,18 @@ jb_store_status(const struct ann_jb_paths *paths)
 	if (marker >= 0) close(marker);
 	if (!managed) {
 		close(fd);
-		return EEXIST;
+		errno = EEXIST;
+		return -1;
 	}
+	return fd;
+}
+
+static int
+jb_store_status(const struct ann_jb_paths *paths)
+{
+	int fd = open_managed_prefix(paths, false);
+	if (fd < 0) return errno;
+	struct stat st;
 	const char *const dirs[] = { "Library", "dpkg" };
 	for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
 		int next = openat(fd, dirs[i], O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
@@ -704,6 +718,9 @@ unlink_jb_symlink_only(const struct ann_jb_paths *paths)
 	if (rc != 0) {
 		return (rc == ENOENT || rc == EEXIST) ? 0 : rc;
 	}
+	int fd = open_managed_prefix(paths, false);
+	if (fd < 0) return EEXIST;
+	close(fd);
 	return unlink(paths->jb_link) == 0 ? 0 : errno;
 }
 
@@ -739,7 +756,7 @@ ann_jb_query_state(const struct ann_jb_paths *paths, bool boot_safemode,
 	out->jb_present = status == 0;
 	int link_status = jb_link_status(paths);
 	out->jb_linked = out->jb_present && link_status == 0;
-	out->jb_conflict = (link_status != ENOENT && link_status != 0) || (status != 0 && status != ENOENT);
+	out->jb_conflict = (link_status != ENOENT && !out->jb_linked) || (status != 0 && status != ENOENT);
 	out->injector_installed = out->jb_present && injector_readable(paths);
 	out->tweaks_enabled = out->jb_enabled && is_regular_file(paths->tweaks_flag);
 	out->tweaks_effective = out->jb_linked && out->tweaks_enabled &&
@@ -761,6 +778,9 @@ ann_jb_reconcile_boot(const struct ann_jb_paths *paths, bool boot_safemode)
 	ssize_t n = readlink(paths->jb_link, target, sizeof(target));
 	size_t len = strlen(paths->store_dir);
 	if (n == (ssize_t)(len + 4) && !memcmp(target, paths->store_dir, len) && !memcmp(target + len, ".new", 4)) {
+		int fd = open_managed_prefix(paths, true);
+		if (fd < 0) return EEXIST;
+		close(fd);
 		if (unlink(paths->jb_link) != 0) return errno;
 	}
 	if (boot_safemode || !enabled) {

@@ -1,7 +1,7 @@
 /*
- * The cameras' frames made into pictures by the processor (see camera_isp.h): one pixel per 2x2
- * cell, the nearest cell for each pixel of the picture (previews), or every pixel by bilinear
- * demosaic (stills); per pixel, in this order: the black level off, lens shading (a grid of gains per
+ * The cameras' frames made into pictures by the processor (see camera_isp.h): green-guided
+ * demosaic for video, complete Bayer cells for reduced previews, bilinear demosaic for stills.
+ * Per pixel, in this order: the black level off, lens shading (a grid of gains per
  * colour, when there is one), the white balance's and AE's gains, the colour matrix (identity until
  * one is set), AE's tone curve, sRGB's curve. Grey-world white balance; no noise reduction yet. The
  * colour matrix and the lens shading can come from the camera's own tuning (isp_load_tuning(),
@@ -10,6 +10,7 @@
 #include <arm_neon.h>
 #include <fcntl.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -543,164 +544,32 @@ lsc_at(const struct isp *isp, float u, float v, float g[3])
 	}
 }
 
-/*
- * A line of cells (cy) as R, G, B above black, lens-shaded: what the magnified picture is made of,
- * each line made once for the two or three lines of the picture between it and the next.
- */
-struct x_sample {
-	uint32_t left, right;          /* channel offsets in the source RGB row */
-	float weight;
-};
+#include "camera_isp_video.inc"
 
-struct cell_lines {
-	struct x_sample *horizontal;
-	uint32_t x0, y0, cw, ch;
-	uint32_t first_cell, last_cell;
-	int32_t         cy[2];          /* which line each holds (-1: none) */
-	float           *rgb[2];        /* 3 floats a cell */
-	float           *vert;          /* the two blended top to bottom, once a line */
-};
-
-static void
-cell_line(const struct isp *isp, const struct annibale_camera_frame *f, const uint8_t *raw, uint32_t cy, int r, int b,
-    const struct cell_lines *lines, float *out)
-{
-	uint32_t cells_w = f->width / 2, cells_h = f->height / 2;
-	const uint8_t *top = raw + (size_t)cy * 2 * f->stride;
-	float row[3][LSC_W];
-
-	if (isp->lsc.on) {
-		/* (the grid's line here, once: across the line only x changes) */
-		float gy = cells_h > 1 ? (float)cy / (cells_h - 1) * (LSC_H - 1) : 0;
-		int y = (int)gy > LSC_H - 2 ? LSC_H - 2 : (int)gy;
-		float fy = gy - y;
-
-		for (int c = 0; c < 3; c++) {
-			for (int x = 0; x < LSC_W; x++) {
-				row[c][x] = isp->lsc.gain[c][y][x] * (1 - fy) + isp->lsc.gain[c][y + 1][x] * fy;
-			}
-		}
-	}
-	for (uint32_t cx = lines->first_cell; cx <= lines->last_cell; cx++) {
-		int v[4], g = 0;
-		float gains[3] = { 1, 1, 1 };
-
-		cell(top, f->stride, cx, f->black, v);
-		for (int j = 0; j < 4; j++) {
-			g += j != r && j != b ? v[j] : 0;
-		}
-		if (isp->lsc.on) {
-			float gx = cells_w > 1 ? (float)cx / (cells_w - 1) * (LSC_W - 1) : 0;
-			int x = (int)gx > LSC_W - 2 ? LSC_W - 2 : (int)gx;
-			float fx = gx - x;
-
-			for (int c = 0; c < 3; c++) {
-				gains[c] = row[c][x] + (row[c][x + 1] - row[c][x]) * fx;
-			}
-		}
-		out[3 * cx] = v[r] * gains[0];
-		out[3 * cx + 1] = g * 0.5f * gains[1];
-		out[3 * cx + 2] = v[b] * gains[2];
-	}
-}
-
-/* the cells of line cy, made into one of the two slots unless one has them (keeping `keep''s) */
-static const float *
-cells_of(const struct isp *isp, const struct annibale_camera_frame *f, const uint8_t *raw, uint32_t cy, int r, int b,
-    struct cell_lines *lines, int32_t keep)
-{
-	for (int i = 0; i < 2; i++) {
-		if (lines->cy[i] == (int32_t)cy) {
-			return lines->rgb[i];
-		}
-	}
-	int slot = lines->cy[0] == keep ? 1 : 0;
-
-	cell_line(isp, f, raw, cy, r, b, lines, lines->rgb[slot]);
-	lines->cy[slot] = (int32_t)cy;
-	return lines->rgb[slot];
-}
-
-/* one line of the picture as 8-bit R, G, B (lines: the cells made for the line before, kept) */
 static void
 render_line(const struct isp *isp, const struct annibale_camera_frame *f, const uint8_t *raw, uint32_t width, uint32_t height,
-    uint32_t row, uint8_t *rgb, struct cell_lines *lines)
+    uint32_t row, uint8_t *rgb, struct video_lines *lines)
 {
+	if (isp->turned) row = height - 1 - row;
+	if (lines->map) {
+		video_render_line(isp, f, raw, width, height, row, rgb, lines);
+		return;
+	}
+	/* A reduced preview can use one complete Bayer cell per destination pixel. */
 	uint32_t x0 = lines->x0, y0 = lines->y0, cw = lines->cw, ch = lines->ch;
 	uint32_t cells_w = f->width / 2, cells_h = f->height / 2;
 	int r, b;
-	struct pipe p;
-
 	cell_places(f->bayer, &r, &b);
-	pipe_init(isp, &p, f->black);
-	if (isp->turned) {
-		row = height - 1 - row;         /* (and each line from its end, below) */
-	}
-	if (lines->horizontal != NULL) {
-		/*
-		 * Magnified (the zoom): each pixel between the four cells around it. The nearest cell blown up
-		 * to a square of pixels showed every cell's own colour, its noise and the colours a 2x2 cell
-		 * gets wrong at an edge, as coloured dots.
-		 */
-		float fy = y0 + (row + 0.5f) * ch / height - 0.5f, ty;
-		uint32_t cy0 = fy < 0 ? 0 : (uint32_t)fy, cy1;
-
-		cy0 = cy0 > cells_h - 1 ? cells_h - 1 : cy0;
-		cy1 = cy0 + 1 > cells_h - 1 ? cells_h - 1 : cy0 + 1;
-		ty = fy < (float)cy0 ? 0 : fy - cy0;
-		const float *a = cells_of(isp, f, raw, cy0, r, b, lines, -1);
-		const float *c1 = cells_of(isp, f, raw, cy1, r, b, lines, (int32_t)cy0);
-		/*
-		 * The two cell lines are blended top to bottom once for the whole line, so each pixel's
-		 * colour is one lerp across cells instead of three. And since the colour matrix is a
-		 * linear map, a run of pixels between the same two cells (a `sample->left' that does not
-		 * change) shares one pair of line equations: out[c] = curve(m_c.A + m_c.D * tx), where
-		 * every pixel used to lerp twice and apply the matrix in full.
-		 */
-		float *vert = lines->vert;
-		uint32_t i0 = lines->first_cell * 3, n = (lines->last_cell - lines->first_cell + 1) * 3;
-		uint8_t *dst = rgb + (isp->turned ? 3 * (width - 1) : 0);
-		const int dstep = isp->turned ? -3 : 3;
-		const float32x4_t red = { p.m[0][0], p.m[1][0], p.m[2][0], 0 };
-		const float32x4_t green = { p.m[0][1], p.m[1][1], p.m[2][1], 0 };
-		const float32x4_t blue = { p.m[0][2], p.m[1][2], p.m[2][2], 0 };
-
-		for (uint32_t i = 0; i < n; i++) {
-			vert[i] = a[i0 + i] + (c1[i0 + i] - a[i0 + i]) * ty;
-		}
-		for (uint32_t x = 0; x < width;) {
-			const struct x_sample *sample = &lines->horizontal[x];
-			const float *v = vert + sample->left - i0;
-			uint32_t d = sample->right - sample->left, xe = x + 1;
-
-			while (xe < width && lines->horizontal[xe].left == sample->left) {
-				xe++;
-			}
-			float32x4_t ve = vfmaq_n_f32(vmulq_n_f32(green, v[1]), red, v[0]);
-			ve = vfmaq_n_f32(ve, blue, v[2]);
-			float32x4_t vg = vfmaq_n_f32(vmulq_n_f32(green, v[d + 1] - v[1]), red, v[d] - v[0]);
-			vg = vfmaq_n_f32(vg, blue, v[d + 2] - v[2]);
-
-			for (; x < xe; x++, dst += dstep) {
-				float32x4_t colour = vfmaq_n_f32(ve, vg, lines->horizontal[x].weight);
-				int32x4_t at = vcvtq_s32_f32(vaddq_f32(colour, vdupq_n_f32(0.5f)));
-
-				at = vmaxq_s32(at, vdupq_n_s32(0));
-				at = vminq_s32(at, vdupq_n_s32(LUT_WHITE + 3));
-				dst[0] = isp->gamma[vgetq_lane_s32(at, 0)];
-				dst[1] = isp->gamma[vgetq_lane_s32(at, 1)];
-				dst[2] = isp->gamma[vgetq_lane_s32(at, 2)];
-			}
-		}
-		return;
-	}
-	uint32_t cy = y0 + (uint32_t)((uint64_t)row * ch / height);
+	/* Sample the centre of each footprint. Keep the horizontal step in Q32
+	 * so the last column stays in phase on non-integral reductions. */
+	uint32_t cy = y0 + (uint32_t)(((uint64_t)row * ch + ch / 2) / height);
 	const uint8_t *top = raw + (size_t)cy * 2 * f->stride;
-	uint64_t step = ((uint64_t)cw << 16) / width, at = (uint64_t)x0 << 16;
+	uint64_t step = (((uint64_t)cw << 32) + width - 1) / width;
+	uint64_t at = ((uint64_t)x0 << 32) + step / 2;
 	float v_pos = cells_h > 1 ? (float)cy / (cells_h - 1) : 0, gains[3] = { 1, 1, 1 };
 
 	for (uint32_t x = 0; x < width; x++, at += step) {
-		uint32_t cx = (uint32_t)(at >> 16);
+		uint32_t cx = (uint32_t)(at >> 32);
 		int v[4], g = 0;
 
 		cell(top, f->stride, cx, f->black, v);
@@ -710,46 +579,8 @@ render_line(const struct isp *isp, const struct annibale_camera_frame *f, const 
 		if (isp->lsc.on) {
 			lsc_at(isp, cells_w > 1 ? (float)cx / (cells_w - 1) : 0, v_pos, gains);
 		}
-		pixel(isp, &p, v[r] * gains[0], g * 0.5f * gains[1], v[b] * gains[2], rgb + 3 * (isp->turned ? width - 1 - x : x));
+		pixel(isp, &lines->pipe, v[r] * gains[0], g * 0.5f * gains[1], v[b] * gains[2], rgb + 3 * (isp->turned ? width - 1 - x : x));
 	}
-}
-
-/* A worker uses the same source columns for every row in its output slice. */
-static struct cell_lines
-thread_cell_lines(const struct isp *isp, const struct annibale_camera_frame *f, uint32_t width, uint32_t height)
-{
-	static __thread void *storage;
-	static __thread size_t capacity;
-	struct cell_lines lines = { .cy = { -1, -1 } };
-	size_t cells = f->width / 2, row_bytes = cells * 3 * sizeof(float);
-	size_t need = 3 * row_bytes + width * sizeof(struct x_sample);
-
-	crop(isp, f, width, height, &lines.x0, &lines.y0, &lines.cw, &lines.ch);
-	if (lines.cw >= width || lines.ch >= height)
-		return lines;
-	if (need > capacity) {
-		void *resized = realloc(storage, need);
-		if (resized == NULL)
-			return lines;
-		storage = resized;
-		capacity = need;
-	}
-	lines.horizontal = storage;
-	lines.rgb[0] = (float *)(lines.horizontal + width);
-	lines.rgb[1] = lines.rgb[0] + 3 * cells;
-	lines.vert = lines.rgb[1] + 3 * cells;
-	for (uint32_t x = 0; x < width; x++) {
-		float fx = lines.x0 + (x + 0.5f) * lines.cw / width - 0.5f;
-		uint32_t left = fx < 0 ? 0 : (uint32_t)fx;
-		left = left >= cells ? (uint32_t)cells - 1 : left;
-		uint32_t right = left + 1 < cells ? left + 1 : left;
-
-		lines.horizontal[x] = (struct x_sample){ 3 * left, 3 * right, fx < (float)left ? 0 : fx - left };
-	}
-	/* The interpolation endpoints include the neighbouring cells at both crop edges. */
-	lines.first_cell = lines.horizontal[0].left / 3;
-	lines.last_cell = lines.horizontal[width - 1].right / 3;
-	return lines;
 }
 
 /*
@@ -889,7 +720,8 @@ isp_render_nv12_color(const struct isp *isp, const struct annibale_camera_frame 
 	if (width == 0 || width > 8192 || height == 0) {
 		return;
 	}
-	struct cell_lines lines = thread_cell_lines(isp, f, width, height);
+	struct video_lines lines = { 0 };
+	if (!video_init(&lines, isp, f, width, height)) return;
 	for (uint32_t row = first_row & ~1u; row < end_row && row < height; row += 2) {
 		bool second = row + 1 < height;
 
@@ -916,7 +748,8 @@ isp_render_bgra(const struct isp *isp, const struct annibale_camera_frame *f, co
 	if (width == 0 || width > 8192 || height == 0) {
 		return;
 	}
-	struct cell_lines lines = thread_cell_lines(isp, f, width, height);
+	struct video_lines lines = { 0 };
+	if (!video_init(&lines, isp, f, width, height)) return;
 	for (uint32_t row = first_row; row < end_row && row < height; row++) {
 		uint8_t *o = out + (size_t)row * stride;
 

@@ -29,6 +29,7 @@ HARNESS = r'''
 
 static uint64_t fake_ticks = 1000000;
 static bool device_available = true;
+static bool route_fails;
 static int write_mode, device_writes;
 static unsigned ioctl_vol_calls, ioctl_route_calls;
 static uint32_t last_vol_below, last_vol_muted, last_route;
@@ -59,6 +60,8 @@ static int fake_ioctl(int fd, unsigned long request, ...) {
         va_end(ap);
         ioctl_route_calls++;
         last_route = r->route;
+        /* The amplifier remembers the new route even if repowering fails. */
+        if (route_fails) { errno = EIO; return -1; }
     }
     return 0;
 }
@@ -415,6 +418,24 @@ int main(int argc, char **argv) {
         assert(output() == 0);
         assert(ioctl_route_calls == 2 && last_route == ANNIBALE_AUDIO_ROUTE_SPEAKER);
         stop(OBJECT_RECEIVER);
+    } else if (!strcmp(argv[1], "receiver_route_failure")) {
+        assert(output() == 0 && last_route == ANNIBALE_AUDIO_ROUTE_SPEAKER);
+        start(OBJECT_RECEIVER);
+        unsigned routes = ioctl_route_calls, volumes = ioctl_vol_calls;
+        route_fails = true;
+        OSStatus rc = (*plugin)->DoIOOperation(plugin, OBJECT_RECEIVER, OBJECT_RECEIVER_OUTPUT, 1,
+            kAudioServerPlugInIOOperationWriteMix, 6, NULL, (void *)pcm, NULL);
+        assert(ioctl_route_calls == routes + 1 && last_route == ANNIBALE_AUDIO_ROUTE_RECEIVER);
+        assert(rc == kAudioHardwareUnspecifiedError && device_writes == 1 && refused == 6);
+        stop(OBJECT_RECEIVER);
+        AudioObjectPropertyAddress mute = { kAudioDevicePropertyMute, kAudioObjectPropertyScopeOutput, 0 };
+        UInt32 on = 1;
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_SPEAKER, 1, &mute, 0, NULL, sizeof(on), &on) == 0);
+        assert(ioctl_vol_calls == volumes);
+        route_fails = false;
+        assert(output() == 0 && device_writes == 2);
+        assert(ioctl_route_calls == routes + 2 && last_route == ANNIBALE_AUDIO_ROUTE_SPEAKER);
+        assert(ioctl_vol_calls == volumes + 1 && last_vol_muted == 1);
     } else if (!strcmp(argv[1], "element_boundaries")) {
         /* Device_Receiver_Aspen probes output elements 1, 2, 4 ('pspk' duplicate speaker port) and 5 ('phac').
          * None of those may exist; only main (0) and receiver ('prec', element 3) output volume/mute exist. */
@@ -677,7 +698,8 @@ class AudioPluginTest(unittest.TestCase):
         cases = ('pcm_format', 'write_full', 'write_error', 'short_write', 'unaligned_short_write',
                  'missing_device', 'clock_restart', 'shared_clock', 'speaker_statistics',
                  'volume_scope_and_notify', 'actuator_physical_device', 'actuator_one_channel', 'codec_four_mics',
-                 'receiver_route', 'element_boundaries', 'codec_siri_16k_rate_switch', 'diagnostic_visibility')
+                 'receiver_route', 'receiver_route_failure', 'element_boundaries', 'codec_siri_16k_rate_switch',
+                 'diagnostic_visibility')
         for case in cases:
             with self.subTest(case=case):
                 result = subprocess.run([str(self.binary), case], capture_output=True, text=True, timeout=5)

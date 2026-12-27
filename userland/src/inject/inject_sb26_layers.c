@@ -31,9 +31,12 @@ void sb26_install_layer_dump(void);
 enum {
     LAYER_LINES = 1500,
     LAYER_LINES_FULL = 20000,
+    HOST_LINES = 32,
     LAYER_BELOW = 8,
     LAYER_DEPTH = 64
 };
+
+static const char host_view_class[] = "_UISceneLayerHostContainerView";
 
 struct rect { double x, y, w, h; };
 struct point { double x, y; };
@@ -458,7 +461,7 @@ describe_scene(id view, unsigned depth)
     id scene = checked_object(view, "scene");
     char process[256], client[1200], value_text[1600], identifier[256];
 
-    if (strcmp(name_of(view), "_UISceneLayerHostContainerView") == 0) {
+    if (strcmp(name_of(view), host_view_class) == 0) {
         static const char *keys[] = { "_hostedLayers", "_hostViews", "_presentationContext", "_hiddenLayers" };
         for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
             CFStringRef key = CFStringCreateWithCString(NULL, keys[i], kCFStringEncodingUTF8);
@@ -520,14 +523,23 @@ matches(id layer, const char *filter)
     return strstr(name_of(layer), filter) || strstr(name_of(send(layer, "delegate")), filter);
 }
 
-static void
-walk(id layer, unsigned depth, const char *filter, int below, int below_limit, int full)
+static unsigned
+line_limit(int full, int hosts_only)
 {
-    unsigned max_lines = full ? LAYER_LINES_FULL : LAYER_LINES;
+    return hosts_only ? HOST_LINES : full ? LAYER_LINES_FULL : LAYER_LINES;
+}
+
+static void
+walk(id layer, unsigned depth, const char *filter, int below, int below_limit, int full, int hosts_only)
+{
+    unsigned max_lines = line_limit(full, hosts_only);
     if (!layer || lines >= max_lines || depth > LAYER_DEPTH) return;
     if (filter && strcmp(filter, "animated") == 0) describe_animations(layer, depth);
-    if (below < 0 && matches(layer, filter)) below = below_limit;
-    if (below >= 0 || full) {
+    if (!hosts_only && below < 0 && matches(layer, filter)) below = below_limit;
+    if (hosts_only) {
+        id view = send(layer, "delegate");
+        if (!strcmp(name_of(view), host_view_class)) describe_host(layer, view, depth);
+    } else if (below >= 0 || full) {
         struct rect bounds = ((struct rect (*)(id, SEL))objc_msgSend)(layer, sel_registerName("bounds"));
         BOOL hidden = ((BOOL (*)(id, SEL))objc_msgSend)(layer, sel_registerName("isHidden"));
         float opacity = ((float (*)(id, SEL))objc_msgSend)(layer, sel_registerName("opacity"));
@@ -553,7 +565,7 @@ walk(id layer, unsigned depth, const char *filter, int below, int below_limit, i
     for (unsigned long i = 0; i < count && lines < max_lines; i++) {
         id child = ((id (*)(id, SEL, unsigned long))objc_msgSend)(sublayers,
             sel_registerName("objectAtIndex:"), i);
-        walk(child, depth + 1, filter, full ? (1 << 30) : (below > 0 ? below - 1 : -1), below_limit, full);
+        walk(child, depth + 1, filter, full ? (1 << 30) : (below > 0 ? below - 1 : -1), below_limit, full, hosts_only);
     }
 }
 
@@ -562,6 +574,8 @@ dump_ex(const char *filter, int below_limit, int full)
 {
     FILE *fp = NULL;
     if (below_limit < 0) below_limit = LAYER_BELOW;
+    int hosts_only = !full && !below_limit && filter && !strcmp(filter, host_view_class);
+    if (hosts_only && (!getprogname() || strcmp(getprogname(), "SpringBoard"))) return;
     if (full) {
         fp = fopen("/private/var/tmp/layers-dump.txt", "w");
         if (!fp) fp = fopen("/tmp/layers-dump.txt", "w");
@@ -574,19 +588,22 @@ dump_ex(const char *filter, int below_limit, int full)
     unsigned long count = windows ? ((unsigned long (*)(id, SEL))objc_msgSend)(windows,
         sel_registerName("count")) : 0;
     lines = 0;
-    unsigned max_lines = full ? LAYER_LINES_FULL : LAYER_LINES;
-    out("sb26 layers begin proc=%s filter=%s below=%d full=%d windows=%lu\n",
+    unsigned max_lines = line_limit(full, hosts_only);
+    if (hosts_only) out("sb26 hosts begin\n");
+    else out("sb26 layers begin proc=%s filter=%s below=%d full=%d windows=%lu\n",
         getprogname() ? getprogname() : "-", filter ? filter : (full ? "full" : "all"), below_limit, full, count);
     for (unsigned long i = 0; i < count && lines < max_lines; i++) {
         id window = ((id (*)(id, SEL, unsigned long))objc_msgSend)(windows,
             sel_registerName("objectAtIndex:"), i);
-        SEL context = sel_registerName("_contextId");
-        unsigned id_of_context = class_respondsToSelector(object_getClass(window), context)
-            ? ((unsigned (*)(id, SEL))objc_msgSend)(window, context) : 0;
-        out("sb26 layer window %lu %s context %x\n", i, name_of(window), id_of_context);
-        walk(send(window, "layer"), 0, filter, filter ? -1 : 1 << 30, below_limit, full);
+        if (!hosts_only) {
+            SEL context = sel_registerName("_contextId");
+            unsigned id_of_context = class_respondsToSelector(object_getClass(window), context)
+                ? ((unsigned (*)(id, SEL))objc_msgSend)(window, context) : 0;
+            out("sb26 layer window %lu %s context %x\n", i, name_of(window), id_of_context);
+        }
+        walk(send(window, "layer"), 0, filter, filter ? -1 : 1 << 30, below_limit, full, hosts_only);
     }
-    out("sb26 layers end lines=%u%s\n", lines, lines >= max_lines ? " (cut)" : "");
+    out("sb26 %s end lines=%u%s\n", hosts_only ? "hosts" : "layers", lines, lines >= max_lines ? " (cut)" : "");
     if (dump_fp) {
         fclose(dump_fp);
         dump_fp = NULL;
@@ -607,11 +624,12 @@ dump_from_query_file(void)
     char buf[512] = "", filter_buf[128] = "";
     int below = LAYER_BELOW, full = 0;
 
-    if (fp) {
-        size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
-        buf[n] = '\0';
-        fclose(fp);
-    }
+    /* Other hosts receive the same notification but may not be able to read the query. */
+    if (!fp) return;
+    size_t n = fread(buf, 1, sizeof(buf), fp);
+    int failed = ferror(fp);
+    fclose(fp);
+    if (failed || n == sizeof(buf) || memchr(buf, 0, n) || strspn(buf, " \t\r\n\v\f") == n) return;
     char *rest = NULL;
     for (char *tok = strtok_r(buf, " \t\r\n", &rest); tok != NULL; tok = strtok_r(NULL, " \t\r\n", &rest)) {
         if (strncmp(tok, "filter=", 7) == 0) {

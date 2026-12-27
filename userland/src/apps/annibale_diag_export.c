@@ -123,67 +123,69 @@ rb_append_sanitized(struct report_buf *rb, const char *raw, size_t raw_len,
 	free(clean);
 }
 
-static int
-read_file_tail(const char *path, size_t max_bytes, char **out_buf, size_t *out_len, bool *was_trimmed)
+static bool
+read_exact(int fd, char *buf, size_t len)
 {
-	*out_buf = NULL;
-	*out_len = 0;
-	*was_trimmed = false;
+	while (len > 0) {
+		ssize_t n = read(fd, buf, len);
+		if (n < 0 && errno == EINTR) {
+			continue;
+		}
+		if (n <= 0) {
+			return false;
+		}
+		buf += n;
+		len -= (size_t)n;
+	}
+	return true;
+}
+
+static bool
+rb_append_panic(struct report_buf *rb, const char *path, struct ann_diag_redact_stats *stats)
+{
 	if (path == NULL || path[0] == '\0') {
-		return ENOENT;
+		return false;
 	}
 	int fd = open(path, O_RDONLY | O_NOFOLLOW);
 	if (fd < 0) {
-		return errno;
+		return false;
 	}
 	struct stat st;
-	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-		int e = errno ? errno : EINVAL;
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
 		close(fd);
-		return e;
+		return false;
 	}
-	off_t fsz = st.st_size;
-	if (fsz <= 0) {
-		close(fd);
-		return 0;
-	}
-	size_t to_read = (size_t)fsz;
-	if (to_read > max_bytes) {
-		if (lseek(fd, fsz - (off_t)max_bytes, SEEK_SET) < 0) {
-			int e = errno;
-			close(fd);
-			return e;
-		}
-		to_read = max_bytes;
-		*was_trimmed = true;
-	}
-	char *buf = (char *)malloc(to_read + 1u);
-	if (buf == NULL) {
-		close(fd);
-		return ENOMEM;
-	}
-	size_t got = 0;
-	while (got < to_read) {
-		ssize_t r = read(fd, buf + got, to_read - got);
-		if (r < 0) {
-			if (errno == EINTR) {
-				continue;
-			}
-			int e = errno;
-			free(buf);
-			close(fd);
-			return e;
-		}
-		if (r == 0) {
-			break;
-		}
-		got += (size_t)r;
+	/* loader_log_compose puts the panic reason before the console tail. */
+	bool split = st.st_size > ANN_DIAG_PANIC_TAIL_MAX;
+	size_t head = split ? 4096u : (size_t)st.st_size;
+	size_t tail = split ? ANN_DIAG_PANIC_TAIL_MAX - head : 0;
+	char *buf = malloc(head + tail);
+	bool ok = buf != NULL && read_exact(fd, buf, head);
+	if (ok && split) {
+		ok = lseek(fd, st.st_size - (off_t)tail, SEEK_SET) >= 0 && read_exact(fd, buf + head, tail);
 	}
 	close(fd);
-	buf[got] = '\0';
-	*out_buf = buf;
-	*out_len = got;
-	return 0;
+	if (!ok) {
+		free(buf);
+		return false;
+	}
+	if (split) {
+		/* A cut value can lose the key that tells the sanitizer to redact it. */
+		size_t complete = head;
+		while (complete && buf[complete - 1] != '\n') {
+			complete--;
+		}
+		rb_append_sanitized(rb, buf, complete, stats);
+		rb_printf(rb, "...(middle omitted)...\n");
+		const char *newline = memchr(buf + head, '\n', tail);
+		if (newline != NULL) {
+			rb_append_sanitized(rb, newline + 1, (size_t)(buf + head + tail - (newline + 1)), stats);
+		}
+	} else {
+		rb_append_sanitized(rb, buf, head, stats);
+	}
+	free(buf);
+	return true;
 }
 
 struct crash_entry {
@@ -473,22 +475,11 @@ ann_diag_export_to_file(const char *out_path,
 	rb_printf(&rb, "[panic_log]\n");
 	const char *panic_path = (ops != NULL && ops->panic_log_path != NULL)
 	    ? ops->panic_log_path : ANN_DIAG_PANIC_LOG_DEFAULT;
-	char *panic_raw = NULL;
-	size_t panic_len = 0;
-	bool panic_trimmed = false;
-	int prc = read_file_tail(panic_path, ANN_DIAG_PANIC_TAIL_MAX, &panic_raw, &panic_len, &panic_trimmed);
-	if (prc == 0 && panic_raw != NULL && panic_len > 0) {
-		if (panic_trimmed) {
-			rb_printf(&rb, "...(truncated to last %u bytes)...\n", (unsigned)ANN_DIAG_PANIC_TAIL_MAX);
-		}
-		rb_append_sanitized(&rb, panic_raw, panic_len, &stats);
-		if (rb.len > 0 && rb.data[rb.len - 1] != '\n') {
-			rb_printf(&rb, "\n");
-		}
-	} else {
+	if (!rb_append_panic(&rb, panic_path, &stats)) {
 		rb_printf(&rb, "(none)\n");
+	} else if (rb.len > 0 && rb.data[rb.len - 1] != '\n') {
+		rb_printf(&rb, "\n");
 	}
-	free(panic_raw);
 	rb_printf(&rb, "\n");
 
 	/* [kernel_msgbuf] */
@@ -499,15 +490,17 @@ ann_diag_export_to_file(const char *out_path,
 		if (kraw != NULL) {
 			size_t klen = 0;
 			if (ops->read_kmsgbuf(ops->opaque, kraw, kcap, &klen) == 0 && klen > 0) {
-				const char *slice = kraw;
-				size_t slen = klen;
-				if (slen > ANN_DIAG_KMSGBUF_TAIL_MAX) {
-					slice = kraw + (slen - ANN_DIAG_KMSGBUF_TAIL_MAX);
-					slen = ANN_DIAG_KMSGBUF_TAIL_MAX;
+				size_t start = 0;
+				if (klen > ANN_DIAG_KMSGBUF_TAIL_MAX) {
+					start = klen - ANN_DIAG_KMSGBUF_TAIL_MAX;
+					/* A partial line may have lost its key or the start of a UTF-8 character. */
+					while (start < klen && kraw[start - 1] != '\n') {
+						start++;
+					}
 					rb_printf(&rb, "...(truncated to last %u bytes)...\n",
 					    (unsigned)ANN_DIAG_KMSGBUF_TAIL_MAX);
 				}
-				rb_append_sanitized(&rb, slice, slen, &stats);
+				rb_append_sanitized(&rb, kraw + start, klen - start, &stats);
 				if (rb.len > 0 && rb.data[rb.len - 1] != '\n') {
 					rb_printf(&rb, "\n");
 				}

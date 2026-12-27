@@ -403,13 +403,12 @@ def parse_depfile(dep_path: Path) -> list[Path]:
         content = dep_path.read_text(errors="replace").replace("\\\n", " ")
         deps = []
         for line in content.splitlines():
-            line = line.strip()
-            if not line:
+            prerequisites = line.partition(":")[2].strip()
+            if not prerequisites:
                 continue
-            parts = line.split(":", 1)
-            tokens = parts[1].split() if len(parts) >= 2 else line.split()
-            for token in tokens:
-                p = Path(token)
+            # Clang's Make syntax escapes blanks and '#' with a backslash and doubles '$'.
+            for token in re.split(r"(?<!\\)[ \t]+", prerequisites):
+                p = Path(re.sub(r"\\([ \t#])", r"\1", token).replace("$$", "$"))
                 if not p.is_absolute():
                     p = USERLAND_DIR / p
                 p = p.resolve()
@@ -604,8 +603,6 @@ def build_target(target: dict, obj_dir: Path, drv_dir: Path, cache: dict, force:
 
         cmd += target["flags"]
         cmd += ["-MMD", "-MF", str(dep_file), str(sources[0]), "-o", str(out_path)]
-        cmd_repr = " ".join(cmd)
-        cmd_hash = hashlib.sha256(cmd_repr.encode()).hexdigest()
         compile_cmds = [cmd]
         link_cmd = None
     else:
@@ -637,8 +634,9 @@ def build_target(target: dict, obj_dir: Path, drv_dir: Path, cache: dict, force:
             link_cmd.append(str(obj_i))
         link_cmd += ["-o", str(out_path)]
 
-        cmd_repr = "; ".join([" ".join(c) for c in compile_cmds + [link_cmd]])
-        cmd_hash = hashlib.sha256(cmd_repr.encode()).hexdigest()
+    # Preserve argument boundaries. Entries keyed by space-joined commands can
+    # have incomplete dependency lists and must be rebuilt on their next use.
+    cmd_hash = hashlib.sha256(json.dumps([compile_cmds, link_cmd]).encode()).hexdigest()
 
     # Check cache: genuine recompilation if cache missing or deps altered
     if not force and out_path.is_file():

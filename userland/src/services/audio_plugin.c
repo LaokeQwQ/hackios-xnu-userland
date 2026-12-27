@@ -263,7 +263,7 @@ static Float32 volume = 1.0f;           /* the speaker's volume control, 0 to 1 
 static UInt32 speaker_muted = 0;        /* explicit mute state on OBJECT_SPEAKER */
 static Float32 receiver_volume = 1.0f;  /* the receiver output's volume control, 0 to 1 */
 static UInt32 receiver_muted = 0;       /* explicit mute state on OBJECT_RECEIVER */
-static _Atomic uint32_t output_route = 0xffffffffu; /* the route last given to the kernel, in ANNIBALE_AUDIO_ROUTE_* */
+static _Atomic uint32_t output_route = UINT32_MAX; /* Last confirmed route, unknown during a switch or after failure. */
 
 static void
 say(const char *format, ...)
@@ -297,10 +297,16 @@ db_to_scalar(Float32 db)
 	return scalar < 0 ? 0 : scalar > 1 ? 1 : scalar;
 }
 
-/* One output's volume, to the kernel. With the lock held. */
+/* Apply the selected output's controls only after its route is confirmed. With the lock held. */
 static void
-output_volume_to_kernel(Float32 wanted, UInt32 muted)
+volume_to_kernel(void)
 {
+	uint32_t route = atomic_load_explicit(&output_route, memory_order_relaxed);
+	if (route == UINT32_MAX) {
+		return;
+	}
+	Float32 wanted = route == ANNIBALE_AUDIO_ROUTE_RECEIVER ? receiver_volume : volume;
+	UInt32 muted = route == ANNIBALE_AUDIO_ROUTE_RECEIVER ? receiver_muted : speaker_muted;
 	struct annibale_audio_volume v = {
 		(uint32_t)lround(-scalar_to_db(wanted) * 8),
 		(muted != 0 || wanted <= 0) ? 1u : 0u
@@ -314,31 +320,25 @@ output_volume_to_kernel(Float32 wanted, UInt32 muted)
 	    v.below / 8.0);
 }
 
-/* The volume of the route the kernel is on. With the lock held. */
-static void
-volume_to_kernel(void)
-{
-	bool receiver = atomic_load_explicit(&output_route, memory_order_relaxed) == ANNIBALE_AUDIO_ROUTE_RECEIVER;
-
-	output_volume_to_kernel(receiver ? receiver_volume : volume, receiver ? receiver_muted : speaker_muted);
-}
-
 /* Tell the kernel which transducer the stream being written plays through, then its volume. With the lock held. */
-static void
+static bool
 output_route_to_kernel(uint32_t route)
 {
 	struct annibale_audio_route r = { route };
 
 	if (route == atomic_load_explicit(&output_route, memory_order_relaxed)) {
-		return;
+		return true;
 	}
+	/* The amplifier driver changes its target before repowering. EIO leaves the old route invalid. */
+	atomic_store_explicit(&output_route, UINT32_MAX, memory_order_release);
 	if (sink < 0 || ioctl(sink, ANNIBALE_AUDIO_SET_ROUTE, &r) < 0) {
 		say("annibale: audio: the route %u could not be given to the kernel (%s)\n", route, strerror(errno));
-		return;
+		return false;
 	}
 	atomic_store_explicit(&output_route, route, memory_order_release);
 	volume_to_kernel();
 	say("annibale: audio: the output route is %s\n", route == ANNIBALE_AUDIO_ROUTE_RECEIVER ? "the receiver" : "the speaker");
+	return true;
 }
 
 /* The device with this object number, or the one this stream belongs to; NULL = neither. */
@@ -1155,6 +1155,7 @@ do_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObject
 	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == d->output) {
 		/* Report incomplete writes to the HAL without retrying on its real-time thread. */
 		size_t wanted = (size_t)frames * ANNIBALE_AUDIO_FRAME;
+		bool routed = true;
 
 		/* The stream being written says which transducer plays: Speaker or Receiver. */
 		if (d->object == OBJECT_SPEAKER || d->object == OBJECT_RECEIVER) {
@@ -1162,14 +1163,11 @@ do_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObject
 
 			if (atomic_load_explicit(&output_route, memory_order_acquire) != route) {
 				pthread_mutex_lock(&lock);
-				/* Another thread may have switched it while this one waited for the lock. */
-				if (atomic_load_explicit(&output_route, memory_order_relaxed) != route) {
-					output_route_to_kernel(route);
-				}
+				routed = output_route_to_kernel(route);
 				pthread_mutex_unlock(&lock);
 			}
 		}
-		ssize_t bytes = sink < 0 ? -1 : write(sink, buffer, wanted);
+		ssize_t bytes = !routed || sink < 0 ? -1 : write(sink, buffer, wanted);
 
 		written += frames;
 		if (bytes < 0 || (size_t)bytes != wanted) {

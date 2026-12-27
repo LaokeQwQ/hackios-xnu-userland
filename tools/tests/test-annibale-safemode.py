@@ -229,6 +229,21 @@ static void test_safemode_boot_and_rpc(const char *tmp) {
 	assert(ann_jb_set_enabled(&ctx.jb_paths, false, false) == 0);
 	assert(access(ctx.jb_paths.jb_link, F_OK) == 0);
 	assert(unlink(ctx.jb_paths.jb_link) == 0);
+	/* A matching link target without the importer's marker is not ours to remove. */
+	assert(symlink(ctx.jb_paths.store_dir, ctx.jb_paths.jb_link) == 0);
+	assert(ann_jb_reconcile_boot(&ctx.jb_paths, true) == EEXIST);
+	assert(access(ctx.jb_paths.jb_link, F_OK) == 0);
+	assert(unlink(ctx.jb_paths.jb_link) == 0);
+	snprintf(dir, sizeof(dir), "%s.new", ctx.jb_paths.store_dir);
+	assert(mkdir(dir, 0700) == 0 && symlink(dir, ctx.jb_paths.jb_link) == 0);
+	assert(ann_jb_reconcile_boot(&ctx.jb_paths, false) == EEXIST);
+	assert(access(ctx.jb_paths.jb_link, F_OK) == 0);
+	snprintf(fpath, sizeof(fpath), "%s.new/.annibale-bootstrap", ctx.jb_paths.store_dir);
+	write_file(fpath, "1\n");
+	assert(ann_jb_reconcile_boot(&ctx.jb_paths, false) == 0);
+	assert(access(ctx.jb_paths.jb_link, F_OK) < 0 && access(fpath, F_OK) == 0);
+	assert(unlink(fpath) == 0 && rmdir(dir) == 0);
+	snprintf(fpath, sizeof(fpath), "%s/user-pkg.txt", ctx.jb_paths.store_dir);
 	assert(ann_jb_wipe(&ctx.jb_paths) == EEXIST && access(fpath, F_OK) == 0);
 	ann_settingsd_handle_request(&ctx, "WIPE_JB", resp, sizeof(resp));
 	assert(strstr(resp, "jb_conflict") && env.removals == 0 && access(fpath, F_OK) == 0);

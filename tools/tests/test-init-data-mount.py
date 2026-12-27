@@ -28,7 +28,15 @@ static int mount_error, checks, failures, skeleton_reads, restores, processes, r
 static int var_apfs, var_on_flash, apfs_mounts, ramfs_mounts, raw_open, cam_vol_unlinks, mg_cache_unlinks;
 static unsigned long long var_bytes = 104ULL << 30;
 static int unexpected(void) { assert(!"unexpected host filesystem/process operation"); return -1; }
+static const char *package_source;
+static int prefix_type, backing_type = S_IFDIR, fail_mount, fail_link, fail_graft;
+static int package_mounts, package_links, grafts, mobile_writes;
 static int fake_mount(const char *type, const char *path, int flags, void *data) {
+    if (!strcmp(path, "/private/preboot/jb-rw")) {
+        assert(!strcmp(type, "ramfs") && !data && !flags);
+        package_mounts++;
+        return fail_mount ? -1 : 0;
+    }
     assert(!strcmp(path, "/private/var") && !flags);
     if (!strcmp(type, "apfs")) {
         assert(data && !strcmp(data, "/dev/disk1s2")); apfs_mounts++;
@@ -50,9 +58,31 @@ static ssize_t fake_pread(int fd, void *buf, size_t n, off_t at) {
 }
 static int fake_close(int fd) { assert(fd == 7 && raw_open); raw_open = 0; return 0; }
 static int fake_lstat(const char *path, struct stat *st) {
-    (void)path; memset(st, 0, sizeof(*st)); st->st_mode = S_IFDIR; return 0;
+    int type = S_IFDIR;
+    if (!strcmp(path, "/jb") || !strcmp(path, "/private/preboot/jb"))
+        type = package_source && !strcmp(path, package_source) ? S_IFDIR : 0;
+    if (!strcmp(path, "/private/preboot/jb-rw")) type = backing_type;
+    if (!strcmp(path, "/private/var/jb")) type = prefix_type;
+    if (!strcmp(path, "/private/var/jb/usr/sbin/pwd_mkdb")) type = 0;
+    if (type <= 0) { errno = type ? EACCES : ENOENT; return -1; }
+    memset(st, 0, sizeof(*st)); st->st_mode = type; return 0;
 }
-static int no_package(const char *path, struct stat *st) { (void)path; (void)st; return -1; }
+static int fake_link(const char *source, const char *path) {
+    assert(!strcmp(source, "/private/preboot/jb-rw/procursus") && !strcmp(path, "/private/var/jb"));
+    package_links++;
+    return fail_link ? -1 : 0;
+}
+static int fake_graft(const char *source, const char *to) {
+    assert(!strcmp(source, package_source));
+    assert(!strcmp(to, var_on_flash ? "/private/preboot/jb-rw/procursus" : "/private/var/jb"));
+    grafts++;
+    return !fail_graft;
+}
+static int fake_mobile(const char *path) {
+    assert(strstr(path, "/private/var/jb/var/") == path);
+    mobile_writes++;
+    return 0;
+}
 static int fake_chmod(const char *path, int mode) {
     assert(!strcmp(path, "/dev/console") && mode == 0666); return 0;
 }
@@ -111,18 +141,18 @@ static int fake_sysctlbyname(const char *name, void *old, size_t *oldlen, void *
 #define sysctlbyname fake_sysctlbyname
 #define mount fake_mount
 #define lstat fake_lstat
-#define stat(p, s) no_package(p, s)
+#define stat(p, s) fake_lstat(p, s)
 #define chmod fake_chmod
-#define mkdir(...) unexpected()
-#define chown(...) unexpected()
+#define mkdir(path, ...) fake_mobile(path)
+#define chown(path, ...) fake_mobile(path)
 #define copy_file(...) unexpected()
 #define open fake_open
 #define pread fake_pread
 #define close fake_close
-#define symlink(...) unexpected()
+#define symlink fake_link
 #define unlink fake_unlink
-#define graft_tree(...) unexpected()
-#define own_tree(...) unexpected()
+#define graft_tree(source, to, ...) fake_graft(source, to)
+#define own_tree(path, ...) (fake_mobile(path) == 0)
 #define fork(...) unexpected()
 #define execve(...) unexpected()
 #define wait4(...) unexpected()
@@ -199,6 +229,34 @@ int main(void) {
     assert(apfs_mounts == 0 && ramfs_mounts == 0 && failures == 1);
     assert(!skeleton_reads && !restores && !processes && !rc_runs);
 
+    /* Only a new temporary tree may receive legacy package files or ownership changes. */
+    assert(!package_mounts && !package_links && !grafts && !mobile_writes);
+    var_bytes = 104ULL << 30; var_apfs = 1;
+    package_source = "/private/preboot/jb";
+    int occupied[] = { S_IFDIR, S_IFREG, S_IFLNK, -1 };
+    for (unsigned i = 0; i < sizeof(occupied) / sizeof(occupied[0]); i++) {
+        prefix_type = occupied[i];
+        assert(mount_writable() && !package_mounts && !package_links && !grafts && !mobile_writes);
+    }
+    prefix_type = 0;
+    backing_type = S_IFLNK;
+    assert(mount_writable() && !package_mounts && !package_links && !grafts && !mobile_writes);
+    backing_type = S_IFDIR;
+    fail_mount = 1;
+    assert(mount_writable() && package_mounts == 1 && !package_links && !grafts && !mobile_writes);
+    fail_mount = 0; fail_link = 1;
+    assert(mount_writable() && package_mounts == 2 && package_links == 1 && !grafts && !mobile_writes);
+    fail_link = 0; fail_graft = 1;
+    assert(mount_writable() && grafts == 1 && !mobile_writes);
+    fail_graft = 0;
+    assert(mount_writable() && grafts == 2 && mobile_writes);
+    package_source = "/jb";
+    mobile_writes = 0;
+    assert(mount_writable() && grafts == 2 && !mobile_writes);
+    var_apfs = var_bytes = var_on_flash = 0;
+    kernel_bootargs = "";
+    assert(mount_writable() && grafts == 3 && mobile_writes);
+
     puts("PASS: init requires APFS on persistent darwin_var, halts with migration notice on non-APFS, "
          "and mounts ramfs only on memory-only runs");
     return 0;
@@ -206,7 +264,59 @@ int main(void) {
 '''
 
 
+def check_legacy_image_gate():
+    # Run only the build's job selection and predicate, never the copy commands.
+    build = (ROOT / 'userland/build.sh').read_text()
+    start = build.index('legacy_sileo_image() {')
+    predicate = build[start:build.index('\n}\n', start) + 3]
+    selection = build[build.index('rc_jobs_src='):build.index('cp "$rc_jobs_src" root/etc/rc.jobs')]
+    assert build.count('if legacy_sileo_image; then') == 2
+    with tempfile.TemporaryDirectory(prefix='init-image-gate-') as tmp:
+        work = Path(tmp) / 'userland'
+        jobs = work / 'jobs'
+        jobs.mkdir(parents=True)
+        (jobs / 'rc.jobs').touch()
+        (jobs / 'rc.jobs.sileo').touch()
+        script = predicate + selection + 'legacy_sileo_image\n'
+
+        def expect(job, enabled):
+            env = {} if job is None else {'RC_JOBS': job}
+            result = subprocess.run(['/bin/bash', '-eu', '-c', script], cwd=work, env=env)
+            assert result.returncode == (0 if enabled else 1), (job, result.returncode)
+
+        expect('jobs/rc.jobs.sileo', False)  # No local tree.
+        (Path(tmp) / 'jb/root/var/jb').mkdir(parents=True)
+        expect(None, False)
+        expect('rc.jobs.sileo', True)
+        (work / 'rc.jobs.sileo').touch()  # Same basename, different job.
+        expect('rc.jobs.sileo', False)
+        expect('jobs/rc.jobs.sileo', True)
+
+        # Exercise the real image reuse condition without constructing a system volume.
+        (work / 'obj/.deps').mkdir(parents=True)
+        for name in ('system.manifest', 'cache', 'system26.apfs'):
+            (work / name).touch()
+        start = build.index('plain_stamp=')
+        condition = build[start:build.index('rm -rf sysroot', start)]
+        finish = build[build.index('rm -f "$plain_stamp"'):build.rindex('rm -rf sysroot')]
+        script = (predicate + selection + 'V=26 IOS=. CACHE=. DSC=cache SYSTEM= CHECK=\n'
+                  'python3() { echo rebuilt; }\n' + condition + finish + 'fi\n')
+
+        def rebuild(job='jobs/rc.jobs'):
+            result = subprocess.run(['/bin/bash', '-eu', '-c', script], cwd=work,
+                                    env={'RC_JOBS': job}, check=True, text=True, capture_output=True)
+            return result.stdout.strip() == 'rebuilt'
+
+        assert rebuild() and not rebuild()  # Unknown previous image, then normal reuse.
+        (work / 'sysroot/jb').mkdir(parents=True)
+        assert rebuild('jobs/rc.jobs.sileo')
+        (work / 'sysroot/jb').rmdir()
+        assert rebuild() and not rebuild()
+    print('PASS: both image paths require the selected legacy job and its local tree')
+
+
 def main():
+    check_legacy_image_gate()
     mounts = (ROOT / 'userland/src/boot/init_mount.inc').read_text()
     init = (ROOT / 'userland/src/boot/init.c').read_text()
     def function(text, head):

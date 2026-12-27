@@ -114,6 +114,10 @@ case "$BB_LAND_MASK" in
 *) echo "build.sh: BB_LAND_MASK must be 0 (none), 1 (pkt only), 2 (PDP only) or 3 (both)" >&2; exit 1 ;;
 esac
 
+# Local files from legacy image tests must never change an ordinary build.
+legacy_sileo_image() {
+	[ -n "${rc_jobs_src:-}" ] && [ "$rc_jobs_src" -ef jobs/rc.jobs.sileo ] && [ -d ../jb/root/var/jb ]
+}
 SILEO_BIN="chmod cp mkdir mv rm"
 INJECT=${INJECT-"/annibale/lib/libannibale-sb26.dylib SpringBoard PosterBoard MercuryPosterExtension WidgetRenderer_Default SharingUIService Preferences lsd wifid
 /annibale/lib/libannibale-vt.dylib videocodecd mediaserverd cameracaptured Camera com.apple.WebKit.GPU video_decode_test video_player_test mediaplaybackd replayd"}
@@ -628,7 +632,7 @@ if [ -n "$FLASHBOOT" ] && [ -f "$CACHE/$DSC" ]; then
 		cp ../fw-audio/aw882xx_acf.bin flashboot/fw/
 	fi
 
-	if [ -d ../jb/root/var/jb ]; then
+	if legacy_sileo_image; then
 		cp -a ../jb/root/var/jb flashboot/jb
 		mkdir -p flashboot/jb-rw
 		mkdir -p flashboot/jb-bin
@@ -657,8 +661,10 @@ if [ -n "$FLASHBOOT" ] && [ -f "$CACHE/$DSC" ]; then
 fi
 
 # --- the system image -----------------------------------------------------------------------------
+plain_stamp=obj/.deps/system$V.plain
 if [ -f $IOS/system.manifest ] && [ -f $CACHE/$DSC ] &&
-	{ [ ! -f system$V.apfs ] || [ obj/stage0 -nt system$V.apfs ] || [ $IOS/system.manifest -nt system$V.apfs ] ||
+	{ legacy_sileo_image || [ ! -f "$plain_stamp" ] || [ system$V.apfs -nt "$plain_stamp" ] ||
+	  [ ! -f system$V.apfs ] || [ obj/stage0 -nt system$V.apfs ] || [ $IOS/system.manifest -nt system$V.apfs ] ||
 	  [ $IOS/.done-rootfs -nt system$V.apfs ] || [ $IOS/cryptex -nt system$V.apfs ] ||
 	  [ $IOS/cryptex-app -nt system$V.apfs ] || [ -n "$SYSTEM" ]; }; then
 	rm -rf sysroot
@@ -685,7 +691,7 @@ if [ -f $IOS/system.manifest ] && [ -f $CACHE/$DSC ] &&
 		cp ../fw-audio/aw882xx_acf.bin sysroot/fw/
 	fi
 
-	if [ -d ../jb/root/var/jb ]; then
+	if legacy_sileo_image; then
 		rm -rf sysroot/jb
 		cp -a ../jb/root/var/jb sysroot/jb
 		for app in sysroot/jb/Applications/*.app; do
@@ -749,7 +755,10 @@ if [ -f $IOS/system.manifest ] && [ -f $CACHE/$DSC ] &&
 		-print -delete | sed 's|^sysroot/|build.sh: left out of the system image: /|'
 	[ -z "$HIGHRATE" ] || python3 mkhighrate.py sysroot
 
-	python3 ../tools/apfs/mkapfs.py -z -o system$V.apfs System=sysroot,manifest=$IOS/system.manifest | tail -1
+	# Only a completed ordinary build can be reused after a job change.
+	rm -f "$plain_stamp"
+	(set -o pipefail; python3 ../tools/apfs/mkapfs.py -z -o system$V.apfs System=sysroot,manifest=$IOS/system.manifest | tail -1)
 	[ -z "$CHECK" ] || ../tools/apfs/check-image.sh system$V.apfs System=sysroot,manifest=$IOS/system.manifest
+	if [ ! -d sysroot/jb ]; then touch "$plain_stamp"; fi
 	rm -rf sysroot
 fi

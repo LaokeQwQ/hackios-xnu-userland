@@ -113,7 +113,7 @@ func appIdentity(app string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-func (in installation) register(parent, stage *os.Root) error {
+func (in installation) register(stage *os.Root) error {
 	p, err := in.sileoPath()
 	if err != nil {
 		return err
@@ -121,16 +121,16 @@ func (in installation) register(parent, stage *os.Root) error {
 	if p != "" {
 		return nil
 	}
-	ipa, err := parent.OpenFile(ipaName, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0600)
+	ipa, err := stage.OpenFile(ipaName, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
 		return err
 	}
-	defer parent.Remove(ipaName)
+	defer stage.Remove(ipaName)
 	writeErr := writeIPA(stage, ipa)
 	if err = errors.Join(writeErr, ipa.Close()); err != nil {
 		return err
 	}
-	if _, err = in.run(appInstaller, "install", "custom", filepath.Join(in.base, ipaName)); err != nil {
+	if _, err = in.run(appInstaller, "install", "custom", filepath.Join(in.staging(), ipaName)); err != nil {
 		var status *exec.ExitError
 		if !errors.As(err, &status) || (status.ExitCode() != 182 && status.ExitCode() != 184) {
 			return err
@@ -186,19 +186,50 @@ func (in installation) unregister(parent *os.Root, dir string) error {
 	return nil
 }
 
+// Directory names alone do not establish ownership, even after an interrupted install.
+func managedDirectory(parent *os.Root, dir string) (bool, error) {
+	st, err := parent.Lstat(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !st.IsDir() || st.Mode().Perm()&0022 != 0 || int(st.Sys().(*syscall.Stat_t).Uid) != os.Geteuid() {
+		return false, fs.ErrExist
+	}
+	name := dir + "/" + marker
+	m, err := parent.Lstat(name)
+	if err != nil || !m.Mode().IsRegular() || m.Size() != 2 || m.Mode().Perm()&0022 != 0 ||
+		int(m.Sys().(*syscall.Stat_t).Uid) != os.Geteuid() || m.Sys().(*syscall.Stat_t).Nlink != 1 {
+		return false, fs.ErrExist
+	}
+	version, err := parent.ReadFile(name)
+	if err != nil || string(version) != "1\n" {
+		return false, fs.ErrExist
+	}
+	return true, nil
+}
+
 func (in installation) cleanStage(parent *os.Root) error {
-	if target, e := os.Readlink(in.prefix); e == nil && target == in.staging() {
+	owned, err := managedDirectory(parent, stageDir)
+	if err != nil {
+		return err
+	}
+	target, err := os.Readlink(in.prefix)
+	if !errors.Is(err, fs.ErrNotExist) {
+		if err != nil || !owned || target != in.staging() {
+			return fs.ErrExist
+		}
 		if err := in.removeStagingLink(); err != nil {
 			return err
 		}
 	}
-	if err := parent.Remove(ipaName); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
+	if !owned {
+		return nil
 	}
-	if st, e := parent.Lstat(stageDir); e == nil && st.IsDir() {
-		if err := in.unregister(parent, stageDir); err != nil {
-			return err
-		}
+	if err := in.unregister(parent, stageDir); err != nil {
+		return err
 	}
 	return parent.RemoveAll(stageDir)
 }
@@ -206,14 +237,11 @@ func (in installation) cleanStage(parent *os.Root) error {
 // The live directory is never unpacked into. The next attempt discards only
 // the named staging tree, even if dpkg/status was written before a power loss.
 func (in installation) install(parent *os.Root, version string) (err error) {
-	if err = in.cleanStage(parent); err != nil {
-		return err
-	}
 	if _, err = parent.Lstat(storeDir); !errors.Is(err, fs.ErrNotExist) {
 		return fs.ErrExist
 	}
-	if _, err = os.Lstat(in.prefix); !errors.Is(err, fs.ErrNotExist) {
-		return fs.ErrExist
+	if err = in.cleanStage(parent); err != nil {
+		return err
 	}
 	bootstrap, deb, err := verifiedInputs(in.inbox, in.inboxUID)
 	if err != nil {
@@ -221,6 +249,10 @@ func (in installation) install(parent *os.Root, version string) (err error) {
 	}
 	if err = parent.Mkdir(stageDir, 0700); err != nil {
 		return err
+	}
+	if err = writeNew(parent, stageDir+"/"+marker, "1\n"); err != nil {
+		// Only an empty directory created above may be removed without a marker.
+		return errors.Join(err, parent.Remove(stageDir))
 	}
 	defer func() {
 		if err != nil {
@@ -242,11 +274,8 @@ func (in installation) install(parent *os.Root, version string) (err error) {
 	if err = in.prepareAccounts(stage); err != nil {
 		return fmt.Errorf("account database: %w", err)
 	}
-	if err = in.register(parent, stage); err != nil {
+	if err = in.register(stage); err != nil {
 		return fmt.Errorf("registration: %w", err)
-	}
-	if err = writeNew(stage, marker, "1\n"); err != nil {
-		return err
 	}
 	if err = parent.Chmod(stageDir, 0755); err != nil {
 		return err
@@ -287,6 +316,9 @@ func (in installation) execute(action string) error {
 		return err
 	}
 	if action == "remove" {
+		if _, err = managedDirectory(parent, storeDir); err != nil {
+			return err
+		}
 		if err = in.cleanStage(parent); err != nil {
 			return err
 		}

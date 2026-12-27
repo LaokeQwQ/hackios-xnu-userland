@@ -72,8 +72,29 @@ func TestInterruptedAndExisting(t *testing.T) {
 	if err := os.Symlink(cfg.staging(), cfg.prefix); err != nil {
 		t.Fatal(err)
 	}
+	if err := writeNew(root, ipaName, "unrelated"); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeNew(root, stageDir+"/preferences", "kept"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.install(root, "26.6.2"); !errors.Is(err, fs.ErrExist) {
+		t.Fatal("unowned stage accepted", err)
+	}
+	if b, e := root.ReadFile(stageDir + "/preferences"); e != nil || string(b) != "kept" {
+		t.Fatal("unowned stage changed")
+	}
+	if target, e := os.Readlink(cfg.prefix); e != nil || target != cfg.staging() {
+		t.Fatal("unowned staging link changed")
+	}
+	if err := writeNew(root, stageDir+"/"+marker, "1\n"); err != nil {
+		t.Fatal(err)
+	}
 	if err := cfg.install(root, "26.6.2"); err == nil {
 		t.Fatal("missing input accepted")
+	}
+	if b, e := root.ReadFile(ipaName); e != nil || string(b) != "unrelated" {
+		t.Fatal("unrelated package removed")
 	}
 	if _, err := root.Stat(stageDir); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatal("stage survived")

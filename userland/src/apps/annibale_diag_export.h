@@ -27,7 +27,7 @@ extern "C" {
 #define ANN_DIAG_CRASH_DIR_ROOT         "/private/var/root/Library/Logs/CrashReporter"
 
 #define ANN_DIAG_MAX_OUTPUT_BYTES       (128u * 1024u)
-#define ANN_DIAG_PANIC_TAIL_MAX         (12u * 1024u)
+#define ANN_DIAG_PANIC_TAIL_MAX         (12u * 1024u)  /* total panic input, including the header */
 #define ANN_DIAG_KMSGBUF_TAIL_MAX       (24u * 1024u)
 #define ANN_DIAG_CRASH_LIST_MAX         24u
 
@@ -74,7 +74,7 @@ size_t ann_diag_sanitize_text(const char *in, size_t in_len,
 bool ann_diag_export_path_allowed(const char *path);
 
 /*
- * Collect settings, curated sysctls, panic log tail, kernel message buffer tail, and recent
+ * Collect settings, curated sysctls, panic log head and tail, kernel message buffer tail, and recent
  * crash report filenames; sanitize every dynamic value; and atomically write to out_path.
  * Returns 0 on success or an errno code on failure.
  */

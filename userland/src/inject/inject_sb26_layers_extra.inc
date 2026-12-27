@@ -1,4 +1,113 @@
-/* Extra per-layer diagnostics for SDF and gradient layers, included by inject_sb26_layers.c. */
+/* Extra per-layer diagnostics included by inject_sb26_layers.c. */
+
+static int
+host_kind(id object, Class expected)
+{
+    for (Class cls = object_getClass(object); cls; cls = class_getSuperclass(cls)) {
+        if (cls == expected) return 1;
+    }
+    return 0;
+}
+
+/* An embedded host controller can sit between the scene view and the switcher. */
+static id
+switcher_ancestor(id view)
+{
+    Class controller = objc_getClass("UIViewController");
+    Class switcher = objc_getClass("CSPosterSwitcherViewController");
+    if (!controller || !switcher) return nil;
+    int in_controller = 0;
+    for (unsigned n = 0; view && n < LAYER_DEPTH; n++) {
+        view = checked_object(view, in_controller ? "parentViewController" : "nextResponder");
+        if (host_kind(view, switcher)) return view;
+        if (host_kind(view, controller)) in_controller = 1;
+    }
+    return nil;
+}
+
+/* Limit inspection to object ivars. KVC can invoke arbitrary getters or throw. */
+static int
+host_ivar_present(id view, const char *key, int collection)
+{
+    Ivar ivar = class_getInstanceVariable(object_getClass(view), key);
+    const char *type = ivar ? ivar_getTypeEncoding(ivar) : NULL;
+    if (!type || type[0] != '@') return -1;
+    id value = object_getIvar(view, ivar);
+    if (!collection || !value) return value != nil;
+    long long count = number_of(value, "count", "Q16@0:8");
+    return count < 0 ? -1 : count > 0;
+}
+
+static int
+ancestor_blocked(id layer, unsigned depth)
+{
+    while (depth--) {
+        layer = checked_object(layer, "superlayer");
+        if (!layer) return -1;
+        if (((BOOL (*)(id, SEL))objc_msgSend)(layer, sel_registerName("isHidden")) ||
+            ((float (*)(id, SEL))objc_msgSend)(layer, sel_registerName("opacity")) == 0) return 1;
+    }
+    return 0;
+}
+
+/* 23G90 FBSSettings.otherSettings can allocate on a mutable instance. Inspect
+ * only the map that already exists. Each render key precedes its context key. */
+static int
+portal_source(id settings, unsigned long long key)
+{
+    Ivar ivar = settings ? class_getInstanceVariable(object_getClass(settings), "_legacyOtherSettings") : NULL;
+    const char *type = ivar ? ivar_getTypeEncoding(ivar) : NULL;
+    if (!type || type[0] != '@') return -1;
+    id map = object_getIvar(settings, ivar);
+    if (!host_kind(map, objc_getClass("BSSettings"))) return -1;
+    SEL read = checked_getter(map, "objectForSetting:", "@24@0:8Q16");
+    if (!read) return -1;
+    for (unsigned i = 0; i < 2; i++) {
+        id value = ((id (*)(id, SEL, unsigned long long))objc_msgSend)(map, read, key + i);
+        if (!value) return 0;
+        if (!host_kind(value, objc_getClass("NSNumber"))) return -1;
+        SEL number = checked_getter(value, "unsignedLongLongValue", "Q16@0:8");
+        if (!number) return -1;
+        unsigned long long n = ((unsigned long long (*)(id, SEL))objc_msgSend)(value, number);
+        if (i ? (unsigned)n == 0 : n == 0) return 0;
+    }
+    return 1;
+}
+
+static void
+describe_host(id layer, id view, unsigned depth)
+{
+    SEL getter = checked_getter(view, "scene", "@16@0:8");
+    id scene = getter ? ((id (*)(id, SEL))objc_msgSend)(view, getter) : nil;
+    id switcher = scene ? switcher_ancestor(view) : nil;
+    id existing = checked_object(switcher, "_sceneIfExists");
+    int owner = existing ? existing == scene : -1;
+    id settings = checked_object(scene, "settings");
+    id layers = checked_object(checked_object(scene, "layerManager"), "layers");
+    long long content = number_of(scene, "contentState", "q16@0:8");
+    long long mode = number_of(checked_object(view, "_presentationContext"), "renderingMode", "Q16@0:8");
+    struct rect bounds = ((struct rect (*)(id, SEL))objc_msgSend)(layer, sel_registerName("bounds"));
+    BOOL hidden = ((BOOL (*)(id, SEL))objc_msgSend)(layer, sel_registerName("isHidden"));
+    float opacity = ((float (*)(id, SEL))objc_msgSend)(layer, sel_registerName("opacity"));
+    out("sb26 host depth=%u switcher=%d scene=%d valid=%d active=%d foreground=%d content=%lld layers=%lld"
+        " mode=%lld hosted=%d views=%d excluded=%d presentation=%d area=%d hidden=%d transparent=%d ancestorBlocked=%d\n",
+        depth, owner, getter ? (scene != nil) : -1,
+        checked_flag(scene, "isValid"), checked_flag(scene, "isActive"), checked_flag(settings, "isForeground"),
+        content >= 0 && content <= 2 ? content : -1, number_of(layers, "count", "Q16@0:8"),
+        mode == 0 || mode == 1 ? mode : -1, host_ivar_present(view, "_hostedLayers", 1),
+        host_ivar_present(view, "_hostViews", 1), host_ivar_present(view, "_hiddenLayers", 1),
+        host_ivar_present(view, "_presentationContext", 0), bounds.w > 0 && bounds.h > 0, hidden,
+        opacity == 0, ancestor_blocked(layer, depth));
+    if (owner == 1) {
+        out("sb26 switcher appeared=%d handled=%d committed=%d transferred=%d"
+            " overlaySource=%d contentSource=%d floatingSource=%d\n",
+            checked_flag(switcher, "hasEverAppeared"), checked_flag(switcher, "handledInitialTransition"),
+            checked_flag(switcher, "hasCommittedInContentReadyState"),
+            checked_flag(switcher, "hasTransferredInitialTouches"),
+            portal_source(settings, 0x63db), portal_source(settings, 0x63dd), portal_source(settings, 0x63df));
+    }
+    lines++;
+}
 
 /* An unavailable SDF value is printed as nan or -1. */
 static double
