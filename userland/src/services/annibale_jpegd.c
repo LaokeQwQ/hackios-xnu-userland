@@ -180,6 +180,11 @@ handle_decode_job(struct annibale_jpeg_job *job)
 	}
 
 	uint32_t ret = annibale_jpeg_decode_applejpeg(src_ptr, src_cap, &jdst);
+	if (ret == APPLEJPEG_IORET_SUCCESS) {
+		/* 23G90 CMPhoto selector 7 (0x1a737180c/0x1a737181c) reads decoded width/height from +0x14/+0x18. */
+		job->payload.base.width = jdst.width;
+		job->payload.base.height = jdst.height;
+	}
 
 	IOSurfaceUnlock(dst, 0, NULL);
 	IOSurfaceUnlock(src, kIOSurfaceLockReadOnly, NULL);

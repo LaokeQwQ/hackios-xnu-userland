@@ -254,12 +254,60 @@ test_source_hevc_attr_align(void)
 	assert(owned == NULL && !changed);
 }
 
+static void
+test_source_format_iris_dict_align(void)
+{
+	CFMutableDictionaryRef mut = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
+	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	CFDictionarySetValue(mut, CFSTR("IrisSupported"), kCFBooleanTrue);
+	CFDictionarySetValue(mut, CFSTR("CaptureStreamFormat"), CFSTR("Photo"));
+
+	CFMutableDictionaryRef owned = NULL;
+	bool changed = false;
+
+	/* With AppleJPEGDriver present (apple_jpeg=1), IrisSupported stays True untouched. */
+	CFDictionaryRef out = annibale_align_format_iris_dict(mut, true, true, &owned, &changed);
+	assert(out == mut && owned == NULL && !changed);
+	assert(CFDictionaryGetValue(mut, CFSTR("IrisSupported")) == kCFBooleanTrue);
+
+	/* Without AppleJPEGDriver (apple_jpeg=0), mutable dict is updated in-place. */
+	out = annibale_align_format_iris_dict(mut, true, false, &owned, &changed);
+	assert(out == mut && owned == NULL && changed);
+	assert(CFDictionaryGetValue(mut, CFSTR("IrisSupported")) == kCFBooleanFalse);
+	assert(CFEqual(CFDictionaryGetValue(mut, CFSTR("CaptureStreamFormat")), CFSTR("Photo")));
+
+	/* Idempotent once False. */
+	out = annibale_align_format_iris_dict(mut, true, false, &owned, &changed);
+	assert(out == mut && owned == NULL && !changed);
+	CFRelease(mut);
+
+	/* Immutable dict allocates an owned mutable copy when AppleJPEGDriver is absent. */
+	const void *keys[2] = { CFSTR("IrisSupported"), CFSTR("CaptureStreamFormat") };
+	const void *vals[2] = { kCFBooleanTrue, CFSTR("Photo") };
+	CFDictionaryRef imm = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 2,
+	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	out = annibale_align_format_iris_dict(imm, false, false, &owned, &changed);
+	assert(out != imm && owned != NULL && out == owned && changed);
+	assert(CFDictionaryGetValue(out, CFSTR("IrisSupported")) == kCFBooleanFalse);
+	assert(CFDictionaryGetValue(imm, CFSTR("IrisSupported")) == kCFBooleanTrue);
+	CFRelease(owned);
+	CFRelease(imm);
+
+	/* Fail-closed on NULL and non-dict inputs. */
+	assert(annibale_align_format_iris_dict(NULL, true, false, &owned, &changed) == NULL);
+	assert(owned == NULL && !changed);
+	CFTypeRef str = CFSTR("not-a-dict");
+	assert(annibale_align_format_iris_dict(str, false, false, &owned, &changed) == (CFDictionaryRef)str);
+	assert(owned == NULL && !changed);
+}
+
 int
 main(void)
 {
 	test_decode_23g90_avgestalt_opcodes();
 	test_avgestalt_align_dict();
 	test_source_hevc_attr_align();
+	test_source_format_iris_dict_align();
 	printf("test-camera-video-caps: PASS\n");
 	return 0;
 }

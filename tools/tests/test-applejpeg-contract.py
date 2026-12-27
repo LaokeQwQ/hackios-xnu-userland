@@ -401,7 +401,56 @@ int main(void)
 	psnr = calc_psnr_rgb(gref, dec, gw, gh);
 	printf("33x17 L008 sel3 q=6: %u bytes, ImageIO PSNR=%.2f dB\n", encoded, psnr);
 	assert(psnr > 42.0);
-	free(dec); free(gray); free(gref); free(out_buf);
+	free(dec); free(gray); free(gref);
+
+	/* 7. 1440x1080 '420f' Live Photo intermediate JPEG sel6 encode -> AppleJPEG decode roundtrip */
+	uint32_t lpw = 1440u, lph = 1080u;
+	size_t lpy_sz = (size_t)lpw * lph, lpuv_sz = (size_t)lpw * (lph / 2u);
+	uint8_t *lpy = calloc(lpy_sz, 1u);
+	uint8_t *lpuv = calloc(lpuv_sz, 1u);
+	uint8_t *lpref = calloc((size_t)lpw * lph, 4u);
+	make_nv12_pattern(lpw, lph, false, lpy, lpuv, lpref);
+	struct annibale_jpeg_src lpsrc = {
+		.pixel_format = ANN_JPEG_FMT_420F, .surface_w = lpw, .surface_h = lph,
+		.plane0 = lpy, .plane0_stride = lpw, .plane0_size = lpy_sz,
+		.plane1 = lpuv, .plane1_stride = lpw, .plane1_size = lpuv_sz,
+	};
+	struct applejpeg_encode_v2 lpv2;
+	memset(&lpv2, 0, sizeof(lpv2));
+	lpv2.base.src_surface_id = 30u; lpv2.base.src_alloc_size = (uint32_t)(lpy_sz + lpuv_sz);
+	lpv2.base.dst_surface_id = 31u; lpv2.base.dst_alloc_size = (uint32_t)out_cap;
+	lpv2.base.width = lpw; lpv2.base.height = lph;
+	lpv2.base.quality = 4u; lpv2.base.flags = APPLEJPEG_FLAG_CUSTOM_QTABLES; lpv2.base.version = 1u;
+	for (size_t i = 0; i < 64u; i++) {
+		lpv2.luma_qtable16[i] = k_cmphoto_q_luma[i];
+		lpv2.chroma_qtable16[i] = k_cmphoto_q_chroma[i];
+	}
+	assert(annibale_jpeg_encode_baseline(APPLEJPEG_SEL_ENCODE_V2,
+	    (const struct applejpeg_encode_ext *)(const void *)&lpv2, APPLEJPEG_V2_SIZE,
+	    &lpsrc, out_buf, out_cap, &encoded) == APPLEJPEG_IORET_SUCCESS);
+	uint8_t *dec_y = calloc(lpy_sz, 1u);
+	uint8_t *dec_uv = calloc(lpuv_sz, 1u);
+	struct annibale_jpeg_dec_dst lpdst = {
+		.pixel_format = ANN_JPEG_DFMT_420F, .width = lpw, .height = lph,
+		.plane0 = dec_y, .plane0_stride = lpw, .plane0_size = lpy_sz,
+		.plane1 = dec_uv, .plane1_stride = lpw, .plane1_size = lpuv_sz,
+	};
+	assert(annibale_jpeg_decode_applejpeg(out_buf, encoded, &lpdst) == APPLEJPEG_IORET_SUCCESS);
+	/* Compute Y-plane PSNR between source 1440x1080 420f and AppleJPEG-decoded 420f. */
+	double y_mse = 0.0;
+	for (size_t i = 0; i < lpy_sz; i++) {
+		double d = (double)lpy[i] - (double)dec_y[i];
+		y_mse += d * d;
+	}
+	y_mse /= (double)lpy_sz;
+	double y_psnr = y_mse <= 1e-9 ? 99.0 : 10.0 * log10(255.0 * 255.0 / y_mse);
+	printf("1440x1080 420f LivePhoto sel6->AppleJPEG dec: %u bytes, Y-PSNR=%.2f dB\n", encoded, y_psnr);
+	assert(y_psnr > 42.0);
+	/* Also confirm 420v video-range scaling path for BWPhotoDecompressor -> H264H7. */
+	lpdst.pixel_format = ANN_JPEG_DFMT_420V;
+	assert(annibale_jpeg_decode_applejpeg(out_buf, encoded, &lpdst) == APPLEJPEG_IORET_SUCCESS);
+	assert(dec_y[0] >= 16u && dec_y[0] <= 235u);
+	free(dec_y); free(dec_uv); free(lpy); free(lpuv); free(lpref); free(out_buf);
 
 	puts("PASS: 23G90 AppleJPEGDriver ABI and baseline JPEG encoder verified via ImageIO");
 	return 0;

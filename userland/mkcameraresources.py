@@ -18,8 +18,10 @@ frames only, and the capture graph or photo coordinator fails when the resources
   StudioLightingSupported, StudioAndContourPreviewRenderingSupported, StagePreviewRenderingSupported:
   Front Ultra Wide claims ANE monocular depth and Portrait Lighting without E5 segmentation networks,
   making BWVideoDepthConfiguration return nil and BWGraph raise on a nil BWVideoDepthNode.
-- ZeroShutterLagSupported, IrisSupported, IrisVideoStabilizationSupported: ZSL time-machine waits on
-  ISP motion metadata and Live Photo preroll waits on BWIrisStagingNode before firing the still shutter.
+- ZeroShutterLagSupported, IrisVideoStabilizationSupported, livePhotoVitalityScoringSupported:
+  ZSL time-machine waits on ISP motion metadata, Iris VIS requires Apple's ISP motion pipeline,
+  and vitality scoring adds motionAnalysisInferenceNode (MediaAnalysis VCPCaptureAnalysisSession).
+  IrisSupported stays enabled in V57 and is gated at runtime in cameracaptured on AppleJPEGDriver.
 - smartCameraSupported, LensSmudgeDetectionSupported, geometricDistortionCorrection,
   geometricDistortionCorrectionForSmartCropEnabled, IntelligentDistortionCorrectionSupported:
   SmartCamera, SmudgeNet, and PhotonicEngine IDC (0->15) load H18-only E5 bundles
@@ -60,7 +62,8 @@ ISP_FEATURES = (
     "BackgroundBlurSupported", "BackgroundReplacementSupported", "ReactionEffectsSupported",
     "StudioLightingSupported",
     "StudioAndContourPreviewRenderingSupported", "StagePreviewRenderingSupported",
-    "ZeroShutterLagSupported", "IrisSupported", "IrisVideoStabilizationSupported",
+    "ZeroShutterLagSupported", "IrisVideoStabilizationSupported",
+    "livePhotoVitalityScoringSupported",
     "smartCameraSupported", "LensSmudgeDetectionSupported",
     "geometricDistortionCorrection", "geometricDistortionCorrectionForSmartCropEnabled",
     "IntelligentDistortionCorrectionSupported",
