@@ -345,6 +345,7 @@ static const char *const k_diag_str_sysctls[] = {
 	"kern.annibale.sys_sleep",
 	"kern.annibale.llcc",
 	"kern.annibale.fb_island_rect",
+	"kern.annibale.usbc_state",
 	"kern.apfs_wstats",
 };
 

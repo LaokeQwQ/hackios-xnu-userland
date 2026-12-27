@@ -114,6 +114,12 @@ TARGETS = [
     {"name": "nfctool", "type": "exe", "sources": ["src/apps/nfctool.c"], "flags": ["-O1", "-Wall", "-Wextra", "-Werror"]},
     {"name": "fptool", "type": "exe", "sources": ["src/apps/fptool.c"], "flags": ["-O1", "-Wall", "-Wextra", "-Werror"]},
     {
+        "name": "exthidtool",
+        "type": "exe",
+        "sources": ["src/apps/exthidtool.c"],
+        "flags": ["-O1", "-Wall", "-Wextra", "-Werror", "-framework", "CoreFoundation"],
+    },
+    {
         "name": "annibale_remote",
         "type": "exe",
         "sources": ["src/apps/ir_app.m", "src/apps/ir_remote_vc.m"],
@@ -154,6 +160,7 @@ TARGETS = [
             "src/apps/control_app_diag_vc.m",
             "src/apps/control_app_system_vc.m",
             "src/apps/control_app_jb_vc.m",
+            "src/apps/control_app_usb_vc.m",
             "src/apps/control_app_main.m",
         ],
         "flags": ["-O1", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-framework", "UIKit", "-framework", "CoreGraphics", "-framework", "QuartzCore"],

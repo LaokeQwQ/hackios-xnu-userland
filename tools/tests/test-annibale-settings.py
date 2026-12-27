@@ -47,6 +47,7 @@ ISLAND_VC_M = APPS / "control_app_island_vc.m"
 DIAG_VC_M = APPS / "control_app_diag_vc.m"
 SYSTEM_VC_M = APPS / "control_app_system_vc.m"
 JB_VC_M = APPS / "control_app_jb_vc.m"
+USB_VC_M = APPS / "control_app_usb_vc.m"
 MAIN_M = APPS / "control_app_main.m"
 
 HOST_HARNESS_C = r'''
@@ -824,7 +825,7 @@ def verify_iphoneos_arm64e_compile(tmpdir: Path) -> None:
         clang + ["-fobjc-arc", "-framework", "UIKit", "-framework", "CoreGraphics",
                  "-framework", "QuartzCore",
                  str(CORE_C), str(CLIENT_M), str(FOD_VC_M), str(ISLAND_VC_M),
-                 str(DIAG_VC_M), str(SYSTEM_VC_M), str(JB_VC_M), str(MAIN_M),
+                 str(DIAG_VC_M), str(SYSTEM_VC_M), str(JB_VC_M), str(USB_VC_M), str(MAIN_M),
                  "-o", str(app_bin)],
         check=True,
     )

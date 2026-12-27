@@ -348,9 +348,11 @@ SearchValue(const struct ann_setting_desc *d, int32_t value)
 {
 	if ((d->flags & ANN_FLAG_CONFIRM) != 0 && val != d->default_val) {
 		NSString *title = [NSString stringWithFormat:@"确认启用「%@」？", [NSString stringWithUTF8String:d->title]];
-		NSString *body = (d->flags & ANN_FLAG_REBOOT) != 0
-		    ? @"此项为实验性内核选项，将写入安全白名单并在下次重启时生效。如出现异常，可随时使用「恢复全部出厂默认」清除。"
-		    : @"此项为实验性底层开关，可能改变待机或功耗行为。确认继续吗？";
+		NSString *body = (d->id == ANN_SET_ANNIBALE_USB)
+		    ? AnnibaleUsbEnableWarningMessage()
+		    : ((d->flags & ANN_FLAG_REBOOT) != 0
+		        ? @"此项为实验性内核选项，将写入安全白名单并在下次重启时生效。如出现异常，可随时使用「恢复全部出厂默认」清除。"
+		        : @"此项为实验性底层开关，可能改变待机或功耗行为。确认继续吗？");
 		UIAlertController *ac = [UIAlertController alertControllerWithTitle:title
 		    message:body preferredStyle:UIAlertControllerStyleAlert];
 		[ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:^(__unused UIAlertAction *a) {
@@ -900,7 +902,7 @@ SearchValue(const struct ann_setting_desc *d, int32_t value)
 	if ([self isSearching]) return (_filteredIDs.count > 0) ? (NSInteger)_filteredIDs.count : 1;
 	NSInteger ls = [self logicalSection:section];
 	if (ls == 0) return 5;
-	if (ls == 1) return 4;
+	if (ls == 1) return 5;
 	if (ls == 2) return 2;
 	if (ls == 3) return 2;
 	return 1;
@@ -1035,17 +1037,25 @@ SearchValue(const struct ann_setting_desc *d, int32_t value)
 		cfg.image = [UIImage systemImageNamed:@"switch.2"];
 		cfg.imageProperties.tintColor = UIColor.systemBlueColor;
 	} else if (ls == 1 && indexPath.row == 1) {
+		struct ann_usbc_state usbc = _telemetry.usbcState;
+		const char *badge = ann_usbc_mode_badge(&usbc, [client valueForID:ANN_SET_ANNIBALE_USB],
+		    ann_usbc_bootarg_enabled(_telemetry.activeBootargs.UTF8String));
+		cfg.text = @"USB 模式与连接";
+		cfg.secondaryText = [NSString stringWithUTF8String:badge];
+		cfg.image = [UIImage systemImageNamed:@"cable.connector"];
+		cfg.imageProperties.tintColor = UIColor.systemBlueColor;
+	} else if (ls == 1 && indexPath.row == 2) {
 		AnnibaleJBState *jb = client.jbState;
 		cfg.text = @"无根环境与插件管理";
 		cfg.secondaryText = jb.tweaksEffective ? @"插件已启用" : (jb.jbLinked ? @"已开启" : @"已关闭");
 		cfg.image = [UIImage systemImageNamed:@"puzzlepiece.extension.fill"];
 		cfg.imageProperties.tintColor = UIColor.systemPurpleColor;
-	} else if (ls == 1 && indexPath.row == 2) {
+	} else if (ls == 1 && indexPath.row == 3) {
 		cfg.text = @"应用崩溃报告";
 		cfg.secondaryText = @"脱敏预览";
 		cfg.image = [UIImage systemImageNamed:@"exclamationmark.bubble.fill"];
 		cfg.imageProperties.tintColor = UIColor.systemPinkColor;
-	} else if (ls == 1 && indexPath.row == 3) {
+	} else if (ls == 1 && indexPath.row == 4) {
 		cfg.text = @"导出脱敏诊断报告";
 		cfg.secondaryText = @"一键脱敏与分享";
 		cfg.image = [UIImage systemImageNamed:@"doc.text.magnifyingglass"];
@@ -1129,10 +1139,12 @@ SearchValue(const struct ann_setting_desc *d, int32_t value)
 	} else if (ls == 1 && indexPath.row == 0) {
 		[self openGroup:ANN_GROUP_GENERAL];
 	} else if (ls == 1 && indexPath.row == 1) {
-		[self.navigationController pushViewController:[[AnnibaleRootlessViewController alloc] init] animated:YES];
+		[self.navigationController pushViewController:[[AnnibaleUsbViewController alloc] init] animated:YES];
 	} else if (ls == 1 && indexPath.row == 2) {
-		[self.navigationController pushViewController:[[AnnibaleCrashListViewController alloc] init] animated:YES];
+		[self.navigationController pushViewController:[[AnnibaleRootlessViewController alloc] init] animated:YES];
 	} else if (ls == 1 && indexPath.row == 3) {
+		[self.navigationController pushViewController:[[AnnibaleCrashListViewController alloc] init] animated:YES];
+	} else if (ls == 1 && indexPath.row == 4) {
 		[self.navigationController pushViewController:[[AnnibaleDiagViewController alloc] init] animated:YES];
 	} else if (ls == 2 && indexPath.row == 0) {
 		[self openGroup:ANN_GROUP_DEVELOPER];

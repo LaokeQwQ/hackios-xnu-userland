@@ -598,8 +598,8 @@ static const struct ann_setting_desc kCatalog[ANN_SET_COUNT] = {
 		.max_val = 1,
 		.step = 1,
 		.target_name = "annibale_usb",
-		.title = "原生 USB 控制器骨架",
-		.subtitle = "仅用于本地已注入 S8 组件的测试内核（重启生效）",
+		.title = "持久化原生 USB 模式",
+		.subtitle = "闪存启动时以原生 USB 连接电脑，禁用 USB Fastboot（重启生效）",
 	},
 	[ANN_SET_PMIC_ADC5] = {
 		.id = ANN_SET_PMIC_ADC5,

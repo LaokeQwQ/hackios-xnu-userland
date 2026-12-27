@@ -27,6 +27,7 @@
 		_chargerStateText = @"";
 		_backlightCapText = @"";
 		_activeBootargs = @"";
+		_usbcStateText = @"";
 	}
 	return self;
 }
@@ -382,6 +383,10 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 	t.chargerStateText = read_sysctl_string("kern.annibale.charger_state");
 	t.backlightCapText = read_sysctl_string("kern.annibale.bl_nits_cap");
 	t.activeBootargs = read_sysctl_string("kern.bootargs");
+	t.usbcStateText = read_sysctl_string("kern.annibale.usbc_state");
+	struct ann_usbc_state usbcSt;
+	ann_usbc_parse_state(t.usbcStateText.UTF8String, &usbcSt);
+	t.usbcState = usbcSt;
 	return t;
 }
 

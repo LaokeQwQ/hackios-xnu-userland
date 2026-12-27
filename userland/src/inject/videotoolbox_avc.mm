@@ -367,7 +367,7 @@ OSStatus start(CFTypeRef object, void *session, CMVideoDimensions size, CFDictio
     }
 #ifndef ANNIBALE_OPENH264
     if (size.width < IRIS_MIN_DIM || size.height < IRIS_MIN_DIM ||
-        size.width * size.height > IRIS_AVC_MAX_PIXELS) {
+        (uint64_t)size.width * (uint64_t)size.height > IRIS_AVC_MAX_PIXELS) {
         avc_log_err("start", e->is_ftvc, size.width, size.height, 0, kVTParameterErr, 0, "iris-dims");
         return kVTParameterErr;
     }

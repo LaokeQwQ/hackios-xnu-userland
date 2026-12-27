@@ -8,6 +8,7 @@
 #import <UIKit/UIKit.h>
 
 #include "annibale_settings_core.h"
+#include "annibale_usbc_parse.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -30,6 +31,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy) NSString *chargerStateText;
 @property (nonatomic, copy) NSString *backlightCapText;
 @property (nonatomic, copy) NSString *activeBootargs;
+@property (nonatomic, copy) NSString *usbcStateText;
+@property (nonatomic, assign) struct ann_usbc_state usbcState;
 
 - (double)netPowerWatts;
 - (NSInteger)batteryHealthPercent;
@@ -166,7 +169,7 @@ typedef void (^AnnibaleJBDaemonListCompletion)(NSArray<AnnibaleJBDaemonEntry *> 
 
 @end
 
-/* View controllers implemented in control_app_{fod,island,diag,system,jb}_vc.m. */
+/* View controllers implemented in control_app_{fod,island,diag,system,jb,usb}_vc.m. */
 @interface AnnibaleFODViewController : UITableViewController
 @end
 
@@ -184,6 +187,11 @@ typedef void (^AnnibaleJBDaemonListCompletion)(NSArray<AnnibaleJBDaemonEntry *> 
 
 @interface AnnibaleRootlessViewController : UITableViewController
 @end
+
+@interface AnnibaleUsbViewController : UITableViewController
+@end
+
+extern NSString *AnnibaleUsbEnableWarningMessage(void);
 
 NS_ASSUME_NONNULL_END
 

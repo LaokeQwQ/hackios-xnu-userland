@@ -622,6 +622,32 @@ int main(void) {
         free(fftvc->storage);
         free(fftvc);
 
+        /* 10. 4:3 Live Photo companion video (1920x1440 and portrait 1440x1920) passes; 1920x1920/4K fail */
+        assert(annibale_register_avc(false) == noErr);
+        CFTypeRef lp = nullptr;
+        assert(g_reg_create(kCMVideoCodecType_H264, kCFAllocatorDefault, &lp) == noErr && lp != nullptr);
+        CMVideoDimensions lp_land = {1920, 1440};
+        CMVideoDimensions lp_port = {1440, 1920};
+        CMVideoDimensions too_tall = {1920, 1920};
+        CMVideoDimensions uhd = {3840, 2160};
+        assert(start(lp, &dummy_session, too_tall, nullptr) == kVTParameterErr);
+        assert(start(lp, &dummy_session, uhd, nullptr) == kVTParameterErr);
+        assert(start(lp, &dummy_session, lp_land, nullptr) == noErr);
+        assert(invalidate(lp) == noErr);
+        finalize(lp);
+        auto *flp = (FakeCMObject *)lp;
+        free(flp->storage);
+        free(flp);
+
+        CFTypeRef lpp = nullptr;
+        assert(g_reg_create(kCMVideoCodecType_H264, kCFAllocatorDefault, &lpp) == noErr && lpp != nullptr);
+        assert(start(lpp, &dummy_session, lp_port, nullptr) == noErr);
+        assert(invalidate(lpp) == noErr);
+        finalize(lpp);
+        auto *flpp = (FakeCMObject *)lpp;
+        free(flpp->storage);
+        free(flpp);
+
         CVPixelBufferRelease(pb_v);
         CVPixelBufferRelease(pb_f);
         CVPixelBufferRelease(pb_bgra);

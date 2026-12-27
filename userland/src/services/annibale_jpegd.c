@@ -2,9 +2,9 @@
  * annibale-jpegd: root userland worker daemon for /dev/annibale-jpeg
  * (Live Photo M10 / #121).
  *
- * When boot-arg apple_jpeg=0 (default), /dev/annibale-jpeg does not exist and
- * annibale-jpegd exits 0 immediately (zero background process, zero wakeups).
- * When apple_jpeg=1, blocks in ANNIBALE_JPEG_IOC_WAIT_JOB, maps IOSurfaces via
+ * When boot-arg apple_jpeg=0 (or boot_defaults=0), /dev/annibale-jpeg does not
+ * exist and annibale-jpegd exits 0 immediately (zero background process, zero wakeups).
+ * When apple_jpeg=1 (default on K90 via ANNIBALE_BOOT_DEFAULTS), blocks in ANNIBALE_JPEG_IOC_WAIT_JOB, maps IOSurfaces via
  * IOSurfaceLookup, executes baseline JPEG encode (annibale_jpeg_codec.inc) or
  * decode (shipped 23G90 AppleJPEG.framework), and completes each job via
  * ANNIBALE_JPEG_IOC_COMPLETE_JOB.
@@ -235,7 +235,7 @@ main(int argc, char **argv)
 	int fd = open(ANNIBALE_JPEG_DEVICE, O_RDWR);
 	if (fd < 0) {
 		if (errno == ENOENT) {
-			/* apple_jpeg=0 (default): exit cleanly so launchd keeps zero idle process. */
+			/* apple_jpeg=0 / boot_defaults=0: exit cleanly so launchd keeps zero idle process. */
 			return 0;
 		}
 		fprintf(stderr, "annibale-jpegd: open(%s) failed: %s\n",
