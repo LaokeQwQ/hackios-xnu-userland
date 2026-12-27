@@ -445,3 +445,65 @@ describe_gradient(id layer, unsigned depth)
         depth, sup ? class_getName(sup) : "-", ts ? ts : "-", sp.x, sp.y, ep.x, ep.y, nc, cb, nl, lb);
     lines++;
 }
+
+static id
+ivar_object(id object, const char *name)
+{
+    if (!object || !name) return nil;
+    Ivar ivar = class_getInstanceVariable(object_getClass(object), name);
+    const char *enc = ivar ? ivar_getTypeEncoding(ivar) : NULL;
+    if (!enc || enc[0] != '@') return nil;
+    return object_getIvar(object, ivar);
+}
+
+static void
+describe_presentation_view(id layer, id view, unsigned depth)
+{
+    if (!view) return;
+    const char *vname = name_of(view);
+    if (strcmp(vname, "_UIScenePresentationView") != 0 &&
+        strcmp(vname, "_UISceneWindowLayerPresentationView") != 0)
+        return;
+
+    double zpos = NAN, level = NAN;
+    SEL z_sel = checked_getter(layer, "zPosition", "d16@0:8");
+    if (z_sel) zpos = ((double (*)(id, SEL))objc_msgSend)(layer, z_sel);
+
+    /* _presenter is __weak on 23G90 _UIScenePresentationView; read it only via the ObjC getter. */
+    id presenter = checked_object(view, "presenter");
+    id scene = checked_object(view, "scene");
+    if (!scene && presenter) scene = checked_object(presenter, "scene");
+    if (!scene) scene = ivar_object(view, "_scene");
+    id pctx = checked_object(view, "presentationContext");
+    if (!pctx) pctx = ivar_object(view, "_currentPresentationContext");
+    id host_container = checked_object(view, "hostContainerView");
+    if (!host_container) host_container = ivar_object(view, "_hostContainerView");
+    id bg_view = checked_object(view, "backgroundView");
+    if (!bg_view) bg_view = ivar_object(view, "_backgroundView");
+
+    id pid = checked_object(presenter, "identifier");
+    id sid = checked_object(scene, "identifier");
+    id settings = checked_object(scene, "settings");
+    id proc = checked_object(scene, "clientProcess");
+    id layers = checked_object(checked_object(scene, "layerManager"), "layers");
+    SEL lvl_sel = checked_getter(settings, "level", "d16@0:8");
+    if (lvl_sel) level = ((double (*)(id, SEL))objc_msgSend)(settings, lvl_sel);
+
+    char pid_s[160], sid_s[256], proc_s[256], ctx_s[512];
+    out("sb26 layer %2u pres-view %s z=%.4g hostContainer=%d bgView=%s presenter=%s[%s]"
+        " pActive=%d pHosting=%d pInvalid=%d sceneID=%s valid=%d active=%d content=%lld"
+        " layers=%lld fg=%d level=%.4g proc=%s ctx=%s\n",
+        depth, vname, zpos, host_container != nil, bg_view ? name_of(bg_view) : "none",
+        presenter ? name_of(presenter) : "none",
+        pid ? text_of(pid, pid_s, sizeof(pid_s)) : "-",
+        checked_flag(presenter, "isActive"), checked_flag(presenter, "isHosting"),
+        checked_flag(presenter, "isInvalidated"),
+        sid ? text_of(sid, sid_s, sizeof(sid_s)) : "unavailable",
+        checked_flag(scene, "isValid"), checked_flag(scene, "isActive"),
+        number_of(scene, "contentState", "q16@0:8"),
+        number_of(layers, "count", "Q16@0:8"),
+        checked_flag(settings, "isForeground"), level,
+        proc ? text_of(proc, proc_s, sizeof(proc_s)) : "-",
+        pctx ? text_of(pctx, ctx_s, sizeof(ctx_s)) : "nil");
+    lines++;
+}

@@ -166,6 +166,61 @@ static char *capture(id view, BOOL sdf)
     return text;
 }
 
+static char *capture_pres(id layer, id view)
+{
+    FILE *output = tmpfile();
+    int saved = dup(STDERR_FILENO);
+    if (!output || saved < 0 || dup2(fileno(output), STDERR_FILENO) < 0) abort();
+    lines = 0;
+    describe_presentation_view(layer, view, 2);
+    fflush(stderr);
+    if (dup2(saved, STDERR_FILENO) < 0) abort();
+    close(saved);
+    long size = ftell(output);
+    rewind(output);
+    char *text = calloc((size_t)size + 1, 1);
+    if (!text || fread(text, 1, (size_t)size, output) != (size_t)size) abort();
+    fclose(output);
+    return text;
+}
+
+@interface PresTestLayer : NSObject
+@property double zPosition;
+@end
+@implementation PresTestLayer @end
+
+@interface PresTestPresenter : NSObject
+@property (retain) id identifier;
+@property BOOL activeFlag, hostingFlag, invalidFlag;
+@end
+@implementation PresTestPresenter
+- (BOOL)isActive { return self.activeFlag; }
+- (BOOL)isHosting { return self.hostingFlag; }
+- (BOOL)isInvalidated { return self.invalidFlag; }
+@end
+
+@interface PresTestSettings : NSObject
+@property BOOL fgFlag;
+@property double level;
+@end
+@implementation PresTestSettings
+- (BOOL)isForeground { return self.fgFlag; }
+@end
+
+@interface _UIScenePresentationView : NSObject {
+@public
+    id _presenter;
+    id _scene;
+    id _currentPresentationContext;
+    id _hostContainerView;
+    id _backgroundView;
+    BOOL _invalidated;
+}
+@end
+@implementation _UIScenePresentationView
+- (id)presenter { return _presenter; }
+@end
+
 @interface UIViewController : NSObject
 @property (assign) id parentViewController;
 @end
@@ -524,6 +579,62 @@ int main(int argc, const char **argv)
             run_poster(scenario);
             return failures ? 1 : 0;
         }
+        if (!strcmp(scenario, "pres-view")) {
+            Class pscene = new_class("PresTestScene", [NSObject class]);
+            add(pscene, "isValid", (IMP)flag_value, "B16@0:8");
+            add(pscene, "isActive", (IMP)flag_value, "B16@0:8");
+            add(pscene, "contentState", (IMP)signed_value, "q16@0:8");
+            add(pscene, "identifier", (IMP)object_value, "@16@0:8");
+            add(pscene, "clientProcess", (IMP)object_value, "@16@0:8");
+            add(pscene, "settings", (IMP)object_value, "@16@0:8");
+            add(pscene, "layerManager", (IMP)object_value, "@16@0:8");
+            add(pscene, "layers", (IMP)object_value, "@16@0:8");
+            Class players = new_class("PresTestLayers", [NSObject class]);
+            add(players, "count", (IMP)count_value, "Q16@0:8");
+
+            PresTestSettings *ps = [[PresTestSettings alloc] init];
+            ps.fgFlag = YES;
+            ps.level = 1050.5;
+            settings_value = ps;
+            process_value = @"com.apple.PosterBoard";
+            identifier_value = @"sceneID:pres-test";
+            layers_value = instance(players);
+            scene_value = instance(pscene);
+
+            PresTestPresenter *pr = [[PresTestPresenter alloc] init];
+            pr.identifier = @"root-binder";
+            pr.activeFlag = YES;
+            pr.hostingFlag = YES;
+            pr.invalidFlag = NO;
+
+            _UIScenePresentationView *pv = [[_UIScenePresentationView alloc] init];
+            pv->_presenter = pr;
+            pv->_scene = scene_value;
+            pv->_currentPresentationContext = @"BGColorWhileHosting=black";
+            pv->_hostContainerView = nil;
+            pv->_backgroundView = nil;
+            pv->_invalidated = YES;
+
+            PresTestLayer *pl = [[PresTestLayer alloc] init];
+            pl.zPosition = 12.5;
+
+            char *text = capture_pres(pl, pv);
+            expect("pres-view emits one line", lines == 1);
+            expect("pres-view prints zPosition and empty hostContainer",
+                strstr(text, "pres-view _UIScenePresentationView z=12.5 hostContainer=0 bgView=none") != NULL);
+            expect("pres-view prints presenter state",
+                strstr(text, "presenter=PresTestPresenter[root-binder] pActive=1 pHosting=1 pInvalid=0") != NULL);
+            expect("pres-view prints scene id, level, proc, ctx",
+                strstr(text, "sceneID=sceneID:pres-test valid=1 active=0 content=2 layers=3 fg=1 level=1050") != NULL &&
+                strstr(text, "proc=com.apple.PosterBoard ctx=BGColorWhileHosting=black") != NULL);
+            expect("ivar_object ignores non-object BOOL ivar", ivar_object(pv, "_invalidated") == nil);
+            free(text);
+
+            char *non_pv = capture_pres(pl, pr);
+            expect("non presentation view emits nothing", !non_pv[0] && lines == 0);
+            free(non_pv);
+            return failures ? 1 : 0;
+        }
         BOOL query = !strncmp(scenario, "query-", 6);
         BOOL missing = !strcmp(scenario, "missing-scalars");
         BOOL wrong = !strcmp(scenario, "wrong-scalars") || !strcmp(scenario, "query-unknown");
@@ -657,7 +768,8 @@ class SceneDiagnostics(unittest.TestCase):
                          "query-remote-cover-top", "query-remote-cover-behind", "query-remote-cover-alpha",
                          "query-remote-cover-lower", "query-remote-cover-inset",
                          "poster-window", "poster-covered", "poster-partial", "poster-other", "poster-missing", "poster-full", "poster-all",
-                         "query-missing", "query-blank", "query-read-error", "query-remote", "query-cap", "query-other"):
+                         "query-missing", "query-blank", "query-read-error", "query-remote", "query-cap", "query-other",
+                         "pres-view"):
             with self.subTest(scenario=scenario):
                 result = subprocess.run([str(self.binary), scenario], capture_output=True, text=True, timeout=10)
                 print(f"{scenario}:\n{result.stdout}", end="")

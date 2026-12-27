@@ -555,6 +555,7 @@ walk(id layer, unsigned depth, const char *filter, int below, int below_limit, i
         describe_image(send(layer, "contents"), depth);
         lines++;
         describe_scene(send(layer, "delegate"), depth);
+        if (lines < max_lines) describe_presentation_view(layer, send(layer, "delegate"), depth);
         if ((full || (filter && strcmp(filter, "SDF") == 0)) && lines < max_lines)
             describe_sdf(layer, depth);
         if (full && lines < max_lines) describe_gradient(layer, depth);
