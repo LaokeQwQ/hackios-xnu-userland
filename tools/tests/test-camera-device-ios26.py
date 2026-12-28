@@ -1173,6 +1173,18 @@ class CameraDeviceIOS26Test(unittest.TestCase):
             )
             subprocess.run([str(bin_path)], check=True)
 
+    def test_phone_diagnostic_compiles(self):
+        # camera_test.c includes the native capture helpers without the
+        # CoreMedia graph. Compiling only camera_device.c misses API drift
+        # and accidental dependencies on declarations in the service.
+        diagnostic = SERVICES_DIR.parent / "tests/camera_test.c"
+        subprocess.run(
+            ["xcrun", "--sdk", "iphoneos", "clang", "-arch", "arm64e",
+             "-miphoneos-version-min=26.0", "-fblocks", "-fsyntax-only",
+             f"-I{SERVICES_DIR}", str(diagnostic)],
+            check=True,
+        )
+
     def test_four_stage_and_native_contract(self):
         self.run_harness(HARNESS, ("CoreFoundation", "CoreMedia", "CoreVideo", "IOSurface"))
 

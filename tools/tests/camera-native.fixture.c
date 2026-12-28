@@ -12,7 +12,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "annibale_camera.h"
-#include "camera-state.inc"
+#include "camera_stream_state.h"
 
 enum { SOURCE = 11, SENSOR = 12, WIDTH = 16, HEIGHT = 4, STRIDE = 20 };
 static _Atomic int state;
@@ -155,6 +155,17 @@ static void check(unsigned sensor) {
     held = true;
     assert(camera_native_frame(SENSOR, &found, raw, sizeof(raw), &capture) == -1 && errno == EIO);
     assert(captures == 4 && reads == 7);
+    mock_close(SENSOR);
+
+    /* No sensor ownership for a cancelled service. The standalone
+     * diagnostic has no worker and must not consult that state. */
+    reset(sensor);
+    state = CAM_STREAM_FAULTED;
+    assert(camera_native_open(sensor, &found, &state) == -1 && errno == ECANCELED);
+    assert(!opens && !installs && !closes);
+    busy = 1;
+    assert(camera_native_open(sensor, &found, NULL) == SENSOR);
+    assert(opens == 2 && delays == 1 && installs == 1);
     mock_close(SENSOR);
 
     reset(sensor);

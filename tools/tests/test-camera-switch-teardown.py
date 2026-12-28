@@ -26,9 +26,7 @@ STUBS = r'''
 #define OUTPUTS 1
 #define ERR_NOT_AVAILABLE (-1)
 #define ERR_UNSUPPORTED (-2)
-#define CAM_STREAM_ACTIVE 1
-#define CAM_STREAM_STOPPED 2
-#define CAM_STREAM_FAULTED 3
+#include "camera_stream_state.h"
 #define CFRelease(p) free(p)
 #define dispatch_release(p) free(p)
 #define STILL_POOL_SLOTS 1

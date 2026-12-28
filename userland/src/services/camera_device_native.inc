@@ -1,4 +1,5 @@
-/* Native profile installation and completed RAW10 frame reads. Included by camera_device.c. */
+/* Native profile installation and completed RAW10 frame reads for the service and diagnostic. */
+#include "camera_stream_state.h"
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 

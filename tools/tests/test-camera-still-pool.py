@@ -28,8 +28,7 @@ HARNESS = r"""
 
 #define OUTPUTS 1
 #define STILL_POOL_SLOTS 3
-#define CAM_STREAM_ACTIVE 1
-#define CAM_STREAM_STOPPED 2
+#include "camera_stream_state.h"
 static inline void say(const char *fmt, ...) { (void)fmt; }
 
 typedef void (^pixel_buffer_handler)(CVPixelBufferRef, CMTime);

@@ -340,11 +340,6 @@ static const struct camera {
 	{ 2, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", 77.3, 0.702 },
 };
 
-enum camera_stream_state {
-	CAM_STREAM_STOPPED = 0,
-	CAM_STREAM_ACTIVE  = 2,
-	CAM_STREAM_FAULTED = 3,
-};
 #include "camera_device_native.inc"
 
 /* how a focus search goes, as CMCapture asks (AFSearchPositions, AFEarlyOutParams, AFPeakPredictionEnabled) */

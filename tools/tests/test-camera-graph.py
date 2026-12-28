@@ -54,14 +54,12 @@ def main():
             "#define _IOR(group, nr, type) (nr)\n#define _IOWR(group, nr, type) (nr)\n",
             encoding="utf-8",
         )
-        state = section(camera, "enum camera_stream_state {", "};\n") + "};\n"
-        (tmp / "camera-state.inc").write_text(state, encoding="utf-8")
         run("camera-native", tmp)
 
         types = (
             section(camera, "#define HELD", "#define PICTURE_OUTPUTS")
-            + section(camera, "static const struct camera {", "enum camera_stream_state {")
-            + state
+            + section(camera, "static const struct camera {", '#include "camera_device_native.inc"')
+            + '#include "camera_stream_state.h"\n'
             + section(camera, "#define AF_POSITIONS", "static struct stream *\nstream_of")
             + section(worker, "enum { AF_WATCH", "static void\naf_go(")
             + section(worker, "struct flash_meter {", "static bool\nflash_wait_for_exposure")

@@ -83,7 +83,7 @@ native(uint32_t sensor, const char *output)
 {
 	struct annibale_camera_profile profile;
 	struct annibale_camera_capture capture;
-	int device = camera_native_open(sensor, &profile);
+	int device = camera_native_open(sensor, &profile, NULL);
 	int result = 1;
 
 	if (device < 0) {
@@ -173,7 +173,7 @@ stream(uint32_t sensor, int count, char **groups)
 {
 	struct annibale_camera_profile profile;
 	struct annibale_camera_capture capture;
-	int device = camera_native_open(sensor, &profile);
+	int device = camera_native_open(sensor, &profile, NULL);
 	int result = 0;
 
 	if (device < 0) {
@@ -312,7 +312,7 @@ scan(const char *sensor_text, const char *output, const char *mode, int count, c
 		free(specs);
 		return 1;
 	}
-	int device = camera_native_open(sensor, &profile);
+	int device = camera_native_open(sensor, &profile, NULL);
 
 	if (device < 0) {
 		perror("camera_test: scan open");
@@ -761,7 +761,7 @@ focus_sweep(int step, int frames)
 	struct annibale_camera_capture capture;
 	struct isp isp;
 	struct isp_stats s;
-	int device = camera_native_open(1u, &profile), result = 1;
+	int device = camera_native_open(1u, &profile, NULL), result = 1;
 
 	if (device < 0) {
 		perror("camera_test: focus open");
