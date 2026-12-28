@@ -49,6 +49,8 @@ resolve_color_attachments(struct pipe_context *pipe, const struct rwa_draw *draw
 
       if (!into || !draw->color[i])
          continue;
+      if (!texture_require_backing(into, "resolve destination", why, why_size))
+         return -1;
       struct pipe_resource *from = draw->color[i]->res;
       /* CoreAnimation names a resolve texture on passes whose attachment is NOT
        * multisampled -- measured: 354 times in one 420 s run, all of them with
@@ -121,7 +123,46 @@ resolve_color_attachments(struct pipe_context *pipe, const struct rwa_draw *draw
    return 0;
 }
 
-/* Render-pass clears run without a pipeline or shader bindings. */
+/* Render-pass clears */
+
+/* Only fold a full-level initialization. A flipped output reads the backing before
+ * rendering, and a resolve may read pixels outside the first draw. An unused MRT
+ * stays pending so that merely binding it does not allocate space in GMEM. */
+static unsigned
+prepare_memoryless_color(const struct rwa_draw *draw, unsigned i, unsigned w, unsigned h,
+                         unsigned write_masks, unsigned fbfetch_targets)
+{
+   struct rwa_texture *t = draw->color[i];
+   const unsigned bit = 1u << i;
+   if (!t->pending_zero)
+      return 0;
+   bool blit = (draw->output_yinvert_mask & bit) || (draw->resolve && draw->resolve[i]);
+   bool clear = rwa_explicit_clear_mask(draw->discard, draw->clear_color != NULL) & bit;
+   if (!blit && !clear && !(write_masks & (0xfu << (4 * i))) && !(fbfetch_targets & bit))
+      return 0;
+   if (blit || t->shape.width != w || t->shape.height != h) {
+      texture_finish_zero(t);
+      return 0;
+   }
+   if (clear)
+      return 0;
+   if (draw->discard & bit)
+      return bit;
+   texture_finish_zero(t);
+   return 0;
+}
+
+/* Bind or pipeline validation can still fail after attachment setup. Consume the
+ * pending clear only once Gallium has received the full attachment clear. */
+static void
+memoryless_pass_cleared(struct rwa_texture *t)
+{
+   if (t->pending_zero) {
+      t->pending_zero = false;
+      memoryless_trace(t, ML_PASS);
+   }
+}
+
 static void
 clear_bound_attachments(struct pipe_context *pipe, const struct rwa_draw *draw)
 {
@@ -144,6 +185,7 @@ clear_bound_attachments(struct pipe_context *pipe, const struct rwa_draw *draw)
       }
       pipe->clear(pipe, PIPE_CLEAR_COLOR0 << item->attachment, item->write_mask, 0xff, NULL, &clear,
                   0.0, 0);
+      memoryless_pass_cleared(target);
    }
 
    unsigned depth_stencil_mask = 0;
@@ -158,8 +200,7 @@ clear_bound_attachments(struct pipe_context *pipe, const struct rwa_draw *draw)
                   draw->clear_stencil ? *draw->clear_stencil & 0xff : 0);
 }
 
-/* Zero-fill MTLLoadActionDontCare color attachments that a fragment shader reads in place via
- * framebuffer fetch ([[color(n)]]), keeping unread DontCare attachments unallocated in GMEM. */
+/* First-use memoryless initialization and framebuffer fetch share one zero clear. */
 static void
 clear_fbfetch_dontcare_attachments(struct pipe_context *pipe, const struct rwa_draw *draw,
                                    unsigned mask)
@@ -179,6 +220,7 @@ clear_fbfetch_dontcare_attachments(struct pipe_context *pipe, const struct rwa_d
          clear.ui[3] = 1;
       }
       pipe->clear(pipe, PIPE_CLEAR_COLOR0 << i, 0xfu << (i * 4), 0xff, NULL, &clear, 0.0, 0);
+      memoryless_pass_cleared(target);
    }
 }
 
@@ -246,8 +288,7 @@ rwa_render_clear(struct rwa_device *device, const struct rwa_draw *draw, char *w
       say(why, why_size, "invalid clear pass");
       return -1;
    }
-   unsigned mask = draw->clear_color ? (draw->discard >> 8) & 0xffu : 0;
-   if (draw->clear_color && !mask) mask = 1;
+   unsigned mask = rwa_explicit_clear_mask(draw->discard, draw->clear_color != NULL);
    for (unsigned i = 0; i < draw->color_count; i++) {
       if ((mask & (1u << i)) && !draw->color[i]) {
          say(why, why_size, "clear attachment is missing");
@@ -268,7 +309,7 @@ rwa_render_clear(struct rwa_device *device, const struct rwa_draw *draw, char *w
          say(why, why_size, "clear attachment belongs to another device");
          return -1;
       }
-      if (!texture_require_backing(t, "clear attachment", why, why_size)) return -1;
+      if (!texture_check_backing(t, "clear attachment", why, why_size)) return -1;
       unsigned samples = t->res->nr_samples ? t->res->nr_samples : 1;
       if (!attachment_shape_fits(t, samples, "clear attachment", why, why_size)) return -1;
       unsigned bind = i == draw->color_count ? PIPE_BIND_DEPTH_STENCIL : PIPE_BIND_RENDER_TARGET;
@@ -287,6 +328,8 @@ rwa_render_clear(struct rwa_device *device, const struct rwa_draw *draw, char *w
    for (unsigned i = 0; i < draw->color_count; i++) {
       if (draw->color[i] && buffer_texture_sync_aliases(draw->color[i], why, why_size) != 0)
          return -1;
+      if (draw->color[i] && draw->color[i]->pending_zero)
+         prepare_memoryless_color(draw, i, fb.width, fb.height, 0, 0);
    }
    for (unsigned i = 0; i <= draw->color_count; i++) {
       struct rwa_texture *t = i == draw->color_count ? draw->depth : draw->color[i];

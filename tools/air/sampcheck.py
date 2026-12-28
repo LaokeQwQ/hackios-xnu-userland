@@ -424,7 +424,7 @@ def compare_cases(decl):
     AND IN BOTH COORDINATE CONVENTIONS. Every word of the corpus is coord::pixel,
     and Vulkan forbids combining unnormalizedCoordinates with a comparison at all
     -- a restriction that usually means the hardware cannot -- so a run in which
-    only the pixel-coordinate cases fail would say that and nothing else. Six
+    only the pixel-coordinate cases fail would say that and nothing else. Eight
     cases carry a word with coord::normalized instead, built from the same corpus
     word with that one bit cleared.
 
@@ -444,7 +444,7 @@ def compare_cases(decl):
             word = compare_word(func, pixel_coord)
             if not pixel_coord and name not in ("less", "greater_equal",
                                                 "always", "never"):
-                continue          # six cases, not sixteen: see the note above
+                continue
             spots = ([(1, 1, d11, r) for r in (d11 - step, d11, d11 + step)] +
                      [(3, 0, d30, d11 - step)]) if pixel_coord else \
                     [(1, 1, d11, r) for r in (d11 - step, d11 + step)]
@@ -522,15 +522,10 @@ def cases(decl):
     return out + compare_cases(COMPARE_DECL)
 
 
-def run(source, workdir, i):
-    ll = os.path.join(workdir, "s%02d.ll" % i)
-    with open(ll, "w") as f:
-        f.write(source)
-    bc = os.path.join(workdir, "s%02d.bc" % i)
-    q = subprocess.run(["llvm-as", "-o", bc, ll], capture_output=True)
-    if q.returncode:
-        return None, "llvm-as: " + q.stderr.decode(errors="replace").strip().splitlines()[0]
+def run(bc):
     out = subprocess.run([AIR_RUN, bc], capture_output=True, text=True)
+    if out.returncode not in (0, 1):
+        return None, "air_run exited with status %d" % out.returncode
     if out.returncode:
         # The REFUSAL, not just the last line: air_run prints its progress on
         # stdout and says why it stopped on stderr, so the useful sentence is
@@ -542,7 +537,7 @@ def run(source, workdir, i):
                                          "compare_func::"))]
         mine = [l for l in lines if l.startswith("air_run:")]
         last = named or mine or lines
-        return None, (last[-1].strip()[:200] if last else "air_run failed")
+        return None, (last[-1].strip()[-260:] if last else "air_run failed")
     vals, taking = [], False
     screen = None
     for line in out.stdout.splitlines():
@@ -559,41 +554,65 @@ def run(source, workdir, i):
     return (vals, screen) if vals else (None, "air_run printed no pixel")
 
 
-def run_through_metal(source, workdir, i):
-    """The same module through the rwa_* contract, which is what a draw uses.
+# Pixel centres lie at (x+0.5,y+0.5). Subtract 2.5 to seed air_run's exact depth ramp.
+DEPTH_SEED = """
+target triple = "air64-apple-ios16.5.0"
+define <{ float }> @seed(<4 x float> %p) {
+  %x = extractelement <4 x float> %p, i32 0
+  %y = extractelement <4 x float> %p, i32 1
+  %row = fmul float %y, 4.0
+  %sum = fadd float %row, %x
+  %index = fsub float %sum, 2.5
+  %z = fmul float %index, 0.0625
+  %out = insertvalue <{ float }> undef, float %z, 0
+  ret <{ float }> %out
+}
+!air.version = !{!0}
+!air.language_version = !{!1}
+!air.fragment = !{!2}
+!0 = !{i32 2, i32 5, i32 0}
+!1 = !{!"Metal", i32 3, i32 0, i32 0}
+!2 = !{ptr @seed, !3, !5}
+!3 = !{!4}
+!4 = !{!"air.depth", !"air.depth_qualifier", !"air.any", !"air.arg_type_name", !"float", !"air.arg_name", !"z"}
+!5 = !{!6}
+!6 = !{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"pos"}
+"""
 
-    One RGBA32Float attachment and one RGBA32Float 2D texture with air_run's own
-    texel pattern in it (air_metal_test writes the same (100+x, 200+y, 300+x+y+z,
-    400)), so the expectation is the same number and the only thing that changed
-    between the two runs is which library built the sampler.
-    """
-    ll = os.path.join(workdir, "m%02d.ll" % i)
-    with open(ll, "w") as f:
-        f.write(source)
-    bc = os.path.join(workdir, "m%02d.bc" % i)
-    q = subprocess.run(["llvm-as", "-o", bc, ll], capture_output=True)
-    if q.returncode:
-        return None, "llvm-as: " + q.stderr.decode(errors="replace").strip().splitlines()[0]
-    out = subprocess.run([AIR_METAL_TEST, "--draw", bc, "sampcmp", "125", "125"],
+
+def check_metal(bc, seed, expected):
+    """Check each depth result. Colour bindings only promise a completed draw and readback."""
+    depth = seed is not None
+    out = subprocess.run([AIR_METAL_TEST, "--draw", bc, "sampcmp", "125", "252" if depth else "125"],
+                         env=dict(os.environ, RWA_TEST_DEPTH_SEED=seed) if depth else None,
                          capture_output=True, text=True)
-    text = out.stdout + out.stderr
-    vals, taking = [], False
-    for line in text.splitlines():
-        if "the pixel at (0, 0)" in line:
-            taking = True
+    lines = out.stdout.splitlines()
+    texture = ("texture 0 is 4x4 Depth32Float, verified" if depth else
+               "texture 0 is 4x4x1 of pixel format 125,")
+    if not any(texture in line for line in lines):
+        return "texture setup failed: " + (out.stderr or out.stdout)[-220:]
+    if expected is None:
+        if out.returncode == 1 and any("rwa_render_draw:" in line and "compare_func::none" in line
+                                        for line in lines):
+            return None
+        return "missing compare_func::none rejection"
+    if out.returncode or not any(line.startswith("air_metal_test: drew a ") for line in lines):
+        return "draw failed: " + (out.stderr or out.stdout)[-220:]
+    coords = [(x, y) for y in range(TEX) for x in range(TEX)] if depth else [(0, 0), (TEX - 1, TEX - 1)]
+    seen = []
+    for i, line in enumerate(lines):
+        m = re.fullmatch(r"air_metal_test: the pixel at \((\d+), (\d+)\) of attachment 0 came back as:", line)
+        if not m:
             continue
-        if taking:
-            if not line.startswith("  "):
-                break
-            try:
-                vals.append(float(line.strip()))
-            except ValueError:
-                break
-    if vals:
-        return vals, None
-    why = next((l.strip() for l in reversed(text.splitlines()) if l.strip()),
-               "air_metal_test printed nothing")
-    return None, why[:160]
+        xy = tuple(map(int, m.groups()))
+        try:
+            pixel = [float(v) for v in lines[i+1:i+5]]
+        except ValueError:
+            return "invalid pixel at %s" % (xy,)
+        if len(pixel) != 4 or (depth and pixel != expected):
+            return "pixel %s returned %s" % (xy, pixel)
+        seen.append(xy)
+    return None if seen == coords else "missing or duplicate pixel readback: %s" % seen
 
 
 def emit(decl, outdir):
@@ -693,7 +712,7 @@ def emit(decl, outdir):
 # lookup on a non-depth texture is undefined in GL and in Vulkan alike and the
 # texture unit does the comparison in its depth path, so the hardware was right
 # and the harness was wrong. air_run binds a real depth texture now, and
-# air_metal.c refuses the colour case by name rather than returning the texel.
+# the host checks that the colour binding still completes without prescribing its value.
 #
 #   grep -a 'DEPTH texture' LOG     # must appear: the comparing modules say so
 #   grep -a 'r32g32b32a32_float' LOG  # must NOT appear in a comparing module
@@ -703,7 +722,7 @@ def emit(decl, outdir):
 #
 #   1. UNNORMALIZED COORDINATES. Every word the corpus carries is coord::pixel,
 #      and Vulkan forbids combining unnormalizedCoordinates with a comparison at
-#      all -- a restriction that usually means the hardware cannot. Six of these
+#      all -- a restriction that usually means the hardware cannot. Eight of these
 #      cases carry coord::normalized instead. If ONLY the coord::pixel ones fail,
 #      that is the answer, and the combination gets refused by name.
 #   2. THE UNIFORM PREAMBLE. These shaders have constant coordinates, so ir3
@@ -827,16 +846,36 @@ def main(argv):
     if emit_dir:
         return emit(decl, emit_dir)
 
+    if not os.path.isfile(AIR_METAL_TEST):
+        print("sampcheck: missing air_metal_test", file=sys.stderr)
+        return 1
     agree, differ, refused = [], [], []
-    metal_agree, metal_differ = [], []     # the same cases through air_metal.c
+    metal_agree, metal_differ = [], []
+    colour_completed = 0
     by_name = []          # (label, refused-as-expected?) for the refusal cases
     screen = None
     with tempfile.TemporaryDirectory() as work:
+        seed = os.path.join(work, "depth.bc")
+        subprocess.run(["llvm-as", "-o", seed, "-"], input=DEPTH_SEED, text=True, check=True)
         tells = [0, 0, 0, 0]
         for i, (label, src, want, which) in enumerate(cases(decl)):
             for k in range(len(tells)):
                 tells[k] += bool(which[k])
-            got, info = run(src, work, i)
+            bc = os.path.join(work, "s%02d.bc" % i)
+            subprocess.run(["llvm-as", "-o", bc, "-"], input=src, text=True, check=True)
+            got, info = run(bc)
+            if "sample_compare" in src:
+                problem = check_metal(bc, seed, want)
+                if problem:
+                    metal_differ.append((label, want or "compare_func::none rejection", problem))
+                elif want is not None:
+                    metal_agree.append(label)
+                if want is not None:
+                    problem = check_metal(bc, None, want)
+                    if problem:
+                        metal_differ.append((label, "completed colour binding", problem))
+                    else:
+                        colour_completed += 1
             # A case whose expected answer IS a refusal. It passes by being
             # refused and fails by returning a pixel, which is the opposite of
             # every other row here and is why it is counted apart: a sampler
@@ -858,18 +897,6 @@ def main(argv):
                 agree.append(label)
             if verbose:
                 print("  %-64s want %s got %s" % (label, want, got))
-            # and the same case through air_metal.c, the library a draw uses --
-            # where it must be REFUSED, because air_metal_test binds the colour
-            # texture its own texel pattern needs and a comparison of a colour
-            # texture is what the Adreno answered with the texel. The refusal is
-            # the rule this check exercises; the numbers are air_run's job.
-            if "sample_compare" in src and os.path.exists(AIR_METAL_TEST):
-                mgot, mwhy = run_through_metal(src, work, i)
-                if mgot is None and "with a comparison and the texture bound" in (mwhy or ""):
-                    metal_agree.append(label)
-                else:
-                    metal_differ.append((label, "a refusal naming the colour texture",
-                                         mgot if mgot else mwhy))
 
     total = len(agree) + len(differ) + len(refused) + len(by_name)
     print("sampcheck: %d cases over %d sampler words and %d comparison functions, as RUN "
@@ -905,20 +932,11 @@ def main(argv):
         if name == "none":
             continue
         vectors[name] = tuple(compares(r, d11, name) for r in refs)
-    if metal_agree or metal_differ:
-        print("sampcheck: the same %d comparison cases through air_metal.c -- the library "
-              "the Metal driver links: %d were REFUSED by name for the colour texture "
-              "bound under a depth sampler, which is the answer asked for, and %d were not"
-              % (len(metal_agree) + len(metal_differ), len(metal_agree),
-                 len(metal_differ)))
-        for label, want, got in metal_differ:
-            print("        %-60s want %s got %s" % (label, want, got))
-    elif os.path.exists(AIR_METAL_TEST):
-        print("sampcheck: no case reached air_metal.c, so its own table is unchecked here",
-              file=sys.stderr)
-    else:
-        print("sampcheck: no air_metal_test, so air_metal.c's table is unchecked here",
-              file=sys.stderr)
+    print("sampcheck: air_metal_test matched all %d RGBA pixels in %d depth comparisons, "
+          "%d colour bindings completed, %d failures" %
+          (TEX * TEX, len(metal_agree), colour_completed, len(metal_differ)))
+    for label, want, got in metal_differ:
+        print("        %-60s want %s got %s" % (label, want, got))
     print("sampcheck: the %d comparison functions give %d DISTINCT answer triples over "
           "the references %g, %g, %g against DEPTH texel (1,1) = %g, so the three "
           "together identify the function and no permutation of the table passes"
@@ -931,7 +949,7 @@ def main(argv):
           "reason for: against a colour one every comparison came back as the TEXEL, "
           "`always` and `never` included, and a shadow lookup on a non-depth texture is "
           "undefined in GL and in Vulkan alike")
-    print("sampcheck: six cases carry coord::normalized instead of the corpus's "
+    print("sampcheck: eight constexpr cases carry coord::normalized instead of the corpus's "
           "coord::pixel, because Vulkan forbids unnormalized coordinates with a "
           "comparison at all -- so a run where only the pixel-coordinate cases fail says "
           "that and nothing else")
@@ -943,7 +961,7 @@ def main(argv):
         print("sampcheck: two comparison functions share an answer triple, so these cases "
               "cannot tell them apart", file=sys.stderr)
         return 1
-    return 1 if (differ or refused or thin or metal_differ or not metal_agree) else 0
+    return 1 if (differ or refused or thin or metal_differ or not metal_agree or len(by_name) != 1) else 0
 
 
 if __name__ == "__main__":

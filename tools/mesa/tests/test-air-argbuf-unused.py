@@ -193,7 +193,7 @@ check_cache_roundtrip_fc(const void *bc, size_t sz, const char *entry,
 
    /* Cold miss -> populates cache */
    struct air_shader_info cold_info = { 0 };
-   nir_shader *cold = rwa_air_to_nir_cached(mem_ctx, bc, sz, entry, &opts, &test_nir_options,
+   nir_shader *cold = rwa_air_to_nir_cached(NULL, mem_ctx, bc, sz, entry, &opts, &test_nir_options,
                                             false, &cold_info, &err);
    if (!cold || err) {
       fprintf(stderr, "air_to_nir failed for %s: %s\n", entry ? entry : "(auto)", err ? err : "(null)");
@@ -202,7 +202,7 @@ check_cache_roundtrip_fc(const void *bc, size_t sz, const char *entry,
 
    /* Warm hit -> loads from cache */
    struct air_shader_info warm_info = { 0 };
-   nir_shader *warm = rwa_air_to_nir_cached(mem_ctx, bc, sz, entry, &opts, &test_nir_options,
+   nir_shader *warm = rwa_air_to_nir_cached(NULL, mem_ctx, bc, sz, entry, &opts, &test_nir_options,
                                             false, &warm_info, &err);
    if (!warm || err) {
       fprintf(stderr, "warm cache failed for %s: %s\n", entry ? entry : "(auto)", err ? err : "(null)");

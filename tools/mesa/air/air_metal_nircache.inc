@@ -2,8 +2,8 @@
  * SPDX-License-Identifier: MIT
  */
 
-/* Lock-free per-shader AIR -> (air_shader_info, nir_shader) disk cache.
- * Keys include binary LC_UUID, backend mode, entrypoint, bitcode, constants,
+/* The disk cache and per-device NIR cache use the same path as their key.
+ * Keys include compiler ID or LC_UUID, backend mode, entrypoint, bitcode, constants,
  * linked-function graph, imageblock size, and split window so cache hits never
  * collide across driver updates or shader specializations.
  */
@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -656,11 +657,165 @@ nircache_read_info(void *mem_ctx, struct blob_reader *blob,
    return !blob->overrun;
 }
 
+/* Each NIR owns Mesa allocation slabs. Release builds lack ralloc_total_size(),
+ * so account for the shader count and serialized input bytes separately. */
+#define NIRC_HOT_COUNT 16u
+#define NIRC_HOT_BYTES (256u << 10)
+#define NIRC_HOT_SINGLE (64u << 10)
+
+struct nircache_entry {
+   unsigned refs;
+   struct stat file;
+   const char *path;
+   const nir_shader *nir;
+   const void *metadata;
+   size_t metadata_size;
+};
+
+struct nircache {
+   pthread_mutex_t lock;
+   struct nircache_entry *items[NIRC_HOT_COUNT]; /* most recent first */
+   unsigned count;
+   size_t bytes;
+};
+
+static struct nircache *
+nircache_create(void)
+{
+   struct nircache *cache = calloc(1, sizeof(*cache));
+   if (cache && pthread_mutex_init(&cache->lock, NULL) != 0) {
+      free(cache);
+      return NULL;
+   }
+   return cache;
+}
+
+static void
+nircache_unref(struct nircache_entry *entry)
+{
+   if (__atomic_sub_fetch(&entry->refs, 1, __ATOMIC_ACQ_REL) == 0)
+      ralloc_free(entry);
+}
+
+static void
+nircache_destroy(struct nircache *cache)
+{
+   if (!cache)
+      return;
+   for (unsigned i = 0; i < cache->count; i++)
+      nircache_unref(cache->items[i]);
+   pthread_mutex_destroy(&cache->lock);
+   free(cache);
+}
+
+/* The existing pipeline prewarm path fills this cache too. Keep the original
+ * NIR private to the caller so a later link can rewrite its input locations.
+ * Save only the metadata prefix to reconstruct each pipeline's reflection tree. */
+static void
+nircache_remember(struct nircache *cache, const char *path, const struct stat *file,
+                  const nir_shader *nir, const void *metadata, size_t metadata_size)
+{
+   if (!cache || file->st_size > NIRC_HOT_SINGLE)
+      return;
+   struct nircache_entry *entry = rzalloc(NULL, struct nircache_entry);
+   if (!entry)
+      return;
+   entry->refs = 1;
+   entry->file = *file;
+   entry->path = ralloc_strdup(entry, path);
+   entry->metadata = ralloc_memdup(entry, metadata, metadata_size);
+   entry->metadata_size = metadata_size;
+   entry->nir = nir_shader_clone(entry, nir);
+   if (!entry->path || !entry->metadata || !entry->nir) {
+      ralloc_free(entry);
+      return;
+   }
+
+   /* Releasing a large NIR can free many slabs. Keep this off the lookup lock. */
+   struct nircache_entry *retired[NIRC_HOT_COUNT];
+   unsigned nretired = 0;
+   pthread_mutex_lock(&cache->lock);
+   for (unsigned i = 0; i < cache->count; i++) {
+      struct nircache_entry *old = cache->items[i];
+      if (strcmp(old->path, path) == 0) {
+         cache->bytes -= old->file.st_size;
+         cache->count--;
+         memmove(&cache->items[i], &cache->items[i + 1], (cache->count - i) * sizeof(old));
+         retired[nretired++] = old;
+         break;
+      }
+   }
+   while (cache->count == NIRC_HOT_COUNT || cache->bytes + file->st_size > NIRC_HOT_BYTES) {
+      struct nircache_entry *old = cache->items[--cache->count];
+      cache->bytes -= old->file.st_size;
+      retired[nretired++] = old;
+   }
+   memmove(cache->items + 1, cache->items, cache->count * sizeof(entry));
+   cache->items[0] = entry;
+   cache->count++;
+   cache->bytes += file->st_size;
+   pthread_mutex_unlock(&cache->lock);
+   for (unsigned i = 0; i < nretired; i++)
+      nircache_unref(retired[i]);
+}
+
+static bool
+nircache_current(const struct nircache_entry *entry)
+{
+   struct stat st;
+   if (stat(entry->path, &st) || st.st_ino != entry->file.st_ino ||
+       st.st_dev != entry->file.st_dev || st.st_size != entry->file.st_size)
+      return false;
+#ifdef __APPLE__
+   return st.st_mtimespec.tv_sec == entry->file.st_mtimespec.tv_sec &&
+          st.st_mtimespec.tv_nsec == entry->file.st_mtimespec.tv_nsec;
+#else
+   return st.st_mtim.tv_sec == entry->file.st_mtim.tv_sec &&
+          st.st_mtim.tv_nsec == entry->file.st_mtim.tv_nsec;
+#endif
+}
+
 static nir_shader *
-nircache_load(void *mem_ctx, const char *file_path,
+nircache_reuse(struct nircache *cache, void *mem_ctx, const char *path,
+               const nir_shader_compiler_options *options, struct air_shader_info *info)
+{
+   if (!cache)
+      return NULL;
+   struct nircache_entry *entry = NULL;
+   pthread_mutex_lock(&cache->lock);
+   for (unsigned i = 0; i < cache->count; i++) {
+      if (cache->items[i]->nir->options == options && !strcmp(cache->items[i]->path, path)) {
+         entry = cache->items[i];
+         __atomic_add_fetch(&entry->refs, 1, __ATOMIC_RELAXED);
+         memmove(cache->items + 1, cache->items, i * sizeof(entry));
+         cache->items[0] = entry;
+         break;
+      }
+   }
+   pthread_mutex_unlock(&cache->lock);
+   if (!entry)
+      return NULL;
+
+   /* Concurrent compiles may evict this entry during stat or clone. */
+   nir_shader *nir = NULL;
+   if (nircache_current(entry)) {
+      struct blob_reader reader;
+      blob_reader_init(&reader, entry->metadata, entry->metadata_size);
+      if (nircache_read_info(mem_ctx, &reader, info) && reader.current == reader.end)
+         nir = nir_shader_clone(mem_ctx, entry->nir);
+   }
+   nircache_unref(entry);
+   return nir;
+}
+
+static nir_shader *
+nircache_load(struct nircache *cache, void *mem_ctx, const char *file_path,
               const nir_shader_compiler_options *nir_options,
               struct air_shader_info *info)
 {
+   nir_shader *hot = nircache_reuse(cache, mem_ctx, file_path, nir_options, info);
+   if (hot)
+      return hot;
    int fd = open(file_path, O_RDONLY | O_CLOEXEC);
    if (fd < 0)
       return NULL;
@@ -724,19 +879,22 @@ nircache_load(void *mem_ctx, const char *file_path,
       (void)unlink(file_path);
       return NULL;
    }
+   size_t metadata_size = reader.current - reader.data;
    nir_shader *nir = nir_deserialize(tmp_ctx, nir_options, &reader);
-   free(buf);
    if (!nir || reader.overrun || reader.current != reader.end) {
+      free(buf);
       ralloc_free(tmp_ctx);
       memset(info, 0, sizeof(*info));
       (void)unlink(file_path);
       return NULL;
    }
+   nircache_remember(cache, file_path, &st, nir, reader.data, metadata_size);
+   free(buf);
    return nir;
 }
 
 static void
-nircache_store(const char *uuid_dir, const char *bucket_dir, const char *file_path,
+nircache_store(struct nircache *cache, const char *uuid_dir, const char *bucket_dir, const char *file_path,
                const struct air_shader_info *info, const nir_shader *nir)
 {
    const char *root = getenv("RWA_NIR_CACHE_DIR");
@@ -754,6 +912,7 @@ nircache_store(const char *uuid_dir, const char *bucket_dir, const char *file_pa
       blob_finish(&blob);
       return;
    }
+   size_t metadata_size = blob.size - sizeof(hdr);
    /* strip=false keeps shader name, interface variable names, and debug metadata
     * that runtime reflection and downstream passes expect. */
    nir_serialize(&blob, nir, false);
@@ -800,8 +959,12 @@ nircache_store(const char *uuid_dir, const char *bucket_dir, const char *file_pa
    if (close(fd) != 0)
       ok = false;
    if (ok) {
+      struct stat st;
       if (rename(tmp_path, file_path) != 0)
          (void)unlink(tmp_path);
+      else if (cache && blob.size <= NIRC_HOT_SINGLE && stat(file_path, &st) == 0 &&
+               st.st_size == (off_t)blob.size)
+         nircache_remember(cache, file_path, &st, nir, blob.data + sizeof(hdr), metadata_size);
    } else {
       (void)unlink(tmp_path);
    }
@@ -809,7 +972,7 @@ nircache_store(const char *uuid_dir, const char *bucket_dir, const char *file_pa
 }
 
 static nir_shader *
-rwa_air_to_nir_cached(void *mem_ctx, const void *bitcode, size_t size,
+rwa_air_to_nir_cached(struct nircache *cache, void *mem_ctx, const void *bitcode, size_t size,
                       const char *entry, const struct air_to_nir_options *options,
                       const nir_shader_compiler_options *nir_options,
                       bool software, struct air_shader_info *info,
@@ -827,7 +990,7 @@ rwa_air_to_nir_cached(void *mem_ctx, const void *bitcode, size_t size,
                                     uuid_dir, sizeof(uuid_dir),
                                     file_path, sizeof(file_path));
    if (have_paths) {
-      nir_shader *cached = nircache_load(mem_ctx, file_path, nir_options, info);
+      nir_shader *cached = nircache_load(cache, mem_ctx, file_path, nir_options, info);
       if (cached) {
          if (!info->reflection && !info->reflection_error)
             info->reflection = air_module_reflect(mem_ctx, bitcode, size, entry,
@@ -839,6 +1002,6 @@ rwa_air_to_nir_cached(void *mem_ctx, const void *bitcode, size_t size,
    nir_shader *nir = air_to_nir(mem_ctx, bitcode, size, entry, options,
                                 nir_options, info, error);
    if (nir && have_paths)
-      nircache_store(uuid_dir, bucket_dir, file_path, info, nir);
+      nircache_store(cache, uuid_dir, bucket_dir, file_path, info, nir);
    return nir;
 }

@@ -82,6 +82,7 @@ struct rwa_texture {
    struct pipe_resource res_templ;
    unsigned purgeable_state;
    bool has_res_templ;
+   bool pending_zero;
 };
 
 static unsigned g_res_freed = 0;
@@ -172,6 +173,11 @@ stub_resource_create(struct pipe_screen *screen, const struct pipe_resource *tem
    return r;
 }
 
+enum { ML_FALLBACK };
+static void memoryless_trace(struct rwa_texture *t, unsigned event)
+{
+   assert(!t->pending_zero && event == ML_FALLBACK);
+}
 #include "air_metal_purgeable.inc"
 
 static struct rwa_texture
@@ -218,6 +224,7 @@ test_state_machine_and_rebuild(void)
    assert(screen.alloc_count == 1);
 
    /* NonVolatile -> Empty releases view + BO and flushes/scrubs state. */
+   t.pending_zero = true;
    unsigned prev_res_freed = g_res_freed;
    unsigned prev_view_freed = g_view_freed;
    assert(rwa_texture_set_purgeable(&t, RWA_PURGEABLE_EMPTY, why, sizeof(why)) ==
@@ -251,7 +258,16 @@ test_state_machine_and_rebuild(void)
    assert(t.res != NULL && t.res->id != orig_id);
    assert(t.res->width0 == 64 && t.res->height0 == 64 && t.res->format == 80);
    assert(dev.zeroed_count == 1 && !rwa_texture_is_purgeable(&t));
+   assert(!t.pending_zero);
    assert(texture_require_backing(&t, "sample", why, sizeof(why)));
+   assert(dev.zeroed_count == 1);
+
+   t.pending_zero = true;
+   assert(texture_check_backing(&t, "attachment", why, sizeof(why)));
+   assert(dev.zeroed_count == 1 && t.pending_zero);
+   assert(texture_require_backing(&t, "texture view", why, sizeof(why)));
+   assert(texture_require_backing(&t, "texture read", why, sizeof(why)));
+   assert(dev.zeroed_count == 2 && !t.pending_zero);
 
    pipe_resource_reference(&t.res, NULL);
 }

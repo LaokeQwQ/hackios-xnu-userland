@@ -23,6 +23,7 @@ def cut_func(text, marker):
 
 
 HARNESS = r"""
+#define _POSIX_C_SOURCE 200809L
 #include <assert.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -34,6 +35,7 @@ HARNESS = r"""
 #define MAX2(a, b) ((a) > (b) ? (a) : (b))
 #define MAX3(a, b, c) MAX2(MAX2(a, b), c)
 #define UNREACHABLE(msg) abort()
+#define RWA_LOCKED ((void)0)
 
 enum {
    RWA_TYPE_1D = 0, RWA_TYPE_1D_ARRAY = 1,
@@ -87,7 +89,9 @@ struct rwa_texture_shape {
 struct rwa_surface_import {
    int id;
    unsigned kms_handle, offset, row_bytes;
+   bool padded;
 };
+#define PIPE_RESOURCE_FLAG_FD_PADDED_IOSURFACE (1u << 23)
 struct rwa_pixel_format {
    enum pipe_format pipe;
    const char *name;
@@ -96,7 +100,7 @@ struct pipe_resource {
    enum pipe_texture_target target;
    enum pipe_format format;
    unsigned width0, height0, depth0, array_size, last_level, nr_samples, bind, usage;
-   unsigned refs;
+   unsigned refs, flags;
 };
 struct winsys_handle {
    unsigned type, handle, stride, offset;
@@ -109,9 +113,11 @@ struct pipe_screen {
    struct pipe_resource *(*resource_from_handle)(struct pipe_screen *, const struct pipe_resource *,
                                                  struct winsys_handle *, unsigned);
 };
+struct pipe_context { bool clear_texture, clear; };
 struct rwa_device {
    struct pipe_screen *screen;
    bool software;
+   struct pipe_context *pipe;
 };
 struct rwa_texture {
    struct rwa_device *device;
@@ -119,7 +125,7 @@ struct rwa_texture {
    struct rwa_texture_shape shape;
    const char *format_name;
    unsigned layers;
-   bool shader_read, shader_write, imported;
+   bool shader_read, shader_write, imported, pending_zero, trace_zero;
    struct pipe_resource res_templ;
    bool has_res_templ;
    unsigned purgeable_state;
@@ -143,6 +149,10 @@ static bool format_is_depth_stencil(enum pipe_format f) {
    return f == PIPE_FORMAT_S8_UINT || f == PIPE_FORMAT_Z32_FLOAT || f == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT;
 }
 static bool util_format_is_compressed(enum pipe_format f) { return f == PIPE_FORMAT_ASTC_4x4_SRGB; }
+static unsigned util_format_get_nr_components(enum pipe_format f) {
+   return f == PIPE_FORMAT_R8G8B8A8_UNORM ? 4 : 1;
+}
+static uint64_t device_us(void) { return 42; }
 static unsigned util_format_get_blocksize(enum pipe_format f) {
    switch (f) {
    case PIPE_FORMAT_A8_UNORM:
@@ -190,8 +200,11 @@ static const struct rwa_pixel_format *pixel_format(unsigned mtl) {
    }
 }
 static const char *pixel_format_refusal(unsigned f) { (void)f; return "unsupported"; }
+static unsigned g_initializations;
 static struct rwa_texture *texture_start_zeroed(struct rwa_device *d, struct rwa_texture *t) {
-   (void)d; return t;
+   assert(d && t->res && !t->imported);
+   g_initializations++;
+   return t;
 }
 
 /* Matches Freedreno a6xx fd6_screen_is_format_supported rules for alpha, 16-bit >2ch, MSAA, and compressed. */
@@ -286,7 +299,8 @@ int main(void) {
       .resource_create = mock_resource_create,
       .resource_from_handle = mock_resource_from_handle,
    };
-   struct rwa_device dev = { .screen = &screen, .software = false };
+   struct pipe_context pipe = { .clear = true, .clear_texture = true };
+   struct rwa_device dev = { .screen = &screen, .software = false, .pipe = &pipe };
    char why[256] = {0};
 
    /* 1. usage == 0 on alpha and 16-bit >2-channel formats must succeed without SHADER_IMAGE. */
@@ -344,9 +358,60 @@ int main(void) {
       .pixel_format = 1, .type = RWA_TYPE_2D, .width = 64, .height = 64, .depth = 1,
       .array_length = 1, .mip_levels = 1, .sample_count = 1, .usage = 0,
    };
+   g_initializations = 0;
    struct rwa_texture *imp = rwa_texture_from_surface(&dev, &a8_shape, 42, 0, 64, why, sizeof(why));
    assert(imp != NULL && imp->shader_read && !imp->shader_write);
+   assert(!imp->pending_zero && g_initializations == 0);
+   assert(!imp->res->flags);
    free_tex(imp);
+
+   struct rwa_texture_shape padded = a8_shape;
+   padded.pixel_format = 70;
+   padded.width = 1206;
+   padded.height = 2622;
+   padded.usage = RWA_USAGE_RENDER_TARGET;
+   imp = rwa_texture_from_padded_surface(&dev, &padded, 42, 0, 4864, why, sizeof(why));
+   assert(imp && imp->res->flags == PIPE_RESOURCE_FLAG_FD_PADDED_IOSURFACE);
+   free_tex(imp);
+   imp = rwa_texture_from_surface(&dev, &padded, 42, 0, 4864, why, sizeof(why));
+   assert(imp && !imp->res->flags);
+   free_tex(imp);
+
+   struct rwa_texture_shape scratch = a8_shape;
+   scratch.pixel_format = 70;
+   scratch.usage = RWA_USAGE_SHADER_READ | RWA_USAGE_RENDER_TARGET;
+   unsetenv("RWA_MEMORYLESS_TRACE");
+   struct rwa_texture *t = rwa_texture_create(&dev, &scratch, why, sizeof(why));
+   assert(t && !t->pending_zero && g_initializations == 1);
+   free_tex(t);
+   t = rwa_texture_create_memoryless(&dev, &scratch, why, sizeof(why));
+   assert(t && t->pending_zero && !t->trace_zero && g_initializations == 1);
+   free_tex(t);
+   assert(setenv("RWA_MEMORYLESS_TRACE", "eager", 1) == 0);
+   t = rwa_texture_create_memoryless(&dev, &scratch, why, sizeof(why));
+   assert(t && !t->pending_zero && g_initializations == 2);
+   free_tex(t);
+   assert(setenv("RWA_MEMORYLESS_TRACE", "1", 1) == 0);
+   scratch.usage = RWA_USAGE_RENDER_TARGET;
+   t = rwa_texture_create_memoryless(&dev, &scratch, why, sizeof(why));
+   assert(t && t->pending_zero && t->trace_zero && g_initializations == 2);
+   free_tex(t);
+   for (unsigned n = 0; n < 7; n++) {
+      struct rwa_texture_shape unsupported = scratch;
+      switch (n) {
+      case 0: unsupported.mip_levels = 2; break;
+      case 1: unsupported.usage |= RWA_USAGE_SHADER_WRITE; break;
+      case 2: unsupported.pixel_format = 252; break;
+      case 3: unsupported.pixel_format = 10; break;
+      case 4: unsupported.type = RWA_TYPE_2D_MULTISAMPLE; unsupported.sample_count = 4; break;
+      case 5: dev.software = true; break;
+      case 6: dev.software = false; pipe.clear = false; break;
+      }
+      t = rwa_texture_create_memoryless(&dev, &unsupported, why, sizeof(why));
+      assert(t && !t->pending_zero && g_initializations == 3 + n);
+      free_tex(t);
+   }
+   assert(!rwa_texture_create_memoryless(&dev, NULL, why, sizeof(why)));
 
    puts("air_metal_allocation usage==0 probe: PASS");
    return 0;
@@ -358,10 +423,13 @@ def main():
     text = ALLOCATION_INC.read_text()
     funcs = "\n\n".join((
         cut_func(text, "static void\ntexture_shape_summary"),
+        cut_func(text, "static struct rwa_texture *\ntexture_allocate"),
         cut_func(text, "static struct rwa_texture *\ntexture_of_shape"),
         cut_func(text, "static struct rwa_texture *\ntexture_make(struct rwa_device *device, const struct rwa_texture_shape *shape,\n             const struct rwa_surface_import *import, char *why, size_t why_size)\n{"),
         cut_func(text, "struct rwa_texture *\nrwa_texture_create"),
+        text[text.index("enum memoryless_event"):text.index("struct rwa_texture *\nrwa_texture_from_surface")],
         cut_func(text, "struct rwa_texture *\nrwa_texture_from_surface"),
+        cut_func(text, "struct rwa_texture *\nrwa_texture_from_padded_surface"),
     ))
     source = HARNESS.replace("@ALLOC_FUNCS@", funcs)
     with tempfile.TemporaryDirectory() as tmp:

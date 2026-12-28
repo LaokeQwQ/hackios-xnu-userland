@@ -10,14 +10,36 @@ texture_purgeable_current(const struct rwa_texture *texture)
 }
 
 static bool
-texture_require_backing(const struct rwa_texture *texture, const char *op,
-                        char *why, size_t why_size)
+texture_check_backing(const struct rwa_texture *texture, const char *op,
+                      char *why, size_t why_size)
 {
    if (!texture || !texture->res) {
       say(why, why_size, "%s: texture backing was purged (MTLPurgeableStateEmpty)",
           op ? op : "texture operation");
       return false;
    }
+   return true;
+}
+
+/* Only a render pass can replace the initial clear. Views, copies and CPU access must
+ * see initialized storage, even if they reach a memoryless target before any pass. */
+static void
+texture_finish_zero(struct rwa_texture *t)
+{
+   if (!t->pending_zero)
+      return;
+   texture_start_zeroed(t->device, t);
+   t->pending_zero = false;
+   memoryless_trace(t, ML_FALLBACK);
+}
+
+static bool
+texture_require_backing(struct rwa_texture *texture, const char *op,
+                        char *why, size_t why_size)
+{
+   if (!texture_check_backing(texture, op, why, why_size))
+      return false;
+   texture_finish_zero(texture);
    return true;
 }
 
@@ -83,6 +105,7 @@ rwa_texture_set_purgeable(struct rwa_texture *texture, unsigned state,
             return prev;
          }
          texture_start_zeroed(texture->device, texture);
+         texture->pending_zero = false;
       }
       texture->purgeable_state = RWA_PURGEABLE_NON_VOLATILE;
       return prev;

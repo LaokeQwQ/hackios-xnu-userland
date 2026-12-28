@@ -18,7 +18,7 @@ static bool
 attachment_shape_fits(const struct rwa_texture *t, unsigned samples, const char *what,
                       char *why, size_t why_size)
 {
-   if (!texture_require_backing(t, what, why, why_size)) return false;
+   if (!texture_check_backing(t, what, why, why_size)) return false;
    unsigned want_type = samples > 1 ? RWA_TYPE_2D_MULTISAMPLE : RWA_TYPE_2D;
    if (t->shape.type != want_type) {
       say(why, why_size, "%s is a %s and a pass of %u sample%s per pixel renders into a %s",
@@ -567,6 +567,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    struct pipe_framebuffer_state fb = { .width = w, .height = h,
                                         .nr_cbufs = draw->color_count,
                                         .samples = samples };
+   unsigned initial_zero = 0;
    for (unsigned i = 0; i < draw->color_count; i++) {
       if (!draw->color[i])
          continue;
@@ -575,6 +576,9 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
             pipe_resource_reference(&surf[j].texture, NULL);
          return -1;
       }
+      if (draw->color[i]->pending_zero)
+         initial_zero |= prepare_memoryless_color(draw, i, w, h, render->color_write_masks,
+                                                  render->finfo.fbfetch_targets);
       pipe_surface_init(pipe, &surf[i], draw->color[i]->res, draw->color[i]->first_level,
                         draw->color[i]->first_layer);
       texture_written(draw->color[i]);
@@ -794,6 +798,10 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    mark = draw_mark();
 
    int rc = -1;
+   const bool overwrite = render->replaces_color && draw->color && draw->color[0] &&
+      draw->color[0]->imported && draw->color[0]->shape.width == w &&
+      draw->color[0]->shape.height == h && !draw->clear_color && !(draw->discard & 1u) &&
+      coverage_full_draw(draw, w, h);
    if (redirect_mask) {
       for (unsigned i = 0; i < draw->color_count; i++) {
          if (!(redirect_mask & (1u << i)))
@@ -834,9 +842,13 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       for (unsigned i = 0; i < draw->color_count; i++) {
          if (!(redirect_mask & (1u << i)))
             continue;
-         resolve_blit(pipe, draw->color[i]->res, draw->color[i]->first_level,
-                      draw->color[i]->first_layer, texture_format(draw->color[i]),
-                      redirect_resource[i], 0, 0, redirect_resource[i]->format, w, h, true);
+         bool full_clear = rwa_explicit_clear_mask(draw->discard, draw->clear_color != NULL) & (1u << i);
+         /* A shader variant can fail after binding. Only a real clear can
+          * replace the old pixels before the inverted draw is submitted. */
+         if (!full_clear)
+            resolve_blit(pipe, draw->color[i]->res, draw->color[i]->first_level,
+                         draw->color[i]->first_layer, texture_format(draw->color[i]),
+                         redirect_resource[i], 0, 0, redirect_resource[i]->format, w, h, true);
          pipe_surface_init(pipe, &redirect_surf[i], redirect_resource[i], 0, 0);
          fb.cbufs[i] = redirect_surf[i];
       }
@@ -863,6 +875,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    unsigned fbfetch_zero =
       rwa_fbfetch_dontcare_mask(draw->color_count, draw->discard, draw->clear_color != NULL,
                                 render->finfo.fbfetch_targets) & ~redirect_mask;
+   fbfetch_zero |= initial_zero;
    clear_bound_attachments(pipe, draw);
    if (fbfetch_zero)
       clear_fbfetch_dontcare_attachments(pipe, draw, fbfetch_zero);
@@ -911,6 +924,10 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
           * CoreAnimation's full-screen pass has an RGBA16Float one, 25 MB that every frame read back
           * into GMEM. (Not a redirected one, and not one just zero-cleared for framebuffer fetch.) */
          unsigned undefined = device->software ? 0 : draw->discard & 0xffu & ~redirect_mask & ~fbfetch_zero;
+         /* Bit 8 is a coverage proof, not DontCare. fd6 consumes it only
+          * after program lookup succeeds and the draw has been emitted. */
+         if (overwrite && !(redirect_mask & 1u))
+            undefined |= 1u << PIPE_MAX_COLOR_BUFS;
          if (undefined)
             fd_cbufs_undefined(pipe, undefined);
          pipe->draw_vbo(pipe, &info, 0, NULL, &sc, 1);

@@ -383,6 +383,7 @@ struct rwa_render {
    struct rwa_slot vert_slots[RWA_MAX_TEXTURES];
    bool vert_compare_sampler[RWA_MAX_TEXTURES];
    bool generated_vertex;
+   bool fullscreen_triangle;
    void *fs_cso, *vs_cso, *vs_window_cso, *pointflip_fs_cso, *yuv_fs_cso[2];
    struct rwa_vertex_cso_entry *cached_vcso_entry;
    void *blend, *dsa, *velem;

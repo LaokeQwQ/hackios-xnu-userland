@@ -1059,6 +1059,9 @@ struct rwa_render {
    struct air_shader_info finfo;
    struct air_shader_info vinfo;      /* valid only when a vertex module was supplied */
    bool generated_vertex;
+   bool fullscreen_triangle;
+   bool replaces_color;
+   unsigned color_write_masks;
 
    struct rwa_render_shape shape;
 

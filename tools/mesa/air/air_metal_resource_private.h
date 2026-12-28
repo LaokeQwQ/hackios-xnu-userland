@@ -34,6 +34,7 @@ struct rwa_device {
    struct pipe_screen *screen;
    struct pipe_context *pipe;
    struct rwa_vertex_cso_entry *vertex_cso_cache;
+   struct nircache *nir_cache;
 
    /* NIR's options for this screen, asked once: the translator needs them to know what
     * the consumer can be handed (what it may leave for the backend to lower).
@@ -203,6 +204,7 @@ struct rwa_texture {
    struct rwa_texture *chroma;
    bool yuv_full_range, yuv_bt709, yuv_bt2020;
    bool rgb2p_pass_open, rgb2p_sampled_once, imported;
+   bool pending_zero, trace_zero; /* First use of a memoryless colour target, under rwa_lock. */
    uint64_t write_seq, rgb2p_plane_seq, rgb2p_submit_seq;
    struct rwa_device *device;
    struct pipe_resource *res;

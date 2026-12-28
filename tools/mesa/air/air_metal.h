@@ -132,6 +132,11 @@ struct rwa_texture_shape {
 struct rwa_texture *rwa_texture_create(struct rwa_device *device,
 				       const struct rwa_texture_shape *shape,
 				       char *why, size_t why_size);
+/* Optional entry for MTLStorageModeMemoryless only. Storage stays available across split
+ * passes. The first pass may supply the initial clear of a private colour attachment. */
+struct rwa_texture *rwa_texture_create_memoryless(struct rwa_device *device,
+					  const struct rwa_texture_shape *shape,
+					  char *why, size_t why_size);
 void rwa_texture_destroy(struct rwa_texture *texture);
 
 /*
@@ -170,6 +175,13 @@ struct rwa_texture *rwa_texture_from_surface(struct rwa_device *device,
 					     const struct rwa_texture_shape *shape,
 					     int surface_id, unsigned offset,
 					     unsigned row_bytes, char *why, size_t why_size);
+
+/* The caller owns the whole colour plane and grants the GPU the last page's
+ * unused bytes through the next four-row boundary. Format and stride stay linear. */
+struct rwa_texture *rwa_texture_from_padded_surface(struct rwa_device *device,
+						    const struct rwa_texture_shape *shape,
+						    int surface_id, unsigned offset,
+						    unsigned row_bytes, char *why, size_t why_size);
 
 /*
  * -generateMipmapsForTexture: downsamples levels 1..last_level from level 0, with the

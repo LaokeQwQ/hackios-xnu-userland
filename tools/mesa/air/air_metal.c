@@ -326,6 +326,8 @@ say(char *why, size_t why_size, const char *fmt, ...)
 /* Defined below; rwa_device_open's calibration times 1024 of them. */
 static uint64_t draw_mark(void);
 static void rwa_vertex_cso_cache_destroy(struct rwa_device *device);
+static struct nircache *nircache_create(void);
+static void nircache_destroy(struct nircache *cache);
 
 static const float rwa_quad_verts[] = {
    -1, -1, 0, 1,   1, -1, 0, 1,   -1, 1, 0, 1,   1, 1, 0, 1,
@@ -516,6 +518,7 @@ rwa_device_open(char *why, size_t why_size)
       fflush(stdout);
    }
 
+   device->nir_cache = nircache_create();
    return device;
 
 fail:
@@ -542,6 +545,7 @@ rwa_device_close(struct rwa_device *device)
          device->pipe->delete_compute_state(device->pipe, device->rotation_csos[i]);
    }
    rwa_vertex_cso_cache_destroy(device);
+   nircache_destroy(device->nir_cache);
    if (device->default_sampler)
       device->pipe->delete_sampler_state(device->pipe, device->default_sampler);
    for (unsigned i = 0; i < ARRAY_SIZE(device->null_textures); i++)
