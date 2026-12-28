@@ -30,10 +30,10 @@ const (
 // The settings daemon maps fixed actions to a layout.
 // The installation directory, inputs and program names never come from IPC.
 type installation struct {
-	base, prefix, inbox string
-	inboxUID            uint32
-	layout              string
-	run                 func(string, ...string) ([]byte, error)
+	base, prefix, inbox, roothideParent string
+	inboxUID                            uint32
+	layout                              string
+	run                                 func(string, ...string) ([]byte, error)
 }
 
 func invoke(name string, args ...string) ([]byte, error) {
@@ -44,7 +44,7 @@ func invoke(name string, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=/var/root", "TMPDIR=/private/var/tmp"}
+	cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=/var/root", "TMPDIR=/private/var/tmp", "DISABLE_TWEAKS=1"}
 	return cmd.Output()
 }
 
@@ -256,10 +256,49 @@ func (in installation) cleanStage(parent *os.Root) error {
 	return parent.RemoveAll(stageDir)
 }
 
+// Locate the active managed installation, supporting both /private/var/annibale-jb/procursus
+// (Sileo, Rootless, and legacy v0.3.10 RootHide) and native RootHide (.jbroot-<16HEX>).
+func (in installation) activeStore(parent *os.Root) (storeParent *os.Root, dir, fullPath, layout string, ownedParent bool, err error) {
+	_, storeErr := parent.Lstat(storeDir)
+	storeExists := storeErr == nil
+	if storeErr != nil && !errors.Is(storeErr, fs.ErrNotExist) {
+		return nil, "", "", "", false, storeErr
+	}
+	rhName, rhErr := findRootHideRoot(in.roothideParent)
+	if rhErr != nil {
+		return nil, "", "", "", false, rhErr
+	}
+	if storeExists && rhName != "" {
+		return nil, "", "", "", false, fs.ErrExist
+	}
+	if storeExists {
+		ok, e := managedDirectory(parent, storeDir)
+		if e != nil || !ok {
+			return nil, "", "", "", false, fs.ErrExist
+		}
+		l, e := installedLayout(parent, storeDir)
+		if e != nil {
+			return nil, "", "", "", false, e
+		}
+		return parent, storeDir, filepath.Join(in.base, storeDir), l, false, nil
+	}
+	if rhName != "" {
+		rhParent, e := os.OpenRoot(in.roothideParent)
+		if e != nil {
+			return nil, "", "", "", false, e
+		}
+		return rhParent, rhName, filepath.Join(in.roothideParent, rhName), "RootHide", true, nil
+	}
+	return nil, "", "", "", false, fs.ErrNotExist
+}
+
 // The live directory is never unpacked into. The next attempt discards only
 // the named staging tree, even if dpkg/status was written before a power loss.
 func (in installation) install(parent *os.Root, version string) (err error) {
 	if _, err = parent.Lstat(storeDir); !errors.Is(err, fs.ErrNotExist) {
+		return fs.ErrExist
+	}
+	if rhName, rhErr := findRootHideRoot(in.roothideParent); rhErr != nil || rhName != "" {
 		return fs.ErrExist
 	}
 	if err = in.cleanStage(parent); err != nil {
@@ -310,6 +349,25 @@ func (in installation) install(parent *os.Root, version string) (err error) {
 	if err = in.register(stage); err != nil {
 		return fmt.Errorf("registration: %w", err)
 	}
+	if in.layout == "RootHide" {
+		if err = repairRootHide(stage, in.staging(), nil); err != nil {
+			return err
+		}
+		if err = parent.Chmod(stageDir, 0755); err != nil {
+			return err
+		}
+		if in.roothideParent == "" {
+			return errors.New("missing roothide parent")
+		}
+		if err = os.MkdirAll(in.roothideParent, 0755); err != nil {
+			return err
+		}
+		jbName, err := generateJBRootName()
+		if err != nil {
+			return err
+		}
+		return os.Rename(in.staging(), filepath.Join(in.roothideParent, jbName))
+	}
 	if err = parent.Chmod(stageDir, 0755); err != nil {
 		return err
 	}
@@ -349,13 +407,23 @@ func (in installation) execute(action string) error {
 		return err
 	}
 	if action == "remove" {
-		if _, err = managedDirectory(parent, storeDir); err != nil {
-			return err
-		}
 		if err = in.cleanStage(parent); err != nil {
 			return err
 		}
-		return in.unregister(parent, storeDir)
+		storeParent, dir, fullPath, _, ownedParent, err := in.activeStore(parent)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if ownedParent {
+			defer storeParent.Close()
+		}
+		if err = in.unregister(storeParent, dir); err != nil {
+			return err
+		}
+		return unregisterRootApps(fullPath, in.run)
 	}
 	f, err := os.Open("/System/Library/CoreServices/SystemVersion.plist")
 	if err != nil {
@@ -374,7 +442,7 @@ func main() {
 		os.Exit(2)
 	}
 	in := installation{base: "/private/var/annibale-jb", prefix: "/private/var/jb",
-		inbox: "/private/var/tmp/annibale-jb-stage", inboxUID: 501, run: invoke}
+		inbox: "/private/var/tmp/annibale-jb-stage", roothideParent: roothideParentDefault, inboxUID: 501, run: invoke}
 	if err := in.dispatch(os.Args[1]); err != nil {
 		// Return a bounded failure class. No archive names, user paths or subprocess output cross IPC.
 		switch {

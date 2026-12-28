@@ -22,7 +22,7 @@
 - (void)viewDidLoad
 {
 	[super viewDidLoad];
-	self.title = @"脱敏诊断报告";
+	self.title = NSLocalizedString(@"脱敏诊断报告", nil);
 	self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
 	self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
 
@@ -57,14 +57,14 @@
 	_summaryTitleLabel = [[UILabel alloc] init];
 	_summaryTitleLabel.translatesAutoresizingMaskIntoConstraints = NO;
 	_summaryTitleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
-	_summaryTitleLabel.text = @"正在生成脱敏诊断报告…";
+	_summaryTitleLabel.text = NSLocalizedString(@"正在生成脱敏诊断报告…", nil);
 
 	_summaryDetailLabel = [[UILabel alloc] init];
 	_summaryDetailLabel.translatesAutoresizingMaskIntoConstraints = NO;
 	_summaryDetailLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
 	_summaryDetailLabel.textColor = UIColor.secondaryLabelColor;
 	_summaryDetailLabel.numberOfLines = 0;
-	_summaryDetailLabel.text = @"将自动隐藏序列号、IMEI、MAC、IP 地址、Wi-Fi 名称、凭据与个人路径。";
+	_summaryDetailLabel.text = NSLocalizedString(@"将自动隐藏序列号、IMEI、MAC、IP 地址、Wi-Fi 名称、凭据与个人路径。", nil);
 
 	_spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
 	_spinner.translatesAutoresizingMaskIntoConstraints = NO;
@@ -118,7 +118,7 @@
 	_shareItem.enabled = NO;
 	_copyItem.enabled = NO;
 	_refreshItem.enabled = NO;
-	_summaryTitleLabel.text = @"正在收集并脱敏…";
+	_summaryTitleLabel.text = NSLocalizedString(@"正在收集并脱敏…", nil);
 	[_spinner startAnimating];
 
 	[[AnnibaleSettingsClient sharedClient] exportDiagnosticWithCompletion:^(AnnibaleDiagExportResult *res) {
@@ -127,16 +127,16 @@
 		self->_lastResult = res;
 
 		if (!res.ok) {
-			self->_summaryTitleLabel.text = @"生成失败";
-			self->_summaryDetailLabel.text = res.errorMessage ?: @"未连接到控制服务";
+			self->_summaryTitleLabel.text = NSLocalizedString(@"生成失败", nil);
+			self->_summaryDetailLabel.text = res.errorMessage ?: NSLocalizedString(@"未连接到控制服务", nil);
 			self->_previewView.text = @"";
 			return;
 		}
 
 		double kb = (double)res.bytes / 1024.0;
-		self->_summaryTitleLabel.text = [NSString stringWithFormat:@"已就绪 · %.1f KB", kb];
+		self->_summaryTitleLabel.text = [NSString stringWithFormat:NSLocalizedString(@"已就绪 · %.1f KB", nil), kb];
 		self->_summaryDetailLabel.text = [NSString stringWithFormat:
-		    @"已自动隐藏 %u 处隐私字段（MAC %u / IP %u / 密钥与标识 %u / 路径 %u / 通信标识 %u）。分享前可在下方核对全文。",
+		    NSLocalizedString(@"已自动隐藏 %u 处隐私字段（MAC %u / IP %u / 密钥与标识 %u / 路径 %u / 通信标识 %u）。分享前可在下方核对全文。", nil),
 		    res.redactedTotal, res.redactedMac, res.redactedIp,
 		    res.redactedSecret, res.redactedPath, res.redactedTelecom];
 		self->_previewView.text = res.content ?: @"";
@@ -172,11 +172,11 @@
 		return;
 	}
 	UIPasteboard.generalPasteboard.string = _lastResult.content;
-	UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"已复制到剪贴板"
-	    message:[NSString stringWithFormat:@"共 %.1f KB 脱敏报告，可直接粘贴到问题反馈。",
+	UIAlertController *ac = [UIAlertController alertControllerWithTitle:NSLocalizedString(@"已复制到剪贴板", nil)
+	    message:[NSString stringWithFormat:NSLocalizedString(@"共 %.1f KB 脱敏报告，可直接粘贴到问题反馈。", nil),
 	        (double)_lastResult.bytes / 1024.0]
 	    preferredStyle:UIAlertControllerStyleAlert];
-	[ac addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+	[ac addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"好", nil) style:UIAlertActionStyleDefault handler:nil]];
 	[self presentViewController:ac animated:YES completion:nil];
 }
 

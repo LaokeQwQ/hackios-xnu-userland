@@ -189,7 +189,7 @@ func (in installation) dispatch(action string) error {
 	return in.execute("install")
 }
 
-func (in installation) installBase(layout string) error {
+func (in installation) installBase(layout, storePath string) error {
 	repos := []string{"deb https://stripe.owngoal.dev 1900 main", "https://apt.owngoal.dev"}
 	if layout == "Rootless" {
 		repos = []string{"deb https://apt.procurs.us " + procursusSuite + " main", "https://apt.owngoal.dev"}
@@ -198,6 +198,6 @@ func (in installation) installBase(layout string) error {
 	for _, repo := range repos {
 		args = append(args, "--repository", repo)
 	}
-	_, err := in.run(filepath.Join(in.base, storeDir, "usr/bin/irisin-cli"), append(args, "owngoal-bootstrap-vphone")...)
+	_, err := in.run(filepath.Join(storePath, "usr/bin/irisin-cli"), append(args, "owngoal-bootstrap-vphone")...)
 	return err
 }

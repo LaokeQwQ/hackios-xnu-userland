@@ -223,7 +223,7 @@ static BOOL AnnVerifyPackage(int fd, NSDictionary *package)
 			BOOL valid = safe && AnnVerifyPackage(existing, package);
 			close(existing);
 			if (!safe) {
-				[self finish:@"已有文件类型或权限异常。请检查下载目录。"];
+				[self finish:NSLocalizedString(@"已有文件类型或权限异常。请检查下载目录。", nil)];
 				return;
 			}
 			if (valid) {
@@ -232,13 +232,13 @@ static BOOL AnnVerifyPackage(int fd, NSDictionary *package)
 				continue;
 			}
 		} else if (errno != ENOENT) {
-			[self finish:@"无法读取已有下载。请检查存储权限。"];
+			[self finish:NSLocalizedString(@"无法读取已有下载。请检查存储权限。", nil)];
 			return;
 		}
 		if (self.cancelled) break;
 		_fd = openat(_dir, AnnStagePartial, O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC | O_RDWR, 0600);
 		if (_fd < 0) {
-			[self finish:@"无法创建下载文件。请检查可用空间和存储权限。"];
+			[self finish:NSLocalizedString(@"无法创建下载文件。请检查可用空间和存储权限。", nil)];
 			return;
 		}
 		[self requestPackage:package[@"url"]];
@@ -263,13 +263,13 @@ static BOOL AnnVerifyPackage(int fd, NSDictionary *package)
 			self->_packages = AnnPackageManifest();
 		}
 		if (!self->_packages) {
-			[self finish:@"组件清单缺失或无效。请检查控制应用版本。"];
+			[self finish:NSLocalizedString(@"组件清单缺失或无效。请检查控制应用版本。", nil)];
 			return;
 		}
 		for (NSDictionary *entry in self->_packages) self->_total += [entry[@"size"] longLongValue];
 		self->_dir = AnnOpenStage(YES);
 		if (self->_dir < 0 || !AnnRemoveStageFile(self->_dir, AnnStagePartial)) {
-			[self finish:@"无法安全使用下载目录。请检查存储权限。"];
+			[self finish:NSLocalizedString(@"无法安全使用下载目录。请检查存储权限。", nil)];
 			return;
 		}
 		NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
@@ -294,7 +294,7 @@ static BOOL AnnVerifyPackage(int fd, NSDictionary *package)
 	    ![url.scheme isEqualToString:@"https"] || ![url.host isEqualToString:@"release-assets.githubusercontent.com"] ||
 	    url.user || url.password || url.port || ![request.HTTPMethod isEqualToString:@"GET"]) {
 		completion(nil);
-		[self finish:@"下载地址发生未经允许的跳转。"];
+		[self finish:NSLocalizedString(@"下载地址发生未经允许的跳转。", nil)];
 		return;
 	}
 	_redirected = YES;
@@ -318,7 +318,7 @@ static BOOL AnnVerifyPackage(int fd, NSDictionary *package)
 	if (!_completion || self.cancelled || status != 200 ||
 	    (response.expectedContentLength >= 0 && response.expectedContentLength != _size)) {
 		completion(NSURLSessionResponseCancel);
-		[self finish:status != 200 ? [NSString stringWithFormat:@"下载请求失败（HTTP %ld）。", (long)status] : @"文件大小与清单不符。"];
+		[self finish:status != 200 ? [NSString stringWithFormat:NSLocalizedString(@"下载请求失败（HTTP %ld）。", nil), (long)status] : NSLocalizedString(@"文件大小与清单不符。", nil)];
 		return;
 	}
 	completion(NSURLSessionResponseAllow);
@@ -328,7 +328,7 @@ static BOOL AnnVerifyPackage(int fd, NSDictionary *package)
 {
 	if (!_completion || self.cancelled) return;
 	if (data.length > (NSUInteger)(_size - _received)) {
-		[self finish:@"下载内容超出清单大小。"];
+		[self finish:NSLocalizedString(@"下载内容超出清单大小。", nil)];
 		return;
 	}
 	const uint8_t *source = data.bytes;
@@ -336,7 +336,7 @@ static BOOL AnnVerifyPackage(int fd, NSDictionary *package)
 		ssize_t n = write(_fd, source, left);
 		if (n < 0 && errno == EINTR) continue;
 		if (n <= 0) {
-			[self finish:@"写入失败。请检查设备的可用空间。"];
+			[self finish:NSLocalizedString(@"写入失败。请检查设备的可用空间。", nil)];
 			return;
 		}
 		source += n;
@@ -360,17 +360,17 @@ static BOOL AnnVerifyPackage(int fd, NSDictionary *package)
 		return;
 	}
 	if (self.cancelled || error) {
-		[self finish:error.code == NSURLErrorTimedOut ? @"下载超时。" : @"下载中断。请检查网络连接。"];
+		[self finish:error.code == NSURLErrorTimedOut ? NSLocalizedString(@"下载超时。", nil) : NSLocalizedString(@"下载中断。请检查网络连接。", nil)];
 		return;
 	}
 	NSDictionary *package = _packages[_index];
 	if (_received != _size || !AnnVerifyPackage(_fd, package)) {
-		[self finish:@"文件大小或 SHA-256 校验失败。"];
+		[self finish:NSLocalizedString(@"文件大小或 SHA-256 校验失败。", nil)];
 		return;
 	}
 	if (self.cancelled || fsync(_fd) != 0 || renameat(_dir, AnnStagePartial, _dir,
 	    [package[@"name"] fileSystemRepresentation]) != 0) {
-		[self finish:@"无法保存已校验的文件。请检查设备的可用空间。"];
+		[self finish:NSLocalizedString(@"无法保存已校验的文件。请检查设备的可用空间。", nil)];
 		return;
 	}
 	close(_fd);

@@ -7,6 +7,7 @@
 
 #import <UIKit/UIKit.h>
 
+#import "control_app_l10n.h"
 #include "annibale_settings_core.h"
 #include "annibale_usbc_parse.h"
 

@@ -31,6 +31,7 @@ extern "C" {
 
 /* Opt-in rootless /var/jb & tweak injection defaults (zero third-party binaries bundled). */
 #define ANN_JB_STORE_DIR_DEFAULT        "/private/var/annibale-jb/procursus"
+#define ANN_JB_ROOTHIDE_PARENT_DEFAULT  "/private/var/containers/Bundle/Application"
 #define ANN_JB_LINK_DEFAULT             "/private/var/jb"
 #define ANN_JB_FLAG_DEFAULT             "/private/var/annibale-settings/jb.enabled"
 #define ANN_TWEAKS_FLAG_DEFAULT         "/private/var/annibale-settings/tweaks.enabled"
@@ -51,6 +52,7 @@ struct ann_sm_active_info {
 
 struct ann_jb_paths {
 	char store_dir[512];
+	char roothide_parent[512];
 	char jb_link[512];
 	char jb_flag[512];
 	char tweaks_flag[512];

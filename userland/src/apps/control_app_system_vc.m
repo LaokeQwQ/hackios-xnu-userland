@@ -41,15 +41,15 @@
 	_summaryLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
 	_summaryLabel.textColor = UIColor.secondaryLabelColor;
 	_summaryLabel.numberOfLines = 0;
-	_summaryLabel.text = @"正在读取并脱敏崩溃报告…";
+	_summaryLabel.text = NSLocalizedString(@"正在读取并脱敏崩溃报告…", nil);
 
 	_copyButton = [UIButton buttonWithType:UIButtonTypeSystem];
-	[_copyButton setTitle:@"复制脱敏正文" forState:UIControlStateNormal];
+	[_copyButton setTitle:NSLocalizedString(@"复制脱敏正文", nil) forState:UIControlStateNormal];
 	_copyButton.enabled = NO;
 	[_copyButton addTarget:self action:@selector(copyContent) forControlEvents:UIControlEventTouchUpInside];
 
 	_shareButton = [UIButton buttonWithType:UIButtonTypeSystem];
-	[_shareButton setTitle:@"分享" forState:UIControlStateNormal];
+	[_shareButton setTitle:NSLocalizedString(@"分享", nil) forState:UIControlStateNormal];
 	_shareButton.enabled = NO;
 	[_shareButton addTarget:self action:@selector(shareContent:) forControlEvents:UIControlEventTouchUpInside];
 
@@ -86,12 +86,12 @@
 		if (ok && content != nil) {
 			self->_sanitizedText = content;
 			self->_textView.text = content;
-			self->_summaryLabel.text = [NSString stringWithFormat:@"已完成隐私脱敏（替换 %u 处敏感字段）· 原始大小 %llu 字节",
+			self->_summaryLabel.text = [NSString stringWithFormat:NSLocalizedString(@"已完成隐私脱敏（替换 %u 处敏感字段）· 原始大小 %llu 字节", nil),
 			    redacted, (unsigned long long)self->_entry.sizeBytes];
 			self->_copyButton.enabled = YES;
 			self->_shareButton.enabled = YES;
 		} else {
-			self->_summaryLabel.text = err ?: @"读取崩溃报告失败";
+			self->_summaryLabel.text = err ?: NSLocalizedString(@"读取崩溃报告失败", nil);
 			self->_textView.text = @"";
 		}
 	}];
@@ -101,10 +101,10 @@
 {
 	if (_sanitizedText.length == 0) return;
 	[UIPasteboard generalPasteboard].string = _sanitizedText;
-	UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"已复制脱敏崩溃报告"
-	    message:@"已移除序列号、地址与凭据等敏感字段。"
+	UIAlertController *ac = [UIAlertController alertControllerWithTitle:NSLocalizedString(@"已复制脱敏崩溃报告", nil)
+	    message:NSLocalizedString(@"已移除序列号、地址与凭据等敏感字段。", nil)
 	    preferredStyle:UIAlertControllerStyleAlert];
-	[ac addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+	[ac addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"好", nil) style:UIAlertActionStyleDefault handler:nil]];
 	[self presentViewController:ac animated:YES completion:nil];
 }
 
@@ -136,7 +136,7 @@
 - (void)viewDidLoad
 {
 	[super viewDidLoad];
-	self.title = @"应用崩溃报告";
+	self.title = NSLocalizedString(@"应用崩溃报告", nil);
 	self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
 	self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
 	    initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh target:self action:@selector(reloadList)];
@@ -163,12 +163,12 @@
 
 - (NSString *)tableView:(__unused UITableView *)tableView titleForHeaderInSection:(__unused NSInteger)section
 {
-	return @"最近崩溃记录（按时间倒序）";
+	return NSLocalizedString(@"最近崩溃记录（按时间倒序）", nil);
 }
 
 - (NSString *)tableView:(__unused UITableView *)tableView titleForFooterInSection:(__unused NSInteger)section
 {
-	return @"点击任意 .ips 报告可查看自动脱敏后的正文并复制或分享，原始日志中的序列号、IP、MAC 与路径会自动遮盖。";
+	return NSLocalizedString(@"点击任意 .ips 报告可查看自动脱敏后的正文并复制或分享，原始日志中的序列号、IP、MAC 与路径会自动遮盖。", nil);
 }
 
 - (NSInteger)tableView:(__unused UITableView *)tableView numberOfRowsInSection:(__unused NSInteger)section
@@ -182,7 +182,7 @@
 	UIListContentConfiguration *cfg = [cell defaultContentConfiguration];
 	if (_entries.count == 0) {
 		cell.selectionStyle = UITableViewCellSelectionStyleNone;
-		cfg.text = _loading ? @"正在读取崩溃报告…" : (_errorText ?: @"暂无崩溃报告");
+		cfg.text = _loading ? NSLocalizedString(@"正在读取崩溃报告…", nil) : (_errorText ?: NSLocalizedString(@"暂无崩溃报告", nil));
 		cfg.textProperties.color = UIColor.secondaryLabelColor;
 		cell.contentConfiguration = cfg;
 		return cell;
@@ -195,7 +195,7 @@
 	NSDateFormatter *fmt = [[NSDateFormatter alloc] init];
 	fmt.dateFormat = @"yyyy-MM-dd HH:mm:ss";
 	cfg.secondaryText = [NSString stringWithFormat:@"%@ · %.1f KB · %@",
-	    [e.source isEqualToString:@"r"] ? @"系统" : @"用户",
+	    [e.source isEqualToString:@"r"] ? NSLocalizedString(@"系统", nil) : NSLocalizedString(@"用户", nil),
 	    (double)e.sizeBytes / 1024.0,
 	    (e.mtime > 0) ? [fmt stringFromDate:dt] : @"--"];
 	cfg.secondaryTextProperties.color = UIColor.secondaryLabelColor;
@@ -258,7 +258,7 @@ static void AnnPanelPixels(uint32_t *pixels, int width, int height, int mode, in
 	_canvas.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
 	_canvas.userInteractionEnabled = YES;
 	_canvas.isAccessibilityElement = YES;
-	_canvas.accessibilityHint = @"轻点可隐藏或显示操作按钮。";
+	_canvas.accessibilityHint = NSLocalizedString(@"轻点可隐藏或显示操作按钮。", nil);
 	[_canvas addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(toggleControls)]];
 	[_canvas addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(movePattern:)]];
 	[self.view addSubview:_canvas];
@@ -267,11 +267,11 @@ static void AnnPanelPixels(uint32_t *pixels, int width, int height, int mode, in
 	help.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
 	help.numberOfLines = 0;
 	help.textColor = UIColor.whiteColor;
-	help.text = @"轻点画面隐藏或显示按钮。左右滑动后松手，观察竖线是否跟着渐变或斜线移动。";
+	help.text = NSLocalizedString(@"轻点画面隐藏或显示按钮。左右滑动后松手，观察竖线是否跟着渐变或斜线移动。", nil);
 	_choices = [[UIStackView alloc] init];
 	_choices.distribution = UIStackViewDistributionFillEqually;
 	_choices.spacing = 8;
-	for (NSString *name in @[@"中灰", @"深灰", @"渐变", @"斜线"]) {
+	for (NSString *name in @[NSLocalizedString(@"中灰", nil), NSLocalizedString(@"深灰", nil), NSLocalizedString(@"渐变", nil), NSLocalizedString(@"斜线", nil)]) {
 		UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
 		button.tag = _choices.arrangedSubviews.count;
 		[button setTitle:name forState:UIControlStateNormal];
@@ -281,7 +281,7 @@ static void AnnPanelPixels(uint32_t *pixels, int width, int height, int mode, in
 		[_choices addArrangedSubview:button];
 	}
 	UIButton *back = [UIButton buttonWithType:UIButtonTypeSystem];
-	[back setTitle:@"返回" forState:UIControlStateNormal];
+	[back setTitle:NSLocalizedString(@"返回", nil) forState:UIControlStateNormal];
 	[back setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
 	[back addTarget:self action:@selector(closeCheck) forControlEvents:UIControlEventTouchUpInside];
 	_controls = [[UIStackView alloc] initWithArrangedSubviews:@[help, _choices, back]];
@@ -368,15 +368,15 @@ static NSString *const AnnProjectURL = @"https://github.com/iola1999/hackios-red
 static NSString *AnnLinkStatus(const char *name)
 {
 	int fd = socket(AF_INET, SOCK_DGRAM, 0);
-	if (fd < 0) return @"无法读取";
+	if (fd < 0) return NSLocalizedString(@"无法读取", nil);
 	struct ifmediareq media = {0};
 	strlcpy(media.ifm_name, name, sizeof(media.ifm_name));
 	int rc = ioctl(fd, SIOCGIFMEDIA, &media);
 	close(fd);
 	/* The iPhoneOS SDK omits net/if_media.h. Both K90 drivers return IFM_AVALID and IFM_ACTIVE. */
 	const int valid = 0x01, active = 0x02;
-	if (rc < 0 || !(media.ifm_status & valid)) return @"无法读取";
-	return (media.ifm_status & active) ? @"已连接" : @"未连接";
+	if (rc < 0 || !(media.ifm_status & valid)) return NSLocalizedString(@"无法读取", nil);
+	return (media.ifm_status & active) ? NSLocalizedString(@"已连接", nil) : NSLocalizedString(@"未连接", nil);
 }
 
 static NSString *AnnDNSStatus(void)
@@ -386,7 +386,7 @@ static NSString *AnnDNSStatus(void)
 	int rc = getaddrinfo("github.com", NULL, &hints, &result);
 	BOOL resolved = rc == 0 && result != NULL;
 	if (result) freeaddrinfo(result);
-	return resolved ? @"解析成功" : @"解析失败";
+	return resolved ? NSLocalizedString(@"解析成功", nil) : NSLocalizedString(@"解析失败", nil);
 }
 
 static NSURL *AnnSourceURL(NSArray *packages, NSString *field, NSString *host, NSString *prefix)
@@ -408,10 +408,10 @@ static NSURL *AnnSourceURL(NSArray *packages, NSString *field, NSString *host, N
 static NSString *AnnHeadStatus(NSHTTPURLResponse *response, NSError *error, BOOL release)
 {
 	if (error) {
-		if (error.code == NSURLErrorTimedOut) return @"请求超时";
-		if (error.code == NSURLErrorNotConnectedToInternet) return @"网络未连接";
-		if (error.code == NSURLErrorCannotFindHost) return @"域名解析失败";
-		return [NSString stringWithFormat:@"请求失败（%ld）", (long)error.code];
+		if (error.code == NSURLErrorTimedOut) return NSLocalizedString(@"请求超时", nil);
+		if (error.code == NSURLErrorNotConnectedToInternet) return NSLocalizedString(@"网络未连接", nil);
+		if (error.code == NSURLErrorCannotFindHost) return NSLocalizedString(@"域名解析失败", nil);
+		return [NSString stringWithFormat:NSLocalizedString(@"请求失败（%ld）", nil), (long)error.code];
 	}
 	NSInteger code = response.statusCode;
 	if (code >= 300 && code < 400) {
@@ -423,15 +423,15 @@ static NSString *AnnHeadStatus(NSHTTPURLResponse *response, NSError *error, BOOL
 				NSCharacterSet *chars = [NSCharacterSet characterSetWithCharactersInString:
 				    @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-+"];
 				if (tag.length && tag.length <= 64 && [tag rangeOfCharacterFromSet:chars.invertedSet].location == NSNotFound) {
-					return [@"GitHub 最新发布 · " stringByAppendingString:tag];
+					return [NSLocalizedString(@"GitHub 最新发布 · ", nil) stringByAppendingString:tag];
 				}
 			}
-			return @"未取得发布标签";
+			return NSLocalizedString(@"未取得发布标签", nil);
 		}
-		return [NSString stringWithFormat:@"收到重定向（HTTP %ld）", (long)code];
+		return [NSString stringWithFormat:NSLocalizedString(@"收到重定向（HTTP %ld）", nil), (long)code];
 	}
-	if (code >= 200 && code < 300) return release ? @"未取得发布标签" : @"可访问";
-	return code > 0 ? [NSString stringWithFormat:@"HTTP %ld", (long)code] : @"未收到响应";
+	if (code >= 200 && code < 300) return release ? NSLocalizedString(@"未取得发布标签", nil) : NSLocalizedString(@"可访问", nil);
+	return code > 0 ? [NSString stringWithFormat:@"HTTP %ld", (long)code] : NSLocalizedString(@"未收到响应", nil);
 }
 
 static NSURLSessionConfiguration *AnnCheckConfiguration(void)
@@ -450,7 +450,7 @@ static NSURLSessionConfiguration *AnnCheckConfiguration(void)
 static void AnnCheckHEAD(NSURLSession *session, NSURL *url, BOOL release, void (^done)(NSString *))
 {
 	if (!url) {
-		done(@"未找到组件地址");
+		done(NSLocalizedString(@"未找到组件地址", nil));
 		return;
 	}
 	NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
@@ -492,7 +492,7 @@ static void AnnCheckHEAD(NSURLSession *session, NSURL *url, BOOL release, void (
 - (void)viewDidLoad
 {
 	[super viewDidLoad];
-	self.title = @"设备信息与关于";
+	self.title = NSLocalizedString(@"设备信息与关于", nil);
 	self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
 	_info = [[AnnibaleDeviceInfo alloc] init];
 	_serialRevealed = NO;
@@ -577,29 +577,29 @@ static void AnnCheckHEAD(NSURLSession *session, NSURL *url, BOOL release, void (
 
 - (void)promptSafeModeReboot
 {
-	UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"以安全模式重启"
-	    message:@"单次安全模式将跳过 NVRAM 自定义启动参数、无根环境与全部插件，进入桌面后自动清除该标记；下次正常重启即恢复原设置。"
+	UIAlertController *ac = [UIAlertController alertControllerWithTitle:NSLocalizedString(@"以安全模式重启", nil)
+	    message:NSLocalizedString(@"单次安全模式将跳过 NVRAM 自定义启动参数、无根环境与全部插件，进入桌面后自动清除该标记；下次正常重启即恢复原设置。", nil)
 	    preferredStyle:UIAlertControllerStyleActionSheet];
-	[ac addAction:[UIAlertAction actionWithTitle:@"标准安全模式（仅本次）" style:UIAlertActionStyleDefault
+	[ac addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"标准安全模式（仅本次）", nil) style:UIAlertActionStyleDefault
 	    handler:^(__unused UIAlertAction *a) {
-		[self armSafeModeLevel:1 label:@"标准安全模式"];
+		[self armSafeModeLevel:1 label:NSLocalizedString(@"标准安全模式", nil)];
 	}]];
-	[ac addAction:[UIAlertAction actionWithTitle:@"安全模式 + 保守图形基线（仅本次）" style:UIAlertActionStyleDestructive
+	[ac addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"安全模式 + 保守图形基线（仅本次）", nil) style:UIAlertActionStyleDestructive
 	    handler:^(__unused UIAlertAction *a) {
-		[self armSafeModeLevel:2 label:@"安全模式 + 保守图形基线"];
+		[self armSafeModeLevel:2 label:NSLocalizedString(@"安全模式 + 保守图形基线", nil)];
 	}]];
-	[ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+	[ac addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"取消", nil) style:UIAlertActionStyleCancel handler:nil]];
 	[self presentViewController:ac animated:YES completion:nil];
 }
 
 - (void)armSafeModeLevel:(int)level label:(NSString *)label
 {
 	[[AnnibaleSettingsClient sharedClient] setSafeModeLevel:level completion:^(BOOL ok, __unused BOOL ap, __unused BOOL rb, NSString *msg) {
-		UIAlertController *res = [UIAlertController alertControllerWithTitle:(ok ? @"已设置单次安全模式" : @"设置失败")
-		    message:(ok ? [NSString stringWithFormat:@"已写入 %@ 标记。请在「设置 -> 通用 -> 关机」或使用电源键重启设备，启动完成将自动清除该标记。", label]
-		                : (msg ?: @"无法写入安全模式标记"))
+		UIAlertController *res = [UIAlertController alertControllerWithTitle:(ok ? NSLocalizedString(@"已设置单次安全模式", nil) : NSLocalizedString(@"设置失败", nil))
+		    message:(ok ? [NSString stringWithFormat:NSLocalizedString(@"已写入 %@ 标记。请在「设置 -> 通用 -> 关机」或使用电源键重启设备，启动完成将自动清除该标记。", nil), label]
+		                : (msg ?: NSLocalizedString(@"无法写入安全模式标记", nil)))
 		    preferredStyle:UIAlertControllerStyleAlert];
-		[res addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+		[res addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"好", nil) style:UIAlertActionStyleDefault handler:nil]];
 		[self presentViewController:res animated:YES completion:nil];
 	}];
 }
@@ -612,24 +612,24 @@ static void AnnCheckHEAD(NSURLSession *session, NSURL *url, BOOL release, void (
 - (NSString *)tableView:(__unused UITableView *)tableView titleForHeaderInSection:(NSInteger)section
 {
 	switch (section) {
-	case 0: return @"设备标识与系统版本（只读）";
-	case 1: return @"单次安全模式启动";
-	case 3: return @"网络与更新";
-	case 4: return @"显示检查";
-	default: return @"关于与开源许可";
+	case 0: return NSLocalizedString(@"设备标识与系统版本（只读）", nil);
+	case 1: return NSLocalizedString(@"单次安全模式启动", nil);
+	case 3: return NSLocalizedString(@"网络与更新", nil);
+	case 4: return NSLocalizedString(@"显示检查", nil);
+	default: return NSLocalizedString(@"关于与开源许可", nil);
 	}
 }
 
 - (NSString *)tableView:(__unused UITableView *)tableView titleForFooterInSection:(NSInteger)section
 {
 	if (section == 0) {
-		return @"轻点序列号可显示或隐藏完整内容。";
+		return NSLocalizedString(@"轻点序列号可显示或隐藏完整内容。", nil);
 	}
 	if (section == 2) {
-		return @"首次启用时从 GitHub 下载 Irisin。已有的 Sileo 环境会保留。";
+		return NSLocalizedString(@"首次启用时从 GitHub 下载 Irisin。已有的 Sileo 环境会保留。", nil);
 	}
 	if (section == 3) {
-		return @"点按后才联网。网络自检会检查本机连接、解析 github.com，并读取 GitHub、OwnGoal 和 Procursus 的响应头。版本检查仅查看 HackiOS 的发布标签。";
+		return NSLocalizedString(@"点按后才联网。网络自检会检查本机连接、解析 github.com，并读取 GitHub、OwnGoal 和 Procursus 的响应头。版本检查仅查看 HackiOS 的发布标签。", nil);
 	}
 	return nil;
 }
@@ -650,7 +650,7 @@ static void AnnCheckHEAD(NSURLSession *session, NSURL *url, BOOL release, void (
 	if (indexPath.section == 4) {
 		UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
 		UIListContentConfiguration *cfg = [cell defaultContentConfiguration];
-		cfg.text = @"屏幕中线检查";
+		cfg.text = NSLocalizedString(@"屏幕中线检查", nil);
 		cfg.image = [UIImage systemImageNamed:@"rectangle.inset.filled"];
 		cell.contentConfiguration = cfg;
 		cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
@@ -661,17 +661,17 @@ static void AnnCheckHEAD(NSURLSession *session, NSURL *url, BOOL release, void (
 		UIListContentConfiguration *cfg = [cell defaultContentConfiguration];
 		if (indexPath.row < 2) {
 			BOOL release = indexPath.row == 1;
-			cfg.text = release ? @"检查 HackiOS 新版本" : @"网络自检";
+			cfg.text = release ? NSLocalizedString(@"检查 HackiOS 新版本", nil) : NSLocalizedString(@"网络自检", nil);
 			cfg.image = [UIImage systemImageNamed:release ? @"arrow.down.circle" : @"network"];
 			cfg.textProperties.color = _checkSession ? UIColor.secondaryLabelColor : UIColor.systemBlueColor;
 			if (_checkSession && _checkingRelease == release) {
-				cfg.secondaryText = @"正在检查…";
+				cfg.secondaryText = NSLocalizedString(@"正在检查…", nil);
 			} else if (release) {
 				cfg.secondaryText = _releaseStatus;
 			}
 			if (_checkSession) cell.selectionStyle = UITableViewCellSelectionStyleNone;
 		} else {
-			NSArray *titles = @[@"Wi-Fi", @"蜂窝数据", @"DNS · github.com", @"GitHub 项目", @"Irisin · GitHub", @"OwnGoal", @"Procursus", @"Sileo · GitHub", @"Sileo · Procursus"];
+			NSArray *titles = @[@"Wi-Fi", NSLocalizedString(@"蜂窝数据", nil), @"DNS · github.com", NSLocalizedString(@"GitHub 项目", nil), @"Irisin · GitHub", @"OwnGoal", @"Procursus", @"Sileo · GitHub", @"Sileo · Procursus"];
 			NSUInteger i = (NSUInteger)indexPath.row - 2;
 			cfg = [UIListContentConfiguration valueCellConfiguration];
 			cfg.text = titles[i];
@@ -685,7 +685,7 @@ static void AnnCheckHEAD(NSURLSession *session, NSURL *url, BOOL release, void (
 	if (indexPath.section == 1) {
 		UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
 		UIListContentConfiguration *cfg = [cell defaultContentConfiguration];
-		cfg.text = @"以安全模式重启…";
+		cfg.text = NSLocalizedString(@"以安全模式重启…", nil);
 		cfg.textProperties.color = UIColor.systemOrangeColor;
 		cfg.image = [UIImage systemImageNamed:@"shield.lefthalf.filled"];
 		cfg.imageProperties.tintColor = UIColor.systemOrangeColor;
@@ -699,7 +699,7 @@ static void AnnCheckHEAD(NSURLSession *session, NSURL *url, BOOL release, void (
 
 	if (indexPath.section == 0) {
 		if (indexPath.row == 0) {
-			cfg.text = @"序列号";
+			cfg.text = NSLocalizedString(@"序列号", nil);
 			cfg.secondaryText = (_serialRevealed && _info.serialRaw.length > 0)
 			    ? _info.serialRaw
 			    : (_info.serialMasked.length > 0 ? _info.serialMasked : @"--");
@@ -707,21 +707,21 @@ static void AnnCheckHEAD(NSURLSession *session, NSURL *url, BOOL release, void (
 			cfg.imageProperties.tintColor = UIColor.systemBlueColor;
 		} else if (indexPath.row == 1) {
 			cell.selectionStyle = UITableViewCellSelectionStyleNone;
-			cfg.text = @"硬件型号";
+			cfg.text = NSLocalizedString(@"硬件型号", nil);
 			cfg.secondaryText = _info.model.length > 0 ? _info.model : @"--";
 		} else if (indexPath.row == 2) {
 			cell.selectionStyle = UITableViewCellSelectionStyleNone;
-			cfg.text = @"系统版本";
+			cfg.text = NSLocalizedString(@"系统版本", nil);
 			cfg.secondaryText = _info.osVersion.length > 0 ? _info.osVersion : @"--";
 		} else if (indexPath.row == 3) {
 			cell.selectionStyle = UITableViewCellSelectionStyleNone;
-			cfg.text = @"控制应用版本";
+			cfg.text = NSLocalizedString(@"控制应用版本", nil);
 			NSString *ver = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"--";
 			cfg.secondaryText = ver;
 		} else {
 			cell.selectionStyle = UITableViewCellSelectionStyleNone;
 			cfg = [cell defaultContentConfiguration];
-			cfg.text = @"内核构建";
+			cfg.text = NSLocalizedString(@"内核构建", nil);
 			cfg.secondaryText = _info.kernelVersion.length > 0 ? _info.kernelVersion : @"--";
 			cfg.secondaryTextProperties.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightRegular];
 			cfg.secondaryTextProperties.color = UIColor.secondaryLabelColor;
@@ -734,19 +734,19 @@ static void AnnCheckHEAD(NSURLSession *session, NSURL *url, BOOL release, void (
 	cell.selectionStyle = UITableViewCellSelectionStyleNone;
 	if (indexPath.row == 0) {
 		cfg = [cell defaultContentConfiguration];
-		cfg.text = @"项目仓库";
+		cfg.text = NSLocalizedString(@"项目仓库", nil);
 		cfg.secondaryText = @"github.com/iola1999/hackios-redmi-k90-annibale";
 		cfg.secondaryTextProperties.color = UIColor.secondaryLabelColor;
 	} else if (indexPath.row == 1) {
 		cfg = [cell defaultContentConfiguration];
-		cfg.text = @"核心组件许可";
-		cfg.secondaryText = @"XNU、Mesa、TrollStore 和软件包安装工具";
+		cfg.text = NSLocalizedString(@"核心组件许可", nil);
+		cfg.secondaryText = NSLocalizedString(@"XNU、Mesa、TrollStore 和软件包安装工具", nil);
 		cell.selectionStyle = UITableViewCellSelectionStyleDefault;
 		cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
 		cfg.secondaryTextProperties.color = UIColor.secondaryLabelColor;
 	} else {
 		cfg = [cell defaultContentConfiguration];
-		cfg.text = @"可选外部组件上游";
+		cfg.text = NSLocalizedString(@"可选外部组件上游", nil);
 		cfg.secondaryText = @"Irisin (github.com/Lakr233/Irisin) · Procursus (apt.procurs.us) · Sileo (github.com/Sileo) · ElleKit (ellekit.space) · Havoc (havoc.app) · Chariz (repo.chariz.com)";
 		cfg.secondaryTextProperties.color = UIColor.secondaryLabelColor;
 		cfg.secondaryTextProperties.numberOfLines = 2;
@@ -765,7 +765,7 @@ static void AnnCheckHEAD(NSURLSession *session, NSURL *url, BOOL release, void (
 		[self promptSafeModeReboot];
 	} else if (indexPath.section == 2 && indexPath.row == 1) {
 		UIViewController *vc = [[UIViewController alloc] init];
-		vc.title = @"开源许可";
+		vc.title = NSLocalizedString(@"开源许可", nil);
 		UITextView *notice = [[UITextView alloc] init];
 		notice.editable = NO;
 		notice.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];

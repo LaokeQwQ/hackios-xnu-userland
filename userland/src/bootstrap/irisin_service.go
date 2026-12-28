@@ -109,13 +109,12 @@ func (in installation) irisinService(action string) error {
 	if opened, e := parent.Stat("."); e != nil || !os.SameFile(st, opened) {
 		return fs.ErrPermission
 	}
-	ok, err := managedDirectory(parent, storeDir)
-	if err != nil || !ok {
-		return fs.ErrPermission
-	}
-	layout, err := installedLayout(parent, storeDir)
+	storeParent, dir, fullPath, layout, ownedParent, err := in.activeStore(parent)
 	if err != nil || layout == "" {
 		return fs.ErrPermission
+	}
+	if ownedParent {
+		defer storeParent.Close()
 	}
 	if action == "stop-irisin" {
 		_, err = daemonLock(parent, true)
@@ -129,7 +128,7 @@ func (in installation) irisinService(action string) error {
 		defer lock.Close()
 		defer runtime.KeepAlive(lock)
 	}
-	root, err := parent.OpenRoot(storeDir)
+	root, err := storeParent.OpenRoot(dir)
 	if err != nil {
 		return err
 	}
@@ -143,9 +142,23 @@ func (in installation) irisinService(action string) error {
 	}
 	switch action {
 	case "owngoal":
-		return in.installBase(layout)
+		if layout == "RootHide" {
+			if err = ensureRootHideLinks(root); err != nil {
+				return err
+			}
+		}
+		if err = in.installBase(layout, fullPath); err != nil {
+			return err
+		}
+		if layout == "RootHide" {
+			return repairRootHide(root, fullPath, in.run)
+		}
+		return nil
 	case "serve-irisin":
-		daemon := filepath.Join(in.base, storeDir, "usr/libexec/irisind")
+		if layout == "RootHide" {
+			_ = repairRootHide(root, fullPath, in.run)
+		}
+		daemon := filepath.Join(fullPath, "usr/libexec/irisind")
 		return syscall.Exec(daemon, []string{daemon}, os.Environ())
 	default:
 		return fmt.Errorf("invalid Irisin service action")

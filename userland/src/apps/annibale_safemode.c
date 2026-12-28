@@ -584,6 +584,7 @@ ann_jb_paths_init_default(struct ann_jb_paths *paths)
 	}
 	memset(paths, 0, sizeof(*paths));
 	snprintf(paths->store_dir, sizeof(paths->store_dir), "%s", ANN_JB_STORE_DIR_DEFAULT);
+	snprintf(paths->roothide_parent, sizeof(paths->roothide_parent), "%s", ANN_JB_ROOTHIDE_PARENT_DEFAULT);
 	snprintf(paths->jb_link, sizeof(paths->jb_link), "%s", ANN_JB_LINK_DEFAULT);
 	snprintf(paths->jb_flag, sizeof(paths->jb_flag), "%s", ANN_JB_FLAG_DEFAULT);
 	snprintf(paths->tweaks_flag, sizeof(paths->tweaks_flag), "%s", ANN_TWEAKS_FLAG_DEFAULT);
@@ -612,41 +613,7 @@ open_store_parent(const struct ann_jb_paths *paths, const char **name)
 	return open(parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
 }
 
-/* Only the importer publishes the version marker. A pre-existing dpkg database
- * alone cannot establish ownership for activation or removal. */
-static int
-open_managed_prefix(const struct ann_jb_paths *paths, bool staging, enum ann_jb_layout *layout)
-{
-	const char *name;
-	int parent = open_store_parent(paths, &name);
-	if (parent < 0) return -1;
-	struct stat st;
-	if (fstat(parent, &st) || st.st_uid != geteuid() || (st.st_mode & 0022)) {
-		close(parent);
-		errno = EACCES;
-		return -1;
-	}
-	int fd = openat(parent, staging ? "procursus.new" : name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-	int err = errno;
-	close(parent);
-	if (fd < 0) {
-		errno = err;
-		return -1;
-	}
-	int marker = openat(fd, ".annibale-bootstrap", O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
-	char version[3];
-	bool managed = marker >= 0 && !fstat(fd, &st) && st.st_uid == geteuid() && !(st.st_mode & 0022) &&
-	    !fstat(marker, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() && !(st.st_mode & 0022) &&
-	    st.st_nlink == 1 && read(marker, version, sizeof(version)) == 2 && version[1] == '\n' && version[0] >= '1' && version[0] <= '3';
-	if (marker >= 0) close(marker);
-	if (!managed) {
-		close(fd);
-		errno = EEXIST;
-		return -1;
-	}
-	if (layout) *layout = (enum ann_jb_layout)(version[0] - '0');
-	return fd;
-}
+#include "annibale_roothide.inc"
 
 static int
 jb_store_status(const struct ann_jb_paths *paths, enum ann_jb_layout *layout)
@@ -967,6 +934,13 @@ ann_jb_wipe(const struct ann_jb_paths *paths)
 	}
 	int status = jb_store_status(paths, NULL);
 	if (status) return status == ENOENT ? 0 : status;
+	int rh_parent = -1;
+	char rh_name[32];
+	if (scan_roothide_parent(paths, &rh_parent, rh_name) == 0) {
+		int rc = rm_tree_nofollow(rh_parent, rh_name, 0);
+		close(rh_parent);
+		return rc;
+	}
 	const char *name;
 	int fd = open_store_parent(paths, &name);
 	if (fd < 0) return errno == ENOENT ? 0 : errno;

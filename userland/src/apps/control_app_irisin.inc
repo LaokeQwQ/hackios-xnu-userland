@@ -20,7 +20,7 @@
 - (void)viewDidLoad
 {
 	[super viewDidLoad];
-	self.title = @"安装无根环境";
+	self.title = NSLocalizedString(@"安装无根环境", nil);
 	self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
 	UIButtonConfiguration *config = [UIButtonConfiguration filledButtonConfiguration];
 	config.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
@@ -66,8 +66,8 @@
 	BOOL busy = _transfer != nil;
 	BOOL valid = AnnIrisinPackage(_rootless) != nil;
 	_next.enabled = busy || (valid && self.onVerified != nil);
-	[_next setTitle:busy ? @"取消下载" : @"继续" forState:UIControlStateNormal];
-	_progress.text = busy ? @"正在检查已有下载…" : valid ? nil : @"安装包清单异常，请更新固件。";
+	[_next setTitle:busy ? NSLocalizedString(@"取消下载", nil) : NSLocalizedString(@"继续", nil) forState:UIControlStateNormal];
+	_progress.text = busy ? NSLocalizedString(@"正在检查已有下载…", nil) : valid ? nil : NSLocalizedString(@"安装包清单异常，请更新固件。", nil);
 	_progress.hidden = !busy && valid;
 	[self.tableView reloadData];
 	[self.view setNeedsLayout];
@@ -82,13 +82,13 @@
 
 - (NSString *)tableView:(__unused UITableView *)tableView titleForHeaderInSection:(NSInteger)section
 {
-	return @[@"软件包管理器", @"环境布局", @"基础软件包"][section];
+	return @[NSLocalizedString(@"软件包管理器", nil), NSLocalizedString(@"环境布局", nil), NSLocalizedString(@"基础软件包", nil)][section];
 }
 
 - (NSString *)tableView:(__unused UITableView *)tableView titleForFooterInSection:(NSInteger)section
 {
-	if (section == 1 && _rootless) return @"部分 Rootless 软件包在新版 iOS 上可能无法使用。";
-	if (section == 2) return @"安装后，插件注入保持关闭。";
+	if (section == 1 && _rootless) return NSLocalizedString(@"部分 Rootless 软件包在新版 iOS 上可能无法使用。", nil);
+	if (section == 2) return NSLocalizedString(@"安装后，插件注入保持关闭。", nil);
 	return nil;
 }
 
@@ -104,15 +104,15 @@
 		cfg.secondaryText = AnnIrisinPackage(_rootless)[@"version"];
 	} else if (index.section == 1) {
 		BOOL rootless = index.row == 1;
-		cfg.text = rootless ? @"Rootless" : @"RootHide（推荐）";
-		cfg.secondaryText = rootless ? @"适合明确要求 Rootless 的软件包。" : @"首次安装或没有特殊要求时选择。";
+		cfg.text = rootless ? @"Rootless" : NSLocalizedString(@"RootHide（推荐）", nil);
+		cfg.secondaryText = rootless ? NSLocalizedString(@"适合明确要求 Rootless 的软件包。", nil) : NSLocalizedString(@"首次安装或没有特殊要求时选择。", nil);
 		cell.accessoryType = _rootless == rootless ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
 		cell.accessibilityTraits |= UIAccessibilityTraitButton;
 		if (_rootless == rootless) cell.accessibilityTraits |= UIAccessibilityTraitSelected;
 		cell.userInteractionEnabled = !_transfer;
 	} else {
-		cfg.text = @"安装 OwnGoal 基础包";
-		cfg.secondaryText = @"包含 apt、dpkg、OpenSSH 和附加应用";
+		cfg.text = NSLocalizedString(@"安装 OwnGoal 基础包", nil);
+		cfg.secondaryText = NSLocalizedString(@"包含 apt、dpkg、OpenSSH 和附加应用", nil);
 		UISwitch *toggle = [UISwitch new];
 		toggle.on = _ownGoal;
 		toggle.enabled = !_transfer;
@@ -146,12 +146,12 @@
 	}
 	NSDictionary *pkg = AnnIrisinPackage(_rootless);
 	if (!pkg || !self.onVerified) return;
-	NSString *extra = _ownGoal ? @"同时安装 OwnGoal 基础包，包含 OpenSSH 和附加应用。apt.owngoal.dev 未提供可验证的发布签名。依赖的下载量和空间另计。" : @"仅下载 Irisin。";
-	NSString *message = [NSString stringWithFormat:@"%@ · Irisin %@\n从 GitHub 的 Lakr233/Irisin 项目下载 %.2f MB，应用约占 20 MB。下载后校验文件长度和 SHA-256。\n\n%@\n\nIrisin 采用 MIT 许可，其他软件包遵循各自许可。请只安装可信来源的软件包。",
+	NSString *extra = _ownGoal ? NSLocalizedString(@"同时安装 OwnGoal 基础包，包含 OpenSSH 和附加应用。apt.owngoal.dev 未提供可验证的发布签名。依赖的下载量和空间另计。", nil) : NSLocalizedString(@"仅下载 Irisin。", nil);
+	NSString *message = [NSString stringWithFormat:NSLocalizedString(@"%@ · Irisin %@\n从 GitHub 的 Lakr233/Irisin 项目下载 %.2f MB，应用约占 20 MB。下载后校验文件长度和 SHA-256。\n\n%@\n\nIrisin 采用 MIT 许可，其他软件包遵循各自许可。请只安装可信来源的软件包。", nil),
 	    _rootless ? @"Rootless" : @"RootHide", pkg[@"version"], [pkg[@"size"] doubleValue] / 1e6, extra];
-	UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"确认安装" message:message preferredStyle:UIAlertControllerStyleAlert];
-	[alert addAction:[UIAlertAction actionWithTitle:@"返回修改" style:UIAlertActionStyleCancel handler:nil]];
-	[alert addAction:[UIAlertAction actionWithTitle:@"下载并安装" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+	UIAlertController *alert = [UIAlertController alertControllerWithTitle:NSLocalizedString(@"确认安装", nil) message:message preferredStyle:UIAlertControllerStyleAlert];
+	[alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"返回修改", nil) style:UIAlertActionStyleCancel handler:nil]];
+	[alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"下载并安装", nil) style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
 		[self startTransfer];
 	}]];
 	[self presentViewController:alert animated:YES completion:nil];

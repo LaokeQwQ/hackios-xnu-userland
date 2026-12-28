@@ -106,10 +106,10 @@
 
 	_coordsLabel.frame = CGRectMake(16.0, CGRectGetMaxY(_screenCard.frame) + 8.0, w - 32.0, 18.0);
 	if (_rect.enabled) {
-		_coordsLabel.text = [NSString stringWithFormat:@"位置 (%d, %d) · 尺寸 %d × %d · 圆角 %d",
+		_coordsLabel.text = [NSString stringWithFormat:NSLocalizedString(@"位置 (%d, %d) · 尺寸 %d × %d · 圆角 %d", nil),
 		    _rect.x, _rect.y, _rect.w, _rect.h, _rect.r];
 	} else {
-		_coordsLabel.text = @"灵动岛黑条遮罩已关闭（显示完整原始画面）";
+		_coordsLabel.text = NSLocalizedString(@"灵动岛黑条遮罩已关闭（显示完整原始画面）", nil);
 	}
 }
 
@@ -140,7 +140,7 @@ enum island_geom_row {
 - (void)viewDidLoad
 {
 	[super viewDidLoad];
-	self.title = @"灵动岛与显示";
+	self.title = NSLocalizedString(@"灵动岛与显示", nil);
 	self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
 	_rect = [AnnibaleSettingsClient sharedClient].currentIsland;
 	[self buildHeaderPreview];
@@ -205,9 +205,9 @@ enum island_geom_row {
 		(void)applied;
 		(void)reboot;
 		if (!ok && msg.length > 0) {
-			UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"无法应用遮罩设置"
+			UIAlertController *ac = [UIAlertController alertControllerWithTitle:NSLocalizedString(@"无法应用遮罩设置", nil)
 			    message:msg preferredStyle:UIAlertControllerStyleAlert];
-			[ac addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+			[ac addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"好", nil) style:UIAlertActionStyleDefault handler:nil]];
 			[self presentViewController:ac animated:YES completion:nil];
 		}
 	}];
@@ -257,9 +257,9 @@ enum island_geom_row {
 	    completion:^(BOOL ok, BOOL applied, __unused BOOL reboot, NSString *msg) {
 		if (ok && applied) return;
 		[self.tableView reloadData];
-		UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"显示设置未生效"
-		    message:msg ?: @"请检查系统控制服务是否运行。" preferredStyle:UIAlertControllerStyleAlert];
-		[ac addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+		UIAlertController *ac = [UIAlertController alertControllerWithTitle:NSLocalizedString(@"显示设置未生效", nil)
+		    message:msg ?: NSLocalizedString(@"请检查系统控制服务是否运行。", nil) preferredStyle:UIAlertControllerStyleAlert];
+		[ac addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"好", nil) style:UIAlertActionStyleDefault handler:nil]];
 		[self presentViewController:ac animated:YES completion:nil];
 	}];
 }
@@ -284,10 +284,10 @@ enum island_geom_row {
 - (NSString *)tableView:(__unused UITableView *)tableView titleForHeaderInSection:(NSInteger)section
 {
 	switch (section) {
-	case 0: return @"灵动岛挖孔遮罩";
-	case 1: return @"位置与尺寸（逻辑显示像素）";
-	case 2: return @"快捷操作";
-	case 3: return @"显示与色彩";
+	case 0: return NSLocalizedString(@"灵动岛挖孔遮罩", nil);
+	case 1: return NSLocalizedString(@"位置与尺寸（逻辑显示像素）", nil);
+	case 2: return NSLocalizedString(@"快捷操作", nil);
+	case 3: return NSLocalizedString(@"显示与色彩", nil);
 	default: return nil;
 	}
 }
@@ -295,7 +295,7 @@ enum island_geom_row {
 - (NSString *)tableView:(__unused UITableView *)tableView titleForFooterInSection:(NSInteger)section
 {
 	if (section == 1) {
-		return @"K90 出厂默认：X 415，Y 44，宽 376，高 107，圆角 54。虚线框标示出厂位置。";
+		return NSLocalizedString(@"K90 出厂默认：X 415，Y 44，宽 376，高 107，圆角 54。虚线框标示出厂位置。", nil);
 	}
 	return nil;
 }
@@ -320,7 +320,7 @@ enum island_geom_row {
 	cell.selectionStyle = UITableViewCellSelectionStyleNone;
 
 	UILabel *title = [[UILabel alloc] init];
-	title.text = titles[row];
+	title.text = NSLocalizedString(titles[row], nil);
 	title.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
 
 	UILabel *val = [[UILabel alloc] init];
@@ -375,8 +375,8 @@ enum island_geom_row {
 		UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
 		cell.selectionStyle = UITableViewCellSelectionStyleNone;
 		UIListContentConfiguration *cfg = [cell defaultContentConfiguration];
-		cfg.text = @"启用灵动岛黑条遮罩";
-		cfg.secondaryText = @"关闭后不叠加静态黑条，仅由应用自行绘制";
+		cfg.text = NSLocalizedString(@"启用灵动岛黑条遮罩", nil);
+		cfg.secondaryText = NSLocalizedString(@"关闭后不叠加静态黑条，仅由应用自行绘制", nil);
 		cfg.secondaryTextProperties.color = UIColor.secondaryLabelColor;
 		cell.contentConfiguration = cfg;
 		UISwitch *sw = [[UISwitch alloc] init];
@@ -392,12 +392,12 @@ enum island_geom_row {
 		UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
 		UIListContentConfiguration *cfg = [cell defaultContentConfiguration];
 		if (indexPath.row == 0) {
-			cfg.text = @"水平居中对齐";
+			cfg.text = NSLocalizedString(@"水平居中对齐", nil);
 			cfg.image = [UIImage systemImageNamed:@"align.horizontal.center"];
 			cfg.imageProperties.tintColor = UIColor.systemBlueColor;
 			cfg.textProperties.color = UIColor.systemBlueColor;
 		} else {
-			cfg.text = @"恢复 K90 出厂默认";
+			cfg.text = NSLocalizedString(@"恢复 K90 出厂默认", nil);
 			cfg.image = [UIImage systemImageNamed:@"arrow.counterclockwise"];
 			cfg.imageProperties.tintColor = UIColor.systemRedColor;
 			cfg.textProperties.color = UIColor.systemRedColor;
@@ -410,9 +410,9 @@ enum island_geom_row {
 		UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
 		cell.selectionStyle = UITableViewCellSelectionStyleNone;
 		UILabel *t = [[UILabel alloc] init];
-		t.text = @"静止画面节能";
+		t.text = NSLocalizedString(@"静止画面节能", nil);
 		t.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
-		UISegmentedControl *seg = [[UISegmentedControl alloc] initWithItems:@[@"关闭", @"暂停送帧", @"降 60 Hz"]];
+		UISegmentedControl *seg = [[UISegmentedControl alloc] initWithItems:@[NSLocalizedString(@"关闭", nil), NSLocalizedString(@"暂停送帧", nil), NSLocalizedString(@"降 60 Hz", nil)]];
 		int32_t v = [client valueForID:ANN_SET_FB_STILL];
 		seg.selectedSegmentIndex = (v >= 0 && v <= 2) ? v : 0;
 		[seg addTarget:self action:@selector(fbStillChanged:) forControlEvents:UIControlEventValueChanged];
@@ -435,9 +435,9 @@ enum island_geom_row {
 	UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
 	cell.selectionStyle = UITableViewCellSelectionStyleNone;
 	UIListContentConfiguration *cfg = [cell defaultContentConfiguration];
-	cfg.text = [NSString stringWithUTF8String:d->title];
+	cfg.text = AnnLS(d->title);
 	BOOL available = [client supportsSettingID:sid];
-	cfg.secondaryText = available ? [NSString stringWithUTF8String:d->subtitle] : @"当前系统未提供此设置";
+	cfg.secondaryText = available ? AnnLS(d->subtitle) : NSLocalizedString(@"当前系统未提供此设置", nil);
 	cfg.secondaryTextProperties.color = UIColor.secondaryLabelColor;
 	cell.contentConfiguration = cfg;
 	UISwitch *sw = [[UISwitch alloc] init];
