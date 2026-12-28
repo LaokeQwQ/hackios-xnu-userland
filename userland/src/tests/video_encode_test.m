@@ -14,6 +14,7 @@ struct Output {
     atomic_int first_error;
     FILE *stream;
     unsigned fps;
+    bool chart;
     uint64_t submitted[MaxFrames], latency[MaxFrames];
 };
 
@@ -99,6 +100,32 @@ static void report_encoder(VTCompressionSessionRef session)
     if (hardware) CFRelease(hardware);
 }
 
+/* The upper ramp and moving edges exercise different parts of the rate control.
+ * Keep the input deterministic for independent PSNR measurements on the host. */
+static void fill_chart(uint8_t *pixels, size_t stride, unsigned w, unsigned h, unsigned plane, unsigned frame)
+{
+    for (unsigned y = 0; y < (plane ? h / 2 : h); ++y) {
+        uint8_t *row = pixels + y * stride;
+        if (plane) {
+            for (unsigned x = 0; x < w; x += 2) {
+                row[x] = 144 - 24 * x / w;
+                row[x + 1] = 112 + 48 * y / h;
+            }
+        } else if (y < h / 2) {
+            for (unsigned x = 0; x < w; ++x) row[x] = 48 + 112 * x / w + 48 * y / h;
+        } else {
+            for (unsigned x = 0; x < w; ++x) {
+                unsigned u = x + 3 * frame;
+                unsigned edge = (u + 5 * y / 8) % 137;
+                unsigned base = edge < 3 ? 224 : edge < 9 ? 36 : 82 + 49 * (((u / 7) ^ (y / 9)) & 1);
+                uint32_t n = (y * w + x + frame * w * h) * 2654435761u;
+                n = (n ^ (n >> 16)) * 2246822519u;
+                row[x] = base - 8 + (n >> 28);
+            }
+        }
+    }
+}
+
 static OSStatus submit_frame(VTCompressionSessionRef session, unsigned index, struct Output *output)
 {
     CVPixelBufferPoolRef pool = VTCompressionSessionGetPixelBufferPool(session);
@@ -116,7 +143,10 @@ static OSStatus submit_frame(VTCompressionSessionRef session, unsigned index, st
         for (size_t plane = 0; plane < 2; plane++) {
             size_t size = CVPixelBufferGetBytesPerRowOfPlane(frame, plane) * CVPixelBufferGetHeightOfPlane(frame, plane);
             uint8_t *pixels = CVPixelBufferGetBaseAddressOfPlane(frame, plane);
-            if (output->stream && plane == 0) {
+            if (output->chart) {
+                fill_chart(pixels, CVPixelBufferGetBytesPerRowOfPlane(frame, plane),
+                    CVPixelBufferGetWidth(frame), CVPixelBufferGetHeight(frame), plane, index);
+            } else if (output->stream && plane == 0) {
                 size_t stride = CVPixelBufferGetBytesPerRowOfPlane(frame, 0);
                 size_t width = CVPixelBufferGetWidth(frame), height = CVPixelBufferGetHeight(frame);
                 for (size_t y = 0; y < height; ++y) {
@@ -142,12 +172,16 @@ static OSStatus submit_frame(VTCompressionSessionRef session, unsigned index, st
 int main(int argc, char **argv)
 {
     @autoreleasepool {
-        if ((argc != 2 && argc != 6) || (strcmp(argv[1], "avc1") && strcmp(argv[1], "hvc1"))) {
-            fputs("usage: video_encode_test avc1|hvc1 [width height frames output]\n", stderr);
+        if ((argc != 2 && argc != 6 && argc != 7) || (strcmp(argv[1], "avc1") && strcmp(argv[1], "hvc1"))) {
+            fputs("usage: video_encode_test avc1|hvc1 [width height frames output [chart_bps]]\n"
+                  "chart_bps selects the quality chart, 0 uses the encoder default\n", stderr);
             return 2;
         }
-        unsigned width = argc == 6 ? atoi(argv[2]) : 160, height = argc == 6 ? atoi(argv[3]) : 96;
-        unsigned frames = argc == 6 ? atoi(argv[4]) : 12;
+        unsigned width = argc >= 6 ? atoi(argv[2]) : 160, height = argc >= 6 ? atoi(argv[3]) : 96;
+        unsigned frames = argc >= 6 ? atoi(argv[4]) : 12;
+        char *end = NULL;
+        long bitrate = argc == 7 ? strtol(argv[6], &end, 10) : 0;
+        if (end && (end == argv[6] || *end || (bitrate && (bitrate < 64000 || bitrate > 50000000)))) return 2;
         if (width < 16 || height < 16 || width > 1920 || height > 1920 || (width | height) & 1 ||
             !frames || frames > MaxFrames) return 2;
         alarm(30);
@@ -158,8 +192,9 @@ int main(int argc, char **argv)
             (id)kCVPixelBufferIOSurfacePropertiesKey: @{}
         };
         struct Output output = {0};
-        output.fps = argc == 6 ? 30 : 12;
-        if (argc == 6 && !(output.stream = fopen(argv[5], "wbx"))) {
+        output.chart = argc == 7;
+        output.fps = argc >= 6 ? 30 : 12;
+        if (argc >= 6 && !(output.stream = fopen(argv[5], "wbx"))) {
             perror("video_encode_test output");
             return 2;
         }
@@ -175,7 +210,10 @@ int main(int argc, char **argv)
                 (int)VTSessionSetProperty(session, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse),
                 (int)VTSessionSetProperty(session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue));
         }
-        status = VTCompressionSessionPrepareToEncodeFrames(session);
+        if (bitrate) status = VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate,
+            (__bridge CFNumberRef)@(bitrate));
+        if (output.chart) printf("chart_bps=%ld set=%d\n", bitrate, (int)status);
+        if (!status) status = VTCompressionSessionPrepareToEncodeFrames(session);
         printf("prepare=%d\n", (int)status);
         unsigned accepted = 0;
         uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC);

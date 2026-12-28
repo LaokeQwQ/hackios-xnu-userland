@@ -51,27 +51,39 @@ static void check_map_retry(void) {
     struct rwa_texture *dst = &c.textures[1];
     struct pipe_resource buffer_resource = { .width0 = 256, .height0 = 1 };
     c.buffers[1].res = &buffer_resource;
-    uint64_t prior = dst->backing->hash;
+    uint64_t prior = dst->backing->hash, mirror_hash = c.buffers[1].mirror_hash;
+    const uint8_t *mapping = c.buffers[1].map;
+    uint8_t *mirror = c.buffers[1].mirror;
     refuse_map = true;
     assert(buffer_texture_sync_aliases(dst, why, sizeof(why)) != 0);
     assert(g_uploads == 0 && g_downloads == 1 && dst->pixels[0] == 0x17);
-    assert(dst->backing->hash == prior && last_offset == 8 && last_span == 128);
+    assert(mirror[8] == 0xba && mapping[8] == 0x17 && c.buffers[1].mirror_hash == mirror_hash);
+    assert(dst->backing->hash == prior && dst->alias_pending);
+    /* Aliased mirrors refresh the entire source, not just the texture rows. */
+    assert(last_offset == 0 && last_span == c.buffers[1].size);
     assert(mapped == 0 && unmapped == 0 && c.dev.written_buffer_textures == 0);
     /* No more writer exists: neither repeated failure nor retry may take the clean fast path. */
     assert(buffer_texture_sync_aliases(dst, why, sizeof(why)) != 0);
+    assert(mapping[8] == 0x17 && c.buffers[1].mirror_hash == mirror_hash);
+    mirror[8] = 0x36;
     refuse_map = false;
     refuse_write = true;
     assert(buffer_texture_sync_aliases(dst, why, sizeof(why)) != 0);
     assert(mapped == 1 && unmapped == 1 && g_uploads == 0);
+    assert(mapping[8] == 0x36 && dst->pixels[0] == 0x17 && dst->alias_pending);
+    mirror[8] = 0x64;
     refuse_write = false;
     assert(buffer_texture_sync_aliases(dst, why, sizeof(why)) == 0);
     assert(mapped == 2 && unmapped == 2 && g_uploads == 1 && dst->pixels[63] == 0xba);
+    assert(mapping[8] == 0x64 && dst->pixels[0] == 0x64 && !dst->alias_pending);
     assert(buffer_texture_sync_aliases(dst, why, sizeof(why)) == 0 && mapped == 2);
+    assert(g_uploads == 1 && g_downloads == 1);
     /* A failed periodic refresh also has to retry before the first sample. */
-    ((uint8_t *)c.buffers[1].mirror)[8] = 0x2f;
+    mirror[8] = 0x2f;
     refuse_map = true;
     rwa_buffer_textures_refresh(&c.dev);
-    assert(dst->pixels[0] == 0xba);
+    assert(dst->pixels[0] == 0x64);
+    assert(last_offset == 8 && last_span == 128);
     refuse_map = false;
     assert(buffer_texture_sync_aliases(dst, why, sizeof(why)) == 0);
     assert(dst->pixels[0] == 0x2f && mapped == 3 && unmapped == 3);

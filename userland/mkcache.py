@@ -15,9 +15,11 @@ apple, jobs, out = sys.argv[1:]
 with open(apple, 'rb') as f:
     cache = plistlib.load(f)
 stock = cache.get('LaunchDaemons', {})
+JETSAM_PROPERTIES_PREFIX = 'com.apple.jetsamproperties.'
+
 cache['LaunchDaemons'] = {}
 for name in sorted(os.listdir(jobs)):
-    if name.endswith('.plist'):
+    if name.endswith('.plist') and not name.startswith(JETSAM_PROPERTIES_PREFIX):
         with open(os.path.join(jobs, name), 'rb') as f:
             job = plistlib.load(f)
         # RunningBoard uses the cache path to decide whether a service can

@@ -38,6 +38,8 @@
 extern const void *_dyld_get_shared_cache_range(size_t *);
 void sb26_install_layer_dump(void);   /* inject_sb26_layers.c */
 void sb26_install_rate(uintptr_t slide);   /* inject_sb26_rate.c */
+void sb26_install_fod_hud(void);   /* inject_sb26_fod.c */
+void sb26_refresh_fod_target(void);
 static void sb26_sync_initial_brightness(int call_bks_set);
 
 static atomic_uint activation_calls;
@@ -665,157 +667,6 @@ sb26_hook_CFBundleCopyBundleLocalizations(CFBundleRef bundle)
     return (CFArrayRef)mut;
 }
 
-static int
-sb26_atomic_write_file(const char *target_path, const void *bytes, size_t len, mode_t mode, uid_t uid, gid_t gid)
-{
-    char tmp_path[PATH_MAX];
-    int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%d", target_path, getpid());
-    if (n <= 0 || (size_t)n >= sizeof(tmp_path)) return -1;
-
-    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, mode);
-    if (fd < 0) return -1;
-
-    ssize_t written = write(fd, bytes, len);
-    if (written < 0 || (size_t)written != len) {
-        close(fd);
-        unlink(tmp_path);
-        return -1;
-    }
-    if (fsync(fd) != 0) {
-        close(fd);
-        unlink(tmp_path);
-        return -1;
-    }
-    close(fd);
-    if (uid != (uid_t)-1 && gid != (gid_t)-1) {
-        chown(tmp_path, uid, gid);
-    }
-    chmod(tmp_path, mode);
-    if (rename(tmp_path, target_path) != 0) {
-        unlink(tmp_path);
-        return -1;
-    }
-    return 0;
-}
-
-/*
- * Ensure .GlobalPreferences.plist in /private/var/mobile/Library/Preferences/
- * has AppleLanguages with "zh-Hans-CN" prioritized.
- */
-static void
-sb26_ensure_chinese_preferences(void)
-{
-    const char *prog = getprogname();
-    if (!prog || strcmp(prog, "SpringBoard") != 0) return;
-
-    static int preferences_ensured = 0;
-    if (preferences_ensured) return;
-    preferences_ensured = 1;
-
-    const char *pref_dir = "/private/var/mobile/Library/Preferences";
-    const char *pref_path = "/private/var/mobile/Library/Preferences/.GlobalPreferences.plist";
-
-    struct stat st;
-    if (stat(pref_dir, &st) != 0) {
-        mkdir("/private/var/mobile", 0755);
-        chown("/private/var/mobile", 501, 501);
-        mkdir("/private/var/mobile/Library", 0755);
-        chown("/private/var/mobile/Library", 501, 501);
-        mkdir(pref_dir, 0755);
-        chown(pref_dir, 501, 501);
-    }
-
-    CFMutableDictionaryRef dict = NULL;
-    int fd = open(pref_path, O_RDONLY);
-    if (fd >= 0) {
-        if (fstat(fd, &st) == 0 && st.st_size > 0 && st.st_size < 1024 * 1024) {
-            void *buf = malloc((size_t)st.st_size);
-            if (buf) {
-                if (read(fd, buf, (size_t)st.st_size) == st.st_size) {
-                    CFDataRef data = CFDataCreateWithBytesNoCopy(kCFAllocatorDefault, (const UInt8 *)buf, st.st_size, kCFAllocatorMalloc);
-                    if (data) {
-                        CFPropertyListRef plist = CFPropertyListCreateWithData(kCFAllocatorDefault, data, kCFPropertyListMutableContainersAndLeaves, NULL, NULL);
-                        CFRelease(data);
-                        if (plist && CFGetTypeID(plist) == CFDictionaryGetTypeID()) dict = (CFMutableDictionaryRef)plist;
-                        else if (plist) CFRelease(plist);
-                    } else {
-                        free(buf);
-                    }
-                } else {
-                    free(buf);
-                }
-            }
-        }
-        close(fd);
-    }
-    if (!dict) dict = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    if (!dict) return;
-
-    CFArrayRef orig_langs = (CFArrayRef)CFDictionaryGetValue(dict, CFSTR("AppleLanguages"));
-    int need_update = 0;
-    if (!orig_langs || CFGetTypeID(orig_langs) != CFArrayGetTypeID() || CFArrayGetCount(orig_langs) == 0) {
-        need_update = 1;
-    } else {
-        CFTypeRef first = CFArrayGetValueAtIndex(orig_langs, 0);
-        if (!first || CFGetTypeID(first) != CFStringGetTypeID() ||
-            (!CFEqual(first, CFSTR("zh-Hans-CN")) && !CFEqual(first, CFSTR("zh-Hans")))) {
-            need_update = 1;
-        }
-    }
-
-    if (need_update) {
-        CFMutableArrayRef new_langs = CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
-        CFArrayAppendValue(new_langs, CFSTR("zh-Hans-CN"));
-        CFArrayAppendValue(new_langs, CFSTR("zh-Hans"));
-        if (orig_langs && CFGetTypeID(orig_langs) == CFArrayGetTypeID()) {
-            CFIndex count = CFArrayGetCount(orig_langs);
-            for (CFIndex i = 0; i < count; i++) {
-                CFTypeRef item = CFArrayGetValueAtIndex(orig_langs, i);
-                if (item && CFGetTypeID(item) == CFStringGetTypeID() &&
-                    !CFEqual(item, CFSTR("zh-Hans-CN")) && !CFEqual(item, CFSTR("zh-Hans"))) {
-                    CFArrayAppendValue(new_langs, item);
-                }
-            }
-        } else {
-            CFArrayAppendValue(new_langs, CFSTR("en-CN"));
-            CFArrayAppendValue(new_langs, CFSTR("en"));
-        }
-        CFDictionarySetValue(dict, CFSTR("AppleLanguages"), new_langs);
-        if (!CFDictionaryContainsKey(dict, CFSTR("AppleLocale"))) {
-            CFDictionarySetValue(dict, CFSTR("AppleLocale"), CFSTR("zh_CN"));
-        }
-
-        CFDataRef xml_data = CFPropertyListCreateData(kCFAllocatorDefault, dict, kCFPropertyListXMLFormat_v1_0, 0, NULL);
-        if (xml_data) {
-            sb26_atomic_write_file(pref_path, CFDataGetBytePtr(xml_data), (size_t)CFDataGetLength(xml_data), 0644, 501, 501);
-            CFRelease(xml_data);
-        }
-        CFPreferencesSetAppValue(CFSTR("AppleLanguages"), new_langs, kCFPreferencesAnyApplication);
-        CFPreferencesSetAppValue(CFSTR("AppleLocale"), CFSTR("zh_CN"), kCFPreferencesAnyApplication);
-        CFPreferencesAppSynchronize(kCFPreferencesAnyApplication);
-        CFRelease(new_langs);
-        fprintf(stderr, "sb26: AppleLanguages ensured zh-Hans-CN prioritized (updated)\n");
-    }
-    {
-        CFDataRef sync_xml = CFPropertyListCreateData(kCFAllocatorDefault, dict, kCFPropertyListXMLFormat_v1_0, 0, NULL);
-        if (sync_xml) {
-            static const char *const sys_prefs[] = {
-                "/private/var/preferences/.GlobalPreferences.plist",
-                "/private/var/root/Library/Preferences/.GlobalPreferences.plist",
-            };
-            mkdir("/private/var/preferences", 0755);
-            mkdir("/private/var/root", 0750);
-            mkdir("/private/var/root/Library", 0750);
-            mkdir("/private/var/root/Library/Preferences", 0750);
-            for (unsigned i = 0; i < sizeof(sys_prefs) / sizeof(sys_prefs[0]); i++) {
-                sb26_atomic_write_file(sys_prefs[i], CFDataGetBytePtr(sync_xml), (size_t)CFDataGetLength(sync_xml), 0644, (uid_t)-1, (gid_t)-1);
-            }
-            CFRelease(sync_xml);
-        }
-    }
-    CFRelease(dict);
-}
-
 __attribute__((used, section("__DATA,__interpose"))) static const struct {
     const void *replacement;
     const void *original;
@@ -826,46 +677,6 @@ __attribute__((used, section("__DATA,__interpose"))) static const struct {
 
 #include "inject_sb26_airdrop.inc"
 #include "inject_sb26_loc.inc"
-
-static void
-sb26_trigger_poweroff(id self, SEL _cmd, id arg1, id arg2)
-{
-    (void)self;
-    (void)_cmd;
-    (void)arg1;
-    (void)arg2;
-    int one = 1;
-    fprintf(stderr, "sb26: poweroff requested via %s, syncing and halting\n",
-        _cmd ? sel_getName(_cmd) : "unknown");
-    sync();
-    sysctlbyname("kern.annibale.halt", NULL, NULL, &one, sizeof(one));
-}
-
-static void
-install_powerdown_hooks(void)
-{
-    static const struct {
-        const char *cls;
-        const char *sel;
-    } targets[] = {
-        { "SBPowerDownViewController", "powerDownViewRequestPowerDown:" },
-        { "SBMainWorkspace", "powerDownViewControllerRequestsPowerDown:" },
-        { "SBRestartManager", "shutdownForReason:" },
-        { "SBRestartManager", "shutdownWithContext:" },
-        { "FBSystemService", "shutdownWithOptions:" },
-        { "FBSystemService", "shutdownWithOptions:origin:" },
-    };
-    unsigned patched = 0;
-    for (unsigned i = 0; i < sizeof(targets) / sizeof(targets[0]); i++) {
-        Class cls = objc_getClass(targets[i].cls);
-        if (!cls) continue;
-        Method m = class_getInstanceMethod(cls, sel_registerName(targets[i].sel));
-        if (!m) continue;
-        method_setImplementation(m, (IMP)sb26_trigger_poweroff);
-        patched++;
-    }
-    fprintf(stderr, "sb26: powerdown hooks installed (%u methods)\n", patched);
-}
 
 static void
 discovery_image_callback(const struct mach_header *header, intptr_t slide)
@@ -905,6 +716,116 @@ sb26_log_self_uuid(const char *prog)
     sysctlbyname("kern.annibale.say", NULL, NULL, line, strlen(line) + 1);
 }
 
+/*
+ * FrontBoard reads BKNoWatchdogs (0x1aa7b7d64) and FBLaunchWatchdogScale (0x1aa78e920)
+ * from SpringBoard's own com.apple.springboard domain. During Mode 3 Reset All Settings,
+ * DDRTaskRemoveAllPreferences removes com.apple.springboard.plist and SpringBoard's exit
+ * synchronize recreates it without these keys, so init preserves the existing file on the
+ * next boot. Restore only missing watchdog keys before FrontBoard initializes, leaving
+ * existing values and all user preferences untouched.
+ */
+static void
+sb26_ensure_watchdog_preferences(void)
+{
+    CFStringRef domain = CFSTR("com.apple.springboard");
+    int dirty = 0;
+
+    CFTypeRef no_wd = CFPreferencesCopyValue(CFSTR("BKNoWatchdogs"), domain,
+        kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    if (no_wd) {
+        CFRelease(no_wd);
+    } else {
+        CFPreferencesSetValue(CFSTR("BKNoWatchdogs"), kCFBooleanTrue, domain,
+            kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+        dirty = 1;
+    }
+
+    CFTypeRef scale = CFPreferencesCopyValue(CFSTR("FBLaunchWatchdogScale"), domain,
+        kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    if (scale) {
+        CFRelease(scale);
+    } else {
+        double factor = 20.0;
+        CFNumberRef num = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &factor);
+        if (num) {
+            CFPreferencesSetValue(CFSTR("FBLaunchWatchdogScale"), num, domain,
+                kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+            CFRelease(num);
+            dirty = 1;
+        }
+    }
+
+    if (dirty) {
+        CFPreferencesSynchronize(domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    }
+}
+
+static void
+sb26_parse_safemode_active(const char *path, char *culprit, size_t culprit_cap,
+    char *candidates, size_t candidates_cap)
+{
+    culprit[0] = '\0';
+    candidates[0] = '\0';
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return;
+    char buf[1024];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return;
+    buf[n] = '\0';
+    char *p = buf;
+    while (*p != '\0') {
+        char *nl = strchr(p, '\n');
+        if (nl) *nl = '\0';
+        if (strncmp(p, "culprit=", 8) == 0) {
+            snprintf(culprit, culprit_cap, "%s", p + 8);
+        } else if (strncmp(p, "candidates=", 11) == 0) {
+            snprintf(candidates, candidates_cap, "%s", p + 11);
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+}
+
+static void
+sb26_schedule_safemode_notice_if_active(void)
+{
+    static const char *kSafeModeActivePath = "/private/var/annibale-settings/safemode.active";
+    if (access(kSafeModeActivePath, F_OK) != 0) return;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC)),
+            dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            if (access(kSafeModeActivePath, F_OK) != 0) return;
+            typedef SInt32 (*DisplayNoticeFn)(CFTimeInterval, CFOptionFlags, CFURLRef, CFURLRef,
+                CFURLRef, CFStringRef, CFStringRef, CFStringRef);
+            DisplayNoticeFn display_notice = NULL;
+            *(void **)&display_notice = dlsym(RTLD_DEFAULT, "CFUserNotificationDisplayNotice");
+            if (display_notice == NULL) return;
+            char culprit[128], candidates[256], msg[640];
+            sb26_parse_safemode_active(kSafeModeActivePath, culprit, sizeof(culprit),
+                candidates, sizeof(candidates));
+            if (culprit[0] != '\0') {
+                snprintf(msg, sizeof(msg),
+                    "检测到桌面连续异常退出，已暂停加载全部插件。疑似故障插件：%s。请打开「K90 控制」或 Sileo 卸载故障插件后退出安全模式。",
+                    culprit);
+            } else if (candidates[0] != '\0') {
+                snprintf(msg, sizeof(msg),
+                    "检测到桌面连续异常退出，已暂停加载全部插件。候选插件：%s。请打开「K90 控制」或 Sileo 排查后退出安全模式。",
+                    candidates);
+            } else {
+                snprintf(msg, sizeof(msg),
+                    "检测到桌面连续异常退出，已暂停加载全部插件。请打开「K90 控制」排查或关闭插件注入后退出安全模式。");
+            }
+            CFStringRef cf_msg = CFStringCreateWithCString(kCFAllocatorDefault, msg, kCFStringEncodingUTF8);
+            if (cf_msg == NULL) return;
+            (void)display_notice(0.0, 1 /* kCFUserNotificationNoteAlertLevel */, NULL, NULL, NULL,
+                CFSTR("安全模式已启动"), cf_msg, CFSTR("好"));
+            CFRelease(cf_msg);
+        });
+    });
+}
+
 __attribute__((constructor)) static void
 install_sb26(void)
 {
@@ -914,8 +835,20 @@ install_sb26(void)
 
     sb26_log_self_uuid(prog);
     if (!strcmp(prog, "SpringBoard")) {
-        sb26_ensure_chinese_preferences();
+        sb26_seed_language_preferences();
+        sb26_ensure_watchdog_preferences();
         sb26_sync_initial_brightness(0);
+    }
+    if (!strcmp(prog, "SpringBoard") || !strcmp(prog, "Preferences")) {
+        /*
+         * Under-display ultrasonic sensor sits under the touchscreen; enable Apple's built-in
+         * BKUIBundleSettings key (BiometricKitUI 0x248a5edfc) so pressing FOD does not trigger
+         * the physical-Home-button screen-tap alert ("TOUCH_AND_COVER").
+         */
+        CFPreferencesSetValue(CFSTR("hideEnrollTapScreenMessage"), kCFBooleanTrue,
+            CFSTR("com.apple.biometrickitui"), kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+        CFPreferencesSynchronize(CFSTR("com.apple.biometrickitui"),
+            kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
     }
     sb26_clear_wifi_join_failures();
     sb26_install_localization_hooks();
@@ -929,7 +862,14 @@ install_sb26(void)
     _dyld_register_func_for_add_image(discovery_image_callback);
     Class airdrop_cls = objc_getClass("SFAirDropDiscoveryController");
     if (airdrop_cls) install_airdrop_hooks(airdrop_cls);
-    if (strcmp(prog, "SpringBoard") != 0) return;
+    if (strcmp(prog, "SpringBoard") != 0) {
+        /* Opt-in tweak loader fast-path for Preferences (1 access() when disabled). */
+        if (access("/private/var/annibale-settings/tweaks.enabled", F_OK) == 0 &&
+            access("/private/var/annibale-settings/jb.enabled", F_OK) == 0) {
+            (void)dlopen("/annibale/lib/libannibale-tweaks.dylib", RTLD_NOW | RTLD_GLOBAL);
+        }
+        return;
+    }
 
     size_t size = 0;
     uintptr_t base = (uintptr_t)_dyld_get_shared_cache_range(&size);
@@ -951,6 +891,23 @@ install_sb26(void)
     install_unlock();
     sb26_install_layer_dump();
     sb26_install_rate(slide);
-    install_powerdown_hooks();
+    sb26_install_fod_hud();
+    static const char *const fod_changes[] = {
+        "SBLockScreenPasscodeUIVisibilityUpdatedNotification",
+        "SBLockScreenUIDidPresentNotification", "SBLockScreenUIDidDismissNotification",
+        "SBLockScreenUIDidLockNotification", "SBLockScreenUndimmedNotification",
+    };
+    for (size_t i = 0; i < sizeof(fod_changes) / sizeof(*fod_changes); i++) {
+        sb26_observe_notification(fod_changes[i], ^(id note) {
+            (void)note;
+            dispatch_async(dispatch_get_main_queue(), ^{ sb26_refresh_fod_target(); });
+        });
+    }
     sb26_install_localization_hooks();
+    /* Opt-in tweak loader fast-path for SpringBoard (zero overhead when disabled). */
+    if (access("/private/var/annibale-settings/tweaks.enabled", F_OK) == 0 &&
+        access("/private/var/annibale-settings/jb.enabled", F_OK) == 0) {
+        (void)dlopen("/annibale/lib/libannibale-tweaks.dylib", RTLD_NOW | RTLD_GLOBAL);
+    }
+    sb26_schedule_safemode_notice_if_active();
 }

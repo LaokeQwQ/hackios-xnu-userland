@@ -28,14 +28,22 @@
 #include "util/crc32.h"
 #include "util/mesa-blake3.h"
 
+#if !defined(RWA_NIR_COMPILER_ID) && defined(__has_include)
+#if __has_include("air_nircache_key.h")
+#include "air_nircache_key.h"
+#endif
+#endif
+
 #define NIRC_DEFAULT_DIR   "/private/var/db/annibale-nircache"
 #define NIRC_MAGIC         0x4352494eu /* "NIRC" */
 /* 3: varying slots came from the semantic index in the name, which collided COLOR0
  * with TEXCOORD0. 4: declaration-order slots again, now correct because the pipeline
  * link rewrites the fragment inputs by varying name (air_metal_render_create.inc);
  * and the fragment input's name is the fragment_input semantic string rather than
- * the argument spelling. Entries of either earlier kind mislink the two sides. */
-#define NIRC_VERSION       4u
+ * the argument spelling. 5: compute kernels with static threadgroup memory prepend a
+ * parallel workgroup zero-initialization loop and barrier in air_entry.inc. 6: varyings
+ * pack components across 32 vec4 slots when count > 32 and serialize air_varying.component. */
+#define NIRC_VERSION       6u
 #define NIRC_MAX_FILE_SIZE (64u << 20)
 #define NIRC_MAX_ARRAY_LEN 65536u
 #define NIRC_MAX_REFL_DEPTH 64u
@@ -194,6 +202,32 @@ nircache_hash_key(const void *bitcode, size_t size, const char *entry,
 }
 
 static bool
+nircache_compiler_key(char out[64])
+{
+#ifdef RWA_NIR_COMPILER_ID
+   const char *id = RWA_NIR_COMPILER_ID;
+   if (id != NULL) {
+      size_t len = strlen(id);
+      bool ok = len >= 8u && len <= 60u;
+      for (size_t i = 0; ok && i < len; i++) {
+         unsigned char c = (unsigned char)id[i];
+         ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+              (c >= 'A' && c <= 'Z') || c == '-' || c == '_';
+      }
+      if (ok) {
+         memcpy(out, id, len + 1u);
+         return true;
+      }
+   }
+#endif
+   char uuid[37];
+   if (!nircache_uuid_string(uuid))
+      return false;
+   memcpy(out, uuid, sizeof(uuid));
+   return true;
+}
+
+static bool
 nircache_paths(const char *hex, char *bucket_dir, size_t bucket_sz,
                char *uuid_dir, size_t uuid_sz, char *file_path, size_t file_sz)
 {
@@ -201,13 +235,13 @@ nircache_paths(const char *hex, char *bucket_dir, size_t bucket_sz,
    if (!root || !root[0])
       root = NIRC_DEFAULT_DIR;
 
-   char uuid[37];
-   if (!nircache_uuid_string(uuid))
+   char key_dir[64];
+   if (!nircache_compiler_key(key_dir))
       return false;
 
-   int n1 = snprintf(uuid_dir, uuid_sz, "%s/%s", root, uuid);
-   int n2 = snprintf(bucket_dir, bucket_sz, "%s/%s/%.2s", root, uuid, hex);
-   int n3 = snprintf(file_path, file_sz, "%s/%s/%.2s/%s", root, uuid, hex, hex);
+   int n1 = snprintf(uuid_dir, uuid_sz, "%s/%s", root, key_dir);
+   int n2 = snprintf(bucket_dir, bucket_sz, "%s/%s/%.2s", root, key_dir, hex);
+   int n3 = snprintf(file_path, file_sz, "%s/%s/%.2s/%s", root, key_dir, hex, hex);
    return n1 > 0 && (size_t)n1 < uuid_sz &&
           n2 > 0 && (size_t)n2 < bucket_sz &&
           n3 > 0 && (size_t)n3 < file_sz;
@@ -389,6 +423,7 @@ nircache_write_info(struct blob *blob, const struct air_shader_info *info)
       const struct air_varying *v = &info->varyings[i];
       nircache_write_str(blob, v->name);
       blob_write_uint32(blob, v->slot);
+      blob_write_uint32(blob, v->component);
       blob_write_uint32(blob, v->components);
       blob_write_uint8(blob, v->flat);
       blob_write_uint8(blob, v->centroid);
@@ -533,6 +568,7 @@ nircache_read_info(void *mem_ctx, struct blob_reader *blob,
          struct air_varying *v = &info->varyings[i];
          v->name = nircache_read_str(mem_ctx, blob);
          v->slot = blob_read_uint32(blob);
+         v->component = blob_read_uint32(blob);
          v->components = blob_read_uint32(blob);
          v->flat = blob_read_uint8(blob) != 0;
          v->centroid = blob_read_uint8(blob) != 0;

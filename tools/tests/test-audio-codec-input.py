@@ -14,11 +14,13 @@ def source():
     hal = (SERVICES / "audio_plugin.c").read_text(encoding="utf-8")
     codec = (SERVICES / "audio_plugin_codec.inc").read_text(encoding="utf-8")
     assert '#include "audio_plugin_codec.inc"' in hal
-    states = codec[codec.index("static int mic ="):codec.index("static int mic_peak;") + len("static int mic_peak;")]
+    limits = codec[codec.index("#define CODEC_MAX_DECIM"):codec.index("static const uint32_t codec_rates_hz")]
+    rate = re.search(r"^static _Atomic uint32_t codec_rate_hz = .*;$", codec, re.MULTILINE)[0] + "\n"
+    states = codec[codec.index("static int mic ="):codec.index("#define SET_REJECT_TOLD")]
     methods = codec[codec.index("static void\ncodec_open("):]
     channels = re.search(r"^#define CODEC_CHANNELS\s+(\d+)", hal, re.MULTILINE)
     assert channels and int(channels[1]) == 4
-    return HOST + states + "\n" + methods + CASES
+    return HOST + limits + rate + states + methods + CASES
 
 
 HOST = r"""
@@ -26,6 +28,7 @@ HOST = r"""
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/types.h>
@@ -53,12 +56,20 @@ static int host_open(const char *name, int flags) {
     return 42;
 }
 static int host_close(int fd) { assert(fd == 42); ++closes; return 0; }
+static const int16_t *stream;
+static size_t stream_len, expected_bytes = 8;
 static ssize_t host_read(int fd, void *dst, size_t bytes) {
     const int16_t test[] = {INT16_MIN, 123, 456};
-    assert(lock && fd == 42 && bytes == 8);
+    assert(lock && fd == 42 && bytes == expected_bytes);
     ++calls;
     if (interrupted) { --interrupted; errno = EINTR; return -1; }
     if (empty) { errno = EAGAIN; return -1; }
+    if (stream) {
+        size_t count = stream_len * sizeof(*stream);
+        assert(count <= bytes);
+        memcpy(dst, stream, count);
+        return (ssize_t)count;
+    }
     memcpy(dst, test, sizeof(test));
     return sizeof(test);
 }
@@ -116,7 +127,42 @@ int main(void) {
     verify(dst, 1);
     codec_close();
     assert(closes == 2);
-    puts("input HAL: denial, lock contention, partial and interrupted reads, reopen passed");
+    /* At 16 kHz one frame spans three kernel samples. A short read
+     * must carry the unfinished group through contention and EINTR. */
+    atomic_store(&codec_rate_hz, 16000u);
+    codec_open();
+    stream = (const int16_t[]){-600, -300};
+    stream_len = 2;
+    expected_bytes = 6;
+    codec_read(dst, 1);
+    assert(mic_rem_count == 2 && mic_heard == 2 && mic_frames == 3);
+    for (int i=0; i<4; ++i) assert(!dst[i]);
+    busy = 1;
+    codec_read(dst, 1);
+    assert(mic_rem_count == 2 && mic_heard == 2 && mic_frames == 3);
+    busy = 0;
+    stream = (const int16_t[]){0};
+    stream_len = 1;
+    expected_bytes = 2;
+    interrupted = 1;
+    codec_read(dst, 1);
+    for (int i=0; i<4; ++i) assert(dst[i] == -300);
+    assert(!mic_rem_count && mic_heard == 3 && mic_frames == 6 && mic_peak == 600);
+    expected_bytes = 6;
+    codec_read(dst, 1);
+    assert(mic_rem_count == 1);
+    codec_close();
+    assert(!mic_rem_count);
+    atomic_store(&codec_rate_hz, 24000u);
+    codec_open();
+    stream = (const int16_t[]){300, 301, -300, -301};
+    stream_len = 4;
+    expected_bytes = 8;
+    codec_read(dst, 2);
+    for (int i=0; i<8; ++i) assert(dst[i] == (i < 4 ? 301 : -301));
+    assert(!mic_rem_count && mic_heard == 4 && mic_frames == 4 && !mic_short);
+    codec_close();
+    puts("input HAL: denial, contention, interrupted reads, 16/24/48 kHz, reopen passed");
     return 0;
 }
 """

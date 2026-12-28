@@ -44,6 +44,7 @@ struct stream {
     dispatch_queue_t still_deliver_queue;
     struct still_slot still_pool[STILL_POOL_SLOTS];
     struct output out[OUTPUTS];
+    _Atomic int32_t color_space;
     volatile int state;
     int torch;
     bool still_redeye_wanted, flash_lit;
@@ -51,6 +52,7 @@ struct stream {
     uint64_t stills_given;
 };
 
+static atomic_bool render_fails;
 static atomic_uint renders_done;
 static atomic_uint deliveries_done;
 static atomic_uint slot_free_during_handler;
@@ -59,7 +61,8 @@ static uint8_t rendered_tags[16];
 static uint8_t delivered_tags[16];
 
 static int still_exif_orientation(struct stream *s) { (void)s; return 1; }
-static CFDictionaryRef colour_attachments(void) {
+static CFDictionaryRef colour_attachments_for(int32_t cs, uint32_t pf, uint32_t w, uint32_t h) {
+    (void)cs; (void)pf; (void)w; (void)h;
     static CFDictionaryRef empty;
     if (!empty) empty = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     return empty;
@@ -68,22 +71,24 @@ static void attach_metadata(struct stream *s, struct output *o, CVPixelBufferRef
     const struct isp *isp, const struct shot_env *env) {
     (void)s; (void)o; (void)pb; (void)md; (void)isp; (void)env;
 }
-static CVPixelBufferRef picture_buffer(struct output *o, uint32_t *pf, uint32_t *w, uint32_t *h) {
-    (void)o;
+static CVPixelBufferRef picture_buffer(struct stream *s, struct output *o, bool is_still, uint32_t *pf, uint32_t *w, uint32_t *h) {
+    (void)s; (void)o; (void)is_still;
     *pf = kCVPixelFormatType_32BGRA;
     *w = 16; *h = 16;
     CVPixelBufferRef pb = NULL;
     assert(CVPixelBufferCreate(NULL, 16, 16, *pf, NULL, &pb) == kCVReturnSuccess);
     return pb;
 }
-static void render_picture(struct output *o, CVPixelBufferRef pb, uint32_t pf, uint32_t w, uint32_t h,
+static bool render_picture(struct output *o, CVPixelBufferRef pb, uint32_t pf, uint32_t w, uint32_t h,
     const struct isp *isp, const struct annibale_camera_frame *f, const uint8_t *raw, bool still) {
     (void)o; (void)pf; (void)w; (void)h; (void)isp; (void)still;
+    if (atomic_load(&render_fails)) return false;
     assert(f->sequence < 16);
     rendered_tags[atomic_fetch_add(&renders_done, 1)] = raw[0];
     CVPixelBufferLockBaseAddress(pb, 0);
     ((uint8_t *)CVPixelBufferGetBaseAddress(pb))[0] = raw[0];
     CVPixelBufferUnlockBaseAddress(pb, 0);
+    return true;
 }
 
 #include "still-prod.inc"
@@ -175,7 +180,20 @@ int main(void) {
         assert(!s.still_pool[i].busy);
     }
 
-    /* 3. Stop-mid-flight: queued jobs drop and release all slots cleanly. */
+    /* 3. An unmapped still must release its RAW slot without sending a stale image. */
+    atomic_store(&render_fails, true);
+    pthread_mutex_lock(&s.lock);
+    struct still_job *failed = still_prepare(&s, &s.out[0], &isp, frame_bytes, NULL);
+    pthread_mutex_unlock(&s.lock);
+    assert(failed);
+    still_dispatch(&s, failed, frame);
+    dispatch_sync(s.still_queue, ^{});
+    dispatch_sync(s.still_deliver_queue, ^{});
+    atomic_store(&render_fails, false);
+    assert(atomic_load(&renders_done) == 6 && atomic_load(&deliveries_done) == 6);
+    for (int i = 0; i < STILL_POOL_SLOTS; i++) assert(!s.still_pool[i].busy);
+
+    /* 4. Stop-mid-flight: queued jobs drop and release all slots cleanly. */
     pthread_mutex_lock(&s.lock);
     struct still_job *j0 = still_prepare(&s, &s.out[0], &isp, frame_bytes, NULL);
     struct still_job *j1 = still_prepare(&s, &s.out[0], &isp, frame_bytes, NULL);

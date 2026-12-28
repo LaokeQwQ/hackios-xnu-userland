@@ -326,6 +326,24 @@ load_tuning(struct isp *isp, uint32_t sensor)
 	}
 }
 
+/* By the region the user has set, as in "zh_CN" or "en_US@calendar=gregorian"; without one, that of no region. */
+static uint32_t
+mains_hz(void)
+{
+	CFPropertyListRef locale = CFPreferencesCopyAppValue(CFSTR("AppleLocale"), kCFPreferencesAnyApplication);
+	char name[64] = "", *region;
+
+	if (locale != NULL) {
+		if (CFGetTypeID(locale) == CFStringGetTypeID()) {
+			(void)CFStringGetCString(locale, name, sizeof(name), kCFStringEncodingASCII);
+		}
+		CFRelease(locale);
+	}
+	name[strcspn(name, "@")] = 0;
+	region = strrchr(name, '_');
+	return isp_mains_hz(region != NULL ? region + 1 : NULL);
+}
+
 struct flash_meter {
 	unsigned frames;
 	uint32_t lines, gain;
@@ -397,12 +415,19 @@ worker(void *context)
 	float lux = -1, cct = -1;
 	struct af af = { 0 };
 	struct focus_cmdid_echo cmd_echo = { 0 };
-	int device = camera_native_open(s->camera->sensor, &profile);
 
 	pthread_setname_np("annibale-camera");
+	int device = camera_native_open(s->camera->sensor, &profile, &s->state);
 	if (device < 0) {
-		say("no %s (%s): no frames", ANNIBALE_CAMERA_DEVICE, strerror(errno));
+		if (s->state == CAM_STREAM_ACTIVE) {
+			say("stream: sensor %u cannot open %s (%s): no frames",
+			    s->camera->sensor, ANNIBALE_CAMERA_DEVICE, strerror(errno));
+		}
 		worker_fault_if_active(s);
+		return NULL;
+	}
+	if (s->state != CAM_STREAM_ACTIVE) {
+		close(device);
 		return NULL;
 	}
 	size_t main_bytes = sizeof(struct annibale_camera_frame) + (size_t)profile.stride * profile.height;
@@ -410,6 +435,7 @@ worker(void *context)
 	bytes = main_bytes + pd_alloc;
 	buffer = malloc(bytes);
 	if (buffer == NULL) {
+		say("stream: sensor %u cannot allocate %zu bytes for RAW capture", profile.sensor, bytes);
 		close(device);
 		worker_fault_if_active(s);
 		return NULL;
@@ -436,7 +462,13 @@ worker(void *context)
 	if (rt_kr != KERN_SUCCESS) {
 		say("worker: realtime policy failed (%d)", (int)rt_kr);
 	}
+	struct camera_preview_pool preview_pool;
+	camera_preview_pool_init(&preview_pool, &tb, profile.fps_milli,
+	    camera_preview_pool_online_cpus(), worker_set_realtime);
+	camera_preview_active_pool = &preview_pool;
 	isp_init(&isp);
+	isp.mains_hz = mains_hz();
+	say("stream: exposures of whole flashes of lamps on %u Hz mains", isp.mains_hz);
 	/*
 	 * The rigging's orientation switches, once a stream start (camera_device_orient.inc): the front
 	 * camera's frames turned half round in the pixel domain as they used to be, against the
@@ -675,6 +707,8 @@ worker(void *context)
 		bool gave_still = false;
 		struct still_job *pending_stills[OUTPUTS];
 		unsigned pending_still_count = 0;
+		struct frame_picture rendered[OUTPUTS];
+		unsigned rendered_count = 0;
 		uint64_t render_from = mach_absolute_time();
 
 		for (int i = 0; s->state == CAM_STREAM_ACTIVE && i < OUTPUTS; i++) {
@@ -704,8 +738,12 @@ worker(void *context)
 				}
 			} else {
 				deliver(s, out, &isp, f, raw, metadata,
-				    timing != NULL && strcmp(out->name, "PrimaryScaler") == 0 ? timing : NULL);
+				    timing != NULL && strcmp(out->name, "PrimaryScaler") == 0 ? timing : NULL,
+				    rendered, &rendered_count);
 			}
+		}
+		for (unsigned k = 0; k < rendered_count; k++) {
+			CVPixelBufferRelease(rendered[k].pb);
 		}
 		mark[4] = mach_absolute_time();
 		rendering += mark[4] - render_from;
@@ -764,6 +802,8 @@ worker(void *context)
 	if (s->still_deliver_queue != NULL) {
 		dispatch_sync(s->still_deliver_queue, ^{});
 	}
+	camera_preview_active_pool = NULL;
+	camera_preview_pool_destroy(&preview_pool);
 	free(buffer);
 	isp_destroy(&isp);
 	if (ae_trace_torch >= 0) {

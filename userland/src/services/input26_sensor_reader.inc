@@ -33,11 +33,22 @@ sensor_reader_run(__unused void *unused)
 			usleep(5 * SENSOR_PASS_US);     /* old kernel without WAIT or no device */
 		}
 		if (motion) motion = poll_motion();
+		/* Step count has its own kernel feature gate and can outlive motion. */
+		input26_pedometer_poll(motion_aux_services[4]);
 		if (sensor_reader.mag) sensor_reader.mag = input26_mag_poll();
 		poll_environment(sensor_reader.client, sensor_reader.prox_service);
+		poll_thermal(sensor_reader.client);
 		usleep(SENSOR_PASS_US);
 	}
 	return NULL;
+}
+
+#include "input26_ext_hid.h"
+
+__attribute__((weak)) void
+input26_ext_hid_start(IOHIDEventSystemClientRef client)
+{
+	(void)client;
 }
 
 static void
@@ -49,6 +60,7 @@ start_sensor_reader(IOHIDEventSystemClientRef client, IOHIDServiceClientRef prox
 	sensor_reader.client = client;
 	sensor_reader.prox_service = prox_service;
 	sensor_reader.mag = mag;
+	input26_ext_hid_start(client);
 	error = pthread_create(&thread, NULL, sensor_reader_run, NULL);
 	if (error != 0) {
 		say("input26: no sensor reader: %s\n", strerror(error));

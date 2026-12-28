@@ -6,6 +6,7 @@
 #include <assert.h>
 #include <stdbool.h>
 #include <stdarg.h>
+#include <stdlib.h>
 #include <string.h>
 #include "air_metal.h"
 #define RWA_LOCKED
@@ -20,13 +21,27 @@
 #define PIPE_USAGE_DEFAULT 0u
 #define MIN2(a,b) ((a) < (b) ? (a) : (b))
 union pipe_color_union { float f[4]; unsigned ui[4]; };
-struct pipe_resource { unsigned nr_samples, bind, format, refs, width0, height0, target, depth0, array_size, usage; float pixel[4]; double depth; unsigned stencil; };
+struct pipe_resource {
+ unsigned target, nr_samples, bind, format, refs, width0, height0, depth0, array_size, usage;
+ bool heap_owned;
+ float pixel[4];
+ double depth;
+ unsigned stencil;
+};
 struct pipe_surface { struct pipe_resource *texture; unsigned format, level, layer; };
 struct pipe_framebuffer_state {
  unsigned nr_cbufs, width, height, samples;
  struct pipe_surface cbufs[8], zsbuf;
 };
-enum { PIPE_MASK_RGBA = 15, PIPE_TEX_FILTER_NEAREST = 0 };
+enum pipe_format {
+ PIPE_FORMAT_NONE = 0,
+ PIPE_FORMAT_R8G8B8A8_UNORM = 70,
+ PIPE_FORMAT_R8G8B8A8_SRGB = 71,
+ PIPE_FORMAT_B8G8R8A8_UNORM = 80,
+ PIPE_FORMAT_B8G8R8A8_SRGB = 81,
+ PIPE_FORMAT_Z32_FLOAT_S8X24_UINT = 260,
+};
+enum { PIPE_MASK_RGBA = 15, PIPE_MASK_S = 32, PIPE_TEX_FILTER_NEAREST = 0 };
 struct pipe_blit_info {
  struct {
   struct pipe_resource *resource;
@@ -35,21 +50,23 @@ struct pipe_blit_info {
  } src, dst;
  unsigned mask, filter;
 };
+struct pipe_screen {
+ struct pipe_resource *(*resource_create)(struct pipe_screen *, const struct pipe_resource *);
+};
 struct pipe_context {
  void (*blit)(struct pipe_context *, const struct pipe_blit_info *);
  void (*clear)(struct pipe_context *, unsigned, unsigned, unsigned, const void *,
                const union pipe_color_union *, double, unsigned);
  struct pipe_framebuffer_state fb;
- unsigned calls;
+ unsigned calls, blits;
+ int last_blit_src_y, last_blit_src_h;
 };
-struct pipe_screen {
- struct pipe_resource *(*resource_create)(struct pipe_screen *, const struct pipe_resource *);
-};
-struct rwa_device { struct pipe_context *pipe; struct pipe_screen *screen; };
+struct rwa_device { struct pipe_screen *screen; struct pipe_context *pipe; };
 struct rwa_texture {
  struct rwa_device *device;
  struct pipe_resource *res;
  struct rwa_texture_shape shape;
+ const char *format_name;
  unsigned first_level, first_layer, written;
  bool rgb2p_pass_open;
 };
@@ -76,11 +93,18 @@ static void pipe_surface_init(struct pipe_context *p, struct pipe_surface *s,
  struct pipe_resource *r, unsigned level, unsigned layer) {
  (void)p; s->level = level; s->layer = layer; s->texture = r; r->refs++;
 }
-static unsigned texture_format(struct rwa_texture *t) { return t->res->format; }
+static enum pipe_format texture_format(struct rwa_texture *t) { return (enum pipe_format)t->res->format; }
 static void texture_written(struct rwa_texture *t) { t->written++; }
+static unsigned g_alias_sync_calls;
+static int buffer_texture_sync_aliases(struct rwa_texture *t, char *why, size_t n) {
+ (void)t; (void)why; (void)n; g_alias_sync_calls++; return 0;
+}
 static void pipe_resource_reference(struct pipe_resource **p, struct pipe_resource *r) {
  if (r) r->refs++;
- if (*p) { assert((*p)->refs); (*p)->refs--; }
+ if (*p) {
+  assert((*p)->refs);
+  if (--(*p)->refs == 0 && (*p)->heap_owned) free(*p);
+ }
  *p = r;
 }
 static void state_framebuffer(struct rwa_device *d, struct pipe_framebuffer_state *fb) {
@@ -164,11 +188,15 @@ static void test_pass_without_draw(void) {
  float rgba[8] = {0,0,0,1, 1,0.5f,0.25f,0.75f};
  struct rwa_draw pass = {.color=colors, .color_count=2, .clear_color=rgba, .discard=3u<<8};
  char why[128];
+ g_alias_sync_calls = 0;
  assert(rwa_render_clear(&device, &pass, why, sizeof(why)) == 0);
+ assert(g_alias_sync_calls == 2);
  assert(pipe.calls == 2 && !memcmp(resources[0].pixel, rgba, 4*sizeof(float)));
  assert(!memcmp(resources[1].pixel, rgba+4, 4*sizeof(float)));
  rgba[0] = 0.75f; pass.discard = 1u << 8;
+ g_alias_sync_calls = 0;
  assert(rwa_render_clear(&device, &pass, why, sizeof(why)) == 0);
+ assert(g_alias_sync_calls == 2);
  assert(resources[0].pixel[0] == 0.75f && resources[1].pixel[0] == 1);
  unsigned calls = pipe.calls, written = textures[0].written; pass.clear_color = NULL;
  assert(rwa_render_clear(&device, &pass, why, sizeof(why)) == 0 && pipe.calls == calls);
@@ -196,12 +224,16 @@ static void test_depth_view_and_references(void) {
  const unsigned scissor[4] = { 1, 1, 1, 1 };
  struct rwa_draw pass = { .depth = &tex, .clear_depth = &depth, .scissor = scissor };
  char why[128];
+ g_alias_sync_calls = 0;
  assert(rwa_render_clear(&device, &pass, why, sizeof(why)) == 0);
+ assert(g_alias_sync_calls == 0);
  assert(resource.depth == 0.25 && resource.stencil == 42);
  assert(pipe.fb.zsbuf.level == 3 && pipe.fb.zsbuf.layer == 0);
  assert(pipe.fb.width == 2 && pipe.fb.height == 2 && resource.refs == 2);
  pass.clear_depth = NULL; pass.clear_stencil = &stencil;
+ g_alias_sync_calls = 0;
  assert(rwa_render_clear(&device, &pass, why, sizeof(why)) == 0);
+ assert(g_alias_sync_calls == 0);
  assert(resource.depth == 0.25 && resource.stencil == 17 && resource.refs == 2);
  state_framebuffer(&device, &(struct pipe_framebuffer_state){0});
  assert(resource.refs == 1);
@@ -217,12 +249,89 @@ check(int condition, const char *name)
 	return 0;
 }
 
+static struct pipe_resource *
+stub_resource_create(struct pipe_screen *screen, const struct pipe_resource *tmpl)
+{
+ (void)screen;
+ struct pipe_resource *r = calloc(1, sizeof(*r));
+ assert(r);
+ *r = *tmpl;
+ r->refs = 1;
+ r->heap_owned = true;
+ return r;
+}
+
+static void
+record_blit(struct pipe_context *p, const struct pipe_blit_info *info)
+{
+ p->blits++;
+ p->last_blit_src_y = info->src.box.y;
+ p->last_blit_src_h = info->src.box.height;
+}
+
+static void
+test_inplace_yinvert_resolve(void)
+{
+ struct pipe_screen screen = { .resource_create = stub_resource_create };
+ struct pipe_context pipe = { .clear = record_clear, .blit = record_blit };
+ struct rwa_device device = { .screen = &screen, .pipe = &pipe };
+ struct pipe_resource res = { .nr_samples = 1, .refs = 1, .bind = PIPE_BIND_RENDER_TARGET, .format = 80 };
+ struct rwa_texture tex = { .device = &device, .res = &res,
+  .shape = { .pixel_format = 80, .type = 2, .width = 4, .height = 6 } };
+ struct rwa_texture *colors[1] = { &tex };
+ struct rwa_texture *resolves[1] = { &tex };
+ float rgba[4] = { 0.25f, 0.5f, 0.75f, 1.0f };
+ struct rwa_draw pass = {
+  .color = colors, .resolve = resolves, .color_count = 1,
+  .clear_color = rgba, .discard = 1u << 8, .resolve_yinvert_mask = 1u,
+ };
+ char why[128];
+ g_alias_sync_calls = 0;
+ assert(rwa_render_clear(&device, &pass, why, sizeof(why)) == 0);
+ assert(g_alias_sync_calls == 1);
+ assert(pipe.blits == 2 && pipe.last_blit_src_y == 6 && pipe.last_blit_src_h == -6);
+ state_framebuffer(&device, &(struct pipe_framebuffer_state){0});
+ assert(res.refs == 1);
+}
+
+static void
+test_fbfetch_dontcare_zero_clear(void)
+{
+ struct pipe_context pipe = { .clear = record_clear };
+ struct rwa_device device = { .pipe = &pipe };
+ struct pipe_resource res[2] = {
+  { .nr_samples = 1, .refs = 1, .bind = PIPE_BIND_RENDER_TARGET, .format = PIPE_FORMAT_B8G8R8A8_UNORM, .pixel = {9,8,7,6} },
+  { .nr_samples = 1, .refs = 1, .bind = PIPE_BIND_RENDER_TARGET, .format = PIPE_FORMAT_B8G8R8A8_UNORM, .pixel = {5,4,3,2} },
+ };
+ struct rwa_texture tex[2] = {
+  { .device = &device, .res = &res[0], .shape = { .pixel_format = 80, .type = 2, .width = 4, .height = 4 } },
+  { .device = &device, .res = &res[1], .shape = { .pixel_format = 80, .type = 2, .width = 4, .height = 4 } },
+ };
+ struct rwa_texture *colors[2] = { &tex[0], &tex[1] };
+ struct pipe_framebuffer_state fb = { .samples = 1, .nr_cbufs = 2, .width = 4, .height = 4 };
+ pipe_surface_init(&pipe, &fb.cbufs[0], &res[0], 0, 0);
+ pipe_surface_init(&pipe, &fb.cbufs[1], &res[1], 0, 0);
+ state_framebuffer(&device, &fb);
+ pipe_resource_reference(&fb.cbufs[0].texture, NULL);
+ pipe_resource_reference(&fb.cbufs[1].texture, NULL);
+ struct rwa_draw pass = { .color = colors, .color_count = 2 };
+ clear_fbfetch_dontcare_attachments(&pipe, &pass, 1u << 1);
+ assert(pipe.calls == 1);
+ assert(res[0].pixel[0] == 9.0f && res[0].pixel[3] == 6.0f);
+ assert(res[1].pixel[0] == 0.0f && res[1].pixel[1] == 0.0f &&
+        res[1].pixel[2] == 0.0f && res[1].pixel[3] == 0.0f);
+ state_framebuffer(&device, &(struct pipe_framebuffer_state){0});
+ assert(res[0].refs == 1 && res[1].refs == 1);
+}
+
 int
 main(void)
 {
 	test_in_place_y_invert();
 	test_pass_without_draw();
 	test_depth_view_and_references();
+	test_inplace_yinvert_resolve();
+	test_fbfetch_dontcare_zero_clear();
 	const float colors[8][4] = {
 		{ 0.1f, 0.2f, 0.3f, 0.4f },
 		{ 0.8f, 0.7f, 0.6f, 0.5f },
@@ -270,6 +379,24 @@ main(void)
 	failed |= check(count == 0, "no color attachments produce no clears");
 	count = rwa_color_clear_plan(1, 1u, NULL, calls);
 	failed |= check(count == 0, "DontCare without Clear produces no clear operation");
+
+	/* rwa_fbfetch_dontcare_mask(): zero-clear ONLY DontCare attachments read by fbfetch */
+	failed |= check(rwa_fbfetch_dontcare_mask(3, 0x6u, 0, 0x0u) == 0u,
+			"unread DontCare attachments stay out of GMEM clear mask");
+	failed |= check(rwa_fbfetch_dontcare_mask(3, 0x6u, 0, 0x7u) == 0x6u,
+			"DontCare attachments read via fbfetch are promoted to zero-clear");
+	failed |= check(rwa_fbfetch_dontcare_mask(3, 0x6u, 0, 0x2u) == 0x2u,
+			"only fbfetch-read DontCare attachment is cleared, unread neighbor stays excluded");
+	failed |= check(rwa_fbfetch_dontcare_mask(3, 0x6u | (0x2u << 8), 1, 0x7u) == 0x4u,
+			"already-cleared attachment is not double-cleared");
+	failed |= check(rwa_fbfetch_dontcare_mask(3, 0x1u, 1, 0x1u) == 0u,
+			"legacy single-color Clear on attachment 0 suppresses fbfetch DontCare clear");
+	failed |= check(rwa_fbfetch_dontcare_mask(3, 0x0u, 0, 0x7u) == 0u,
+			"Load attachments are never zero-cleared");
+	failed |= check(rwa_fbfetch_dontcare_mask(2, 0xffu, 0, 0xffu) == 0x3u,
+			"mask is clamped to bound color_count");
+	failed |= check(rwa_fbfetch_dontcare_mask(0, 0xffu, 0, 0xffu) == 0u,
+			"zero color_count yields empty mask");
 	if (!failed) {
 		puts("air clear plan tests passed");
 	}

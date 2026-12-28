@@ -23,9 +23,13 @@ def build(binary):
     if not cc or not shutil.which(cc[0]):
         skip("C compiler unavailable")
     libs = shlex.split(os.environ.get("SQLITE_LIBS", "-lsqlite3"))
+    # With a named source Clang does not need a trailing "-x none", which
+    # is an unused option under -Werror when the remaining inputs are -l flags.
+    source = binary.with_suffix(".c")
+    source.write_text(DRIVER, encoding="utf-8")
     command = [*cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(SOURCE),
-               "-o", str(binary), "-x", "c", "-", "-x", "none", *libs]
-    build = subprocess.run(command, input=DRIVER, text=True, errors="replace", stderr=subprocess.PIPE)
+               "-o", str(binary), str(source), *libs]
+    build = subprocess.run(command, text=True, errors="replace", stderr=subprocess.PIPE)
     if build.returncode:
         if any(msg in build.stderr for msg in ("sqlite3.h: No such file", "'sqlite3.h' file not found",
                                                "cannot find -lsqlite3", "library not found for -lsqlite3")):

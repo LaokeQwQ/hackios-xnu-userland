@@ -113,8 +113,27 @@ struct proc_threadinfo {
 
 extern char **environ;
 static unsigned long long current;
+static int direct_mode;
 
 /* One line per write(2), so a line is never split by what other processes print meanwhile. */
+static void
+emit_fd(int fd, const char *format, ...)
+{
+	char line[4300];
+	va_list ap;
+	int n;
+
+	va_start(ap, format);
+	n = vsnprintf(line, sizeof(line) - 1, format, ap);
+	va_end(ap);
+	if (n < 0)
+		return;
+	if (n > (int)sizeof(line) - 2)
+		n = (int)sizeof(line) - 2;
+	line[n] = '\n';
+	(void)write(fd, line, (size_t)n + 1);
+}
+
 static void
 emit(const char *format, ...)
 {
@@ -139,7 +158,9 @@ emit(const char *format, ...)
 static unsigned long lines, dropped;
 
 #define out(format, ...) do { \
-	if (++lines <= ANNSH_MAX_LINES) \
+	if (direct_mode) \
+		emit_fd(1, format, ##__VA_ARGS__); \
+	else if (++lines <= ANNSH_MAX_LINES) \
 		emit("annsh %llu| " format, current, ##__VA_ARGS__); \
 	else \
 		dropped++; \
@@ -472,7 +493,16 @@ do_spawn(char **argv)
 	mach_timebase_info_data_t tb;
 
 	mach_timebase_info(&tb);
-	deadline += (uint64_t)ANNSH_LIMIT_SECONDS * 1000000000ULL * tb.denom / tb.numer;
+	int limit_sec = ANNSH_LIMIT_SECONDS;
+	if (direct_mode) {
+		const char *env_lim = getenv("ANNSH_TIMEOUT_SEC");
+		if (env_lim != NULL && env_lim[0] != '\0') {
+			int v = atoi(env_lim);
+			if (v >= 1 && v <= 300)
+				limit_sec = v;
+		}
+	}
+	deadline += (uint64_t)limit_sec * 1000000000ULL * tb.denom / tb.numer;
 	if (pipe(pipefd) != 0) {
 		out("pipe: %s", strerror(errno));
 		return 1;
@@ -496,7 +526,7 @@ do_spawn(char **argv)
 		ssize_t n;
 
 		if (mach_absolute_time() > deadline) {
-			emit("annsh %llu| %s: still running after %d s, killed", current, argv[0], ANNSH_LIMIT_SECONDS);
+			out("%s: still running after %d s, killed", argv[0], limit_sec);
 			kill(pid, SIGKILL);
 			break;
 		}
@@ -1013,8 +1043,38 @@ run(char *text)
 }
 
 int
-main(void)
+main(int argc, char **argv)
 {
+	if (argc >= 3 && strcmp(argv[1], "-c") == 0) {
+		direct_mode = 1;
+		char *copy = strdup(argv[2]);
+		if (copy == NULL)
+			return 1;
+		int st = 0;
+		char *cursor = copy;
+		while (*cursor != '\0') {
+			char *nl = strchr(cursor, '\n');
+			char *line = cursor;
+			if (nl != NULL) {
+				*nl = '\0';
+				cursor = nl + 1;
+			} else {
+				cursor += strlen(cursor);
+			}
+			size_t n = strlen(line);
+			while (n > 0 && (line[n - 1] == '\r' || line[n - 1] == ' ' || line[n - 1] == '\t'))
+				line[--n] = '\0';
+			while (*line == ' ' || *line == '\t')
+				line++;
+			if (*line == '\0' || *line == '#')
+				continue;
+			st = run(line);
+			if (st != 0)
+				break;
+		}
+		free(copy);
+		return st;
+	}
 	char value[192];
 	unsigned long long done = 0;
 	size_t size = sizeof(value);

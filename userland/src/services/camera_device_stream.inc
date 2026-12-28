@@ -3,6 +3,7 @@
  * and /dev/annibale-camera worker thread (included by camera_device.c).
  */
 #include <sys/sysctl.h>
+#include "camera_preview_pool.h"
 
 /*
  * ModuleInfo follows V57/CameraSetup.plist's ModuleIDSchemeVersion 1 and BWFigVideoCaptureDevice.
@@ -118,7 +119,8 @@ struct render_job {
 	const uint8_t *raw;
 	CVPixelBufferRef pb;
 	uint32_t format, width, height, pieces;
-	bool still;                     /* the photograph: every pixel of the sensor (isp_render_still_nv12) */
+	bool still;                     /* the photograph: every pixel of the sensor (isp_render_still_nv12_color) */
+	bool bt709;
 };
 
 static void
@@ -133,23 +135,113 @@ render_piece(void *context, size_t i)
 		isp_render_bgra(j->isp, j->f, j->raw, CVPixelBufferGetBaseAddress(j->pb), CVPixelBufferGetBytesPerRow(j->pb), j->width,
 		    j->height, first, end);
 	} else if (j->still) {
-		isp_render_still_nv12(j->isp, j->f, j->raw, CVPixelBufferGetBaseAddressOfPlane(j->pb, 0),
+		isp_render_still_nv12_color(j->isp, j->f, j->raw, CVPixelBufferGetBaseAddressOfPlane(j->pb, 0),
 		    CVPixelBufferGetBytesPerRowOfPlane(j->pb, 0), CVPixelBufferGetBaseAddressOfPlane(j->pb, 1),
 		    CVPixelBufferGetBytesPerRowOfPlane(j->pb, 1), j->width, j->height, first, end,
-		    j->format == PF_420V || j->format == PF_X420 || j->format == PF_X422);
+		    annibale_cam_pf_is_video_range(j->format), j->bt709);
 	} else {
-		isp_render_nv12(j->isp, j->f, j->raw, CVPixelBufferGetBaseAddressOfPlane(j->pb, 0), CVPixelBufferGetBytesPerRowOfPlane(j->pb, 0),
-		    CVPixelBufferGetBaseAddressOfPlane(j->pb, 1), CVPixelBufferGetBytesPerRowOfPlane(j->pb, 1), j->width, j->height, first, end,
-		    j->format == PF_420V || j->format == PF_X420 || j->format == PF_X422);
+		isp_render_nv12_color(j->isp, j->f, j->raw, CVPixelBufferGetBaseAddressOfPlane(j->pb, 0),
+		    CVPixelBufferGetBytesPerRowOfPlane(j->pb, 0), CVPixelBufferGetBaseAddressOfPlane(j->pb, 1),
+		    CVPixelBufferGetBytesPerRowOfPlane(j->pb, 1), j->width, j->height, first, end,
+		    annibale_cam_pf_is_video_range(j->format), j->bt709);
 	}
 }
 
+static bool
+stream_copy_recording_prop(struct stream *s, CFStringRef key, CFTypeRef *value_out)
+{
+	if (key_is(key, "VideoRecordingInProgress")) {
+		pthread_mutex_lock(&s->lock);
+		bool rec = s->recording_in_progress;
+		pthread_mutex_unlock(&s->lock);
+		*value_out = CFRetain(rec ? kCFBooleanTrue : kCFBooleanFalse);
+		return true;
+	}
+	if (key_is(key, "MaximumAllowedFrameRate")) {
+		pthread_mutex_lock(&s->lock);
+		double fps = s->max_allowed_fps > 0.0 ? s->max_allowed_fps : s->max_fps;
+		pthread_mutex_unlock(&s->lock);
+		*value_out = number_f(fps);
+		return true;
+	}
+	return false;
+}
+
+static bool
+stream_set_recording_prop(struct stream *s, CFStringRef key, CFTypeRef value)
+{
+	if (key_is(key, "VideoRecordingInProgress")) {
+		bool rec = false;
+		if (value != NULL && CFGetTypeID(value) == CFBooleanGetTypeID()) {
+			rec = CFBooleanGetValue(value);
+		} else if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
+			int64_t n = 0;
+			rec = CFNumberGetValue(value, kCFNumberSInt64Type, &n) && n != 0;
+		}
+		pthread_mutex_lock(&s->lock);
+		bool changed = (s->recording_in_progress != rec);
+		s->recording_in_progress = rec;
+		double fps = s->max_allowed_fps > s->max_fps ? s->max_allowed_fps : s->max_fps;
+		pthread_mutex_unlock(&s->lock);
+		if (changed) {
+			say("stream: video recording %s (pool cap %u)", rec ? "active" : "stopped",
+			    rec ? (fps >= 55.0 ? ANNIBALE_CAM_POOL_RECORD_60_CAP : ANNIBALE_CAM_POOL_RECORD_30_CAP) :
+			        ANNIBALE_CAM_POOL_STEADY_CAP);
+		}
+		return true;
+	}
+	if (key_is(key, "MaximumAllowedFrameRate")) {
+		double fps = 0.0;
+		if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
+			CFNumberGetValue(value, kCFNumberDoubleType, &fps);
+		}
+		pthread_mutex_lock(&s->lock);
+		s->max_allowed_fps = fps;
+		pthread_mutex_unlock(&s->lock);
+		say_once("stream: set", key, value);
+		return true;
+	}
+	return false;
+}
+
+static CFDictionaryRef
+pool_aux_threshold(uint32_t limit)
+{
+	static CFDictionaryRef aux_steady, aux_rec30, aux_rec60;
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		CFNumberRef n6 = number_i(ANNIBALE_CAM_POOL_STEADY_CAP);
+		CFNumberRef n18 = number_i(ANNIBALE_CAM_POOL_RECORD_30_CAP);
+		CFNumberRef n32 = number_i(ANNIBALE_CAM_POOL_RECORD_60_CAP);
+		const void *k = kCVPixelBufferPoolAllocationThresholdKey;
+
+		aux_steady = CFDictionaryCreate(NULL, &k, (const void **)&n6, 1,
+		    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+		aux_rec30 = CFDictionaryCreate(NULL, &k, (const void **)&n18, 1,
+		    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+		aux_rec60 = CFDictionaryCreate(NULL, &k, (const void **)&n32, 1,
+		    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+		CFRelease(n6);
+		CFRelease(n18);
+		CFRelease(n32);
+	});
+	if (limit >= ANNIBALE_CAM_POOL_RECORD_60_CAP) {
+		return aux_rec60;
+	}
+	if (limit >= ANNIBALE_CAM_POOL_RECORD_30_CAP) {
+		return aux_rec30;
+	}
+	return aux_steady;
+}
+
 static CVPixelBufferRef
-output_buffer(struct output *out)
+output_buffer(struct stream *s, struct output *out, bool is_still)
 {
 	CVPixelBufferPoolRef pool = NULL;
 	CVPixelBufferRef pb = NULL;
 	CFTypeRef value = out->config != NULL ? CFDictionaryGetValue(out->config, CFSTR("BufferPool")) : NULL;
+	CFDictionaryRef aux = NULL;
 
 	/*
 	 * The graph makes the pool itself and hands it over in the output's configuration
@@ -169,7 +261,12 @@ output_buffer(struct output *out)
 		}
 		return NULL;
 	}
-	for (unsigned i = 0; CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &pb) != kCVReturnSuccess && i < HELD; i++) {
+	if (!is_still && s != NULL) {
+		double target_fps = s->max_allowed_fps > s->max_fps ? s->max_allowed_fps : s->max_fps;
+		uint32_t cap = annibale_cam_pool_limit(&s->pool_state, s->recording_in_progress, target_fps);
+		aux = pool_aux_threshold(cap);
+	}
+	for (unsigned i = 0; CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(NULL, pool, aux, &pb) != kCVReturnSuccess && i < HELD; i++) {
 		/* a pool that will not grow that far: the oldest picture kept is the one to have */
 		unsigned oldest = (out->held_next + i) % HELD;
 
@@ -275,9 +372,9 @@ struct shot_env {
 };
 
 static CVPixelBufferRef
-picture_buffer(struct output *out, uint32_t *pf, uint32_t *width, uint32_t *height)
+picture_buffer(struct stream *s, struct output *out, bool is_still, uint32_t *pf, uint32_t *width, uint32_t *height)
 {
-	CVPixelBufferRef pb = output_buffer(out);
+	CVPixelBufferRef pb = output_buffer(s, out, is_still);
 
 	if (pb == NULL) {
 		return NULL;
@@ -317,6 +414,8 @@ still_render_pieces(void)
 	return half < 2 ? 2 : half;
 }
 
+#include "camera_device_buffers.inc"
+
 /*
  * The picture into the buffer: the render in pieces, the photograph's mean levels, and for the
  * X formats the 8-to-16-bit expansion in place. A photograph's turn through this was ~110 ms
@@ -338,11 +437,12 @@ still_render_pieces(void)
  * The rigging's switch returns the swarm as it was for the comparison round; it is read for
  * each photograph, and the render's line says the pieces and QoS as they ran.
  */
-static void
+static bool
 render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t width, uint32_t height,
     const struct isp *isp, const struct annibale_camera_frame *f, const uint8_t *raw, bool still)
 {
-	struct render_job job = { isp, f, raw, pb, pf, width, height, 24, still && pf != PF_BGRA };
+	struct render_job job = { isp, f, raw, pb, pf, width, height, 24, still && pf != PF_BGRA,
+	    annibale_cam_output_uses_bt709(pf, width, height) };
 	bool governed = still && !rigging_switch_on("ANNIBALE_STILL_SWARM", "/private/var/tmp/annibale_still_swarm");
 	uint64_t began, applied, sampled, expanded;
 	double still_y = 0, still_cb = 0, still_cr = 0;
@@ -350,10 +450,16 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
 	if (governed) {
 		job.pieces = still_render_pieces();
 	}
-	CVPixelBufferLockBaseAddress(pb, 0);
+	if (!lock_picture(pb, pf, width, height, false)) {
+		return false;
+	}
 	began = mach_absolute_time();
-	dispatch_apply_f(job.pieces, dispatch_get_global_queue(governed ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INTERACTIVE, 0), &job,
-	    render_piece);
+	if (!still) {
+		camera_preview_pool_apply(camera_preview_active_pool, job.pieces, &job, render_piece);
+	} else {
+		dispatch_apply_f(job.pieces, dispatch_get_global_queue(governed ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INTERACTIVE, 0), &job,
+		    render_piece);
+	}
 	applied = mach_absolute_time();
 	if (job.still) {
 		/* (the picture as made, 8 bits a value, every 16th pixel each way: what the photograph starts from) */
@@ -402,7 +508,7 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
 		    job.pieces, governed ? "QOS_CLASS_UTILITY" : "QOS_CLASS_USER_INTERACTIVE", still_y, still_cb, still_cr,
 		    f->exposure_lines, f->gain_unity ? (double)f->gain / f->gain_unity : 0, isp->drc);
 	}
-	CVPixelBufferUnlockBaseAddress(pb, 0);
+	return CVPixelBufferUnlockBaseAddress(pb, 0) == kCVReturnSuccess;
 }
 
 static void
@@ -470,31 +576,59 @@ worker_stamp(struct preview_timing *timing, enum worker_step step, uint64_t wall
 	}
 }
 
+struct frame_picture {
+	CVPixelBufferRef pb;
+	uint32_t         pf, width, height;
+};
+
 static void
 deliver(struct stream *s, struct output *out, const struct isp *isp, const struct annibale_camera_frame *f, const uint8_t *raw,
-    CFDictionaryRef metadata, struct preview_timing *timing)
+    CFDictionaryRef metadata, struct preview_timing *timing, struct frame_picture *rendered, unsigned *rendered_count)
 {
 	uint32_t pf, width, height;
 	if (timing != NULL) {
 		timing->prepare = mach_absolute_time();
 		worker_stamp(timing, PREVIEW_PREPARE, timing->prepare);
 	}
-	CVPixelBufferRef pb = picture_buffer(out, &pf, &width, &height);
+	bool is_still = strncmp(out->name, "StillImage", 10) == 0;
+	CVPixelBufferRef pb = picture_buffer(s, out, is_still, &pf, &width, &height);
 	struct shot_env env;
-	bool is_still;
+	bool reused = false;
 
 	if (pb == NULL) {
 		return;
 	}
-	is_still = strncmp(out->name, "StillImage", 10) == 0;
 	if (timing != NULL) {
 		timing->render_begin = mach_absolute_time();
 	}
-	render_picture(out, pb, pf, width, height, isp, f, raw, is_still);
+	if (!is_still && rendered != NULL && rendered_count != NULL) {
+		for (unsigned k = 0; k < *rendered_count; k++) {
+			if (rendered[k].pf == pf && rendered[k].width == width && rendered[k].height == height &&
+			    copy_rendered_picture(pb, rendered[k].pb, pf, width, height)) {
+				reused = true;
+				break;
+			}
+		}
+	}
+	if (!reused) {
+		if (!render_picture(out, pb, pf, width, height, isp, f, raw, is_still)) {
+			if (out->refused++ % 300 == 0) {
+				say("%s: cannot map %ux%u pool buffer, dropping frame", out->name, width, height);
+			}
+			CVPixelBufferRelease(pb);
+			return;
+		}
+		if (!is_still && rendered != NULL && rendered_count != NULL && *rendered_count < OUTPUTS) {
+			rendered[(*rendered_count)++] = (struct frame_picture){
+				CVPixelBufferRetain(pb), pf, width, height
+			};
+		}
+	}
 	if (timing != NULL) {
 		timing->render_end = mach_absolute_time();
 	}
-	CVBufferSetAttachments(pb, colour_attachments(), kCVAttachmentMode_ShouldPropagate);
+	CVBufferSetAttachments(pb, colour_attachments_for(atomic_load(&s->color_space), pf, width, height),
+	    kCVAttachmentMode_ShouldPropagate);
 	env = (struct shot_env){ s->last_lux, s->last_cct, s->still_redeye_wanted, s->flash_lit, s->torch >= 0,
 	    still_exif_orientation(s) };
 	attach_metadata(s, out, pb, metadata, isp, &env);
@@ -524,9 +658,14 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 	} else {
 		CVPixelBufferRelease(pb);
 	}
-	if (out->delivered++ == 0) {
-		say("%s: the first picture given (%ux%u %c%c%c%c)", out->name, width, height, pf >> 24, pf >> 16 & 255,
-		    pf >> 8 & 255, pf & 255);
+	uint64_t prev = out->delivered++;
+	if (prev == 0 || out->last_w != width || out->last_h != height || out->last_pf != pf) {
+		out->last_w = width;
+		out->last_h = height;
+		out->last_pf = pf;
+		say("%s: %s picture given (%ux%u %c%c%c%c %s)", out->name, prev == 0 ? "the first" : "mode",
+		    width, height, pf >> 24, pf >> 16 & 255, pf >> 8 & 255, pf & 255,
+		    annibale_cam_output_uses_bt709(pf, width, height) ? "bt709" : "bt601");
 	}
 }
 
@@ -637,8 +776,13 @@ still_run(void *context)
 		j->pts = CMClockMakeHostTimeFromSystemUnits(f->time);
 		say("the %s's photograph of frame %llu begins rendering after %.0f ms in the queue", j->out->name, f->sequence,
 		    (double)(mach_absolute_time() - j->enqueued) * tb.numer / tb.denom / 1e6);
-		render_picture(j->out, j->pb, j->pf, j->width, j->height, &j->isp, f, raw, true);
-		CVBufferSetAttachments(j->pb, colour_attachments(), kCVAttachmentMode_ShouldPropagate);
+		if (!render_picture(j->out, j->pb, j->pf, j->width, j->height, &j->isp, f, raw, true)) {
+			say("%s: cannot map still buffer", j->out->name);
+			still_free(j);
+			return;
+		}
+		CVBufferSetAttachments(j->pb, colour_attachments_for(atomic_load(&s->color_space), j->pf, j->width, j->height),
+		    kCVAttachmentMode_ShouldPropagate);
 		attach_metadata(s, j->out, j->pb, j->metadata, &j->isp, &j->env);
 	}
 	still_release_slot(s, &j->slot_idx);
@@ -688,7 +832,7 @@ still_prepare(struct stream *s, struct output *out, const struct isp *isp, uint3
 		s->still_pool[slot_idx].buf = nb;
 		s->still_pool[slot_idx].cap = frame_bytes;
 	}
-	CVPixelBufferRef pb = picture_buffer(out, &pf, &width, &height);
+	CVPixelBufferRef pb = picture_buffer(s, out, true, &pf, &width, &height);
 	if (pb == NULL) {
 		return NULL;
 	}
@@ -733,51 +877,54 @@ still_dispatch(struct stream *s, struct still_job *j, const uint8_t *frame)
 
 /* Frames are read from the kernel from the graph's Start of a stream until its Stop. */
 #define MAX_STREAMS 2
-static CMBaseObjectRef all_streams[MAX_STREAMS];
-static OSStatus stream_stop(CMBaseObjectRef o);
+/* Enumeration (including a torch-only probe) must not replace the live
+ * capture owner. Serialize graph hand-offs, not per-frame delivery. */
+static pthread_mutex_t graph_lock = PTHREAD_MUTEX_INITIALIZER;
+static CMBaseObjectRef capture_owner;
+static void stop_capture(CMBaseObjectRef o);
 
 static OSStatus
 stream_start(CMBaseObjectRef o)
 {
 	struct stream *s = stream_of(o);
+	OSStatus result = 0;
 
 	if (s->profile.bytes == 0) {
 		return ERR_NOT_AVAILABLE;
 	}
-	/* One snapshot: a worker that faults between two state checks still needs joining. */
-	int state = s->state;
-	if (state == CAM_STREAM_ACTIVE) {
+	pthread_mutex_lock(&graph_lock);
+	if (s->state == CAM_STREAM_ACTIVE) {
+		pthread_mutex_unlock(&graph_lock);
 		return 0;
 	}
-	if (state == CAM_STREAM_FAULTED && s->worker_started) {
-		pthread_join(s->worker, NULL);
-		s->worker_started = false;
-		s->state = CAM_STREAM_STOPPED;
-	}
-	/* one camera at a time: the kernel gives one sensor's frames (the other stream's worker stopped first) */
-	for (int i = 0; i < MAX_STREAMS; i++) {
-		if (all_streams[i] != NULL && all_streams[i] != o &&
-		    stream_of(all_streams[i])->state != CAM_STREAM_STOPPED) {
-			say("stream: the %s's frames stop for the %s's", stream_of(all_streams[i])->camera->name, s->camera->name);
-			(void)stream_stop(all_streams[i]);
-		}
+	/* This also handles a direct restart after a fault: a join alone
+	 * leaves old pool buffers, metadata and the pending shutter live. */
+	if (capture_owner != NULL) {
+		stop_capture(capture_owner);
 	}
 	s->state = CAM_STREAM_ACTIVE;
 	s->frames = 0;
+	annibale_cam_pool_reset(&s->pool_state);
 	say("stream: the graph starts the stream (format %d)", s->format_index);
 	if (pthread_create(&s->worker, NULL, worker, o) != 0) {
 		s->state = CAM_STREAM_STOPPED;
-		return ERR_UNSUPPORTED;
+		result = ERR_UNSUPPORTED;
+	} else {
+		s->worker_started = true;
+		capture_owner = o;
 	}
-	s->worker_started = true;
-	return 0;
+	pthread_mutex_unlock(&graph_lock);
+	return result;
 }
 
-static OSStatus
-stream_stop(CMBaseObjectRef o)
+static void
+stop_capture(CMBaseObjectRef o)
 {
 	struct stream *s = stream_of(o);
 
+	if (capture_owner == o) {
+		capture_owner = NULL;
+	}
 	pthread_mutex_lock(&s->lock);
 	s->state = CAM_STREAM_STOPPED;
 	for (int i = 0; i < OUTPUTS; i++) {
@@ -808,7 +955,17 @@ stream_stop(CMBaseObjectRef o)
 	s->still_flash_wanted = false;
 	s->still_redeye_wanted = false;
 	s->stills_wanted = 0;
+	s->recording_in_progress = false;
+	annibale_cam_pool_reset(&s->pool_state);
 	pthread_mutex_unlock(&s->lock);
+}
+
+static OSStatus
+stream_stop(CMBaseObjectRef o)
+{
+	pthread_mutex_lock(&graph_lock);
+	stop_capture(o);
+	pthread_mutex_unlock(&graph_lock);
 	return 0;
 }
 
@@ -886,11 +1043,6 @@ stream_finalize(CMBaseObjectRef o)
 	struct stream *s = stream_of(o);
 
 	(void)stream_stop(o);
-	for (int i = 0; i < MAX_STREAMS; i++) {
-		if (all_streams[i] == o) {
-			all_streams[i] = NULL;
-		}
-	}
 	for (int i = 0; i < OUTPUTS; i++) {
 		if (s->out[i].config) {
 			CFRelease(s->out[i].config);
@@ -969,6 +1121,7 @@ stream_create(CFAllocatorRef allocator, const struct camera *camera, CFStringRef
 	s->still_deliver_queue = dispatch_queue_create("annibale-camera-still-deliver", still_attr);
 	s->torch = torch_fd;
 	atomic_init(&s->zoom, 1.0f);
+	atomic_init(&s->color_space, 0);
 	s->exposure_bias = s->said_bias = 256;
 	/* (CMCapture's for the wide camera, until it sends them) */
 	s->af_search = (struct af_search){ 13, { 13, 31, 48, 66, 86, 107, 128, 149, 171, 192, 213, 234, 255 }, true, 2, 56 / 256.0f,
@@ -990,16 +1143,22 @@ stream_create(CFAllocatorRef allocator, const struct camera *camera, CFStringRef
 		CFMutableDictionaryRef sup = (CFMutableDictionaryRef)supported(stream_props,
 		    sizeof(stream_props) / sizeof(stream_props[0]));
 
-		if (torch_fd >= 0) {
-			CFMutableDictionaryRef tprop = (CFMutableDictionaryRef)new_dict();
+		if (sup != NULL && torch_fd >= 0) {
+			const struct prop torch = { "TorchLevel", "Number", "ReadWrite" };
 
-			put(tprop, "PropertyType", CFRetain(CFSTR("Number")));
-			put(tprop, "ReadWriteStatus", CFRetain(CFSTR("ReadWrite")));
-			put(sup, "TorchLevel", tprop);
+			if (!add_property(sup, &torch)) {
+				CFRelease(sup);
+				sup = NULL;
+			}
 		}
 		s->supported = sup;
 	} else {
 		s->supported = supported(torch_props, sizeof(torch_props) / sizeof(torch_props[0]));
+	}
+	if (s->supported == NULL) {
+		s->torch = -1; /* On failure the caller closes the torch descriptor. */
+		CFRelease(o);
+		return NULL;
 	}
 	return o;
 }

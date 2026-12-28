@@ -11,6 +11,7 @@
  * (mkcache.py), and the small image's xpc directory is bound there too.
  */
 #include "mini.h"
+#include "boot_failure.h"
 
 int
 main(int argc, char **argv, char **envp)
@@ -27,19 +28,23 @@ main(int argc, char **argv, char **envp)
 	}
 
 	if (mount("apfs", "/annibale", MNT_RDONLY, (void *)"/dev/md1") != 0) {
+		BOOT_ERRNO("stage0.mount", errno);
 		printf("stage0: cannot mount /dev/md1 on /annibale: %s\n", strerror(errno));
 	} else {
 		struct stat st;
 
 		if (lstat("/System/Library/LaunchDaemons", &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR &&
 		    mount("bindfs", "/System/Library/LaunchDaemons", MNT_RDONLY, (void *)"/annibale/LaunchDaemons") != 0) {
+			BOOT_ERRNO("stage0.jobs", errno);
 			printf("stage0: cannot bind /annibale/LaunchDaemons: %s\n", strerror(errno));
 		}
 		if (lstat("/annibale/xpc/launchd.plist", &st) == 0 &&
 		    mount("bindfs", "/System/Library/xpc", MNT_RDONLY, (void *)"/annibale/xpc") != 0) {
+			BOOT_ERRNO("stage0.xpc", errno);
 			printf("stage0: cannot bind /annibale/xpc: %s\n", strerror(errno));
 		}
 		execve(init_argv[0], init_argv, envp);
+		BOOT_ERRNO("stage0.exec", errno);
 		printf("stage0: cannot run %s: %s\n", init_argv[0], strerror(errno));
 	}
 	reboot(0x08 /* RB_HALT */);

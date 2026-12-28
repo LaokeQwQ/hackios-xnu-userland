@@ -16,7 +16,20 @@
  * so ('cust' declares it a property list, which the HAL hands on as a CF object). The phone has more
  * than one microphone, but the kernel takes only the main one so far (/dev/annibale-mic: DMIC0, at the
  * bottom, boot-arg mic=4); its samples go to all four channels. 'emic' stays selectable as before.
+ *
+ * When Siri speech detection ('vspd', Borealis) runs without sharing hardware with the default VAD,
+ * VirtualAudio switches Device_Codec_Aspen to 16 kHz via 'nsrt' (sub_152B7C -> sub_DB5B8 -> sub_1FA1B8)
+ * and switches it back to 48 kHz whenever play-and-record or recording shares the codec. The kernel capture
+ * ring stays at 48 kHz, so the codec advertises 16, 24 and 48 kHz (exact /3, /2, /1 divisors) on both
+ * 'nsr#' and 'sfma'/'pfta', updates its clock pacing on rate changes, and box-averages 48 kHz mono samples
+ * before spreading them across the four input channels.
  */
+
+#define CODEC_MAX_DECIM         3
+_Static_assert(CODEC_CHANNELS >= CODEC_MAX_DECIM, "in-place decimation buffer requires CODEC_CHANNELS >= CODEC_MAX_DECIM");
+
+static const uint32_t codec_rates_hz[CODEC_RATES] = { 16000u, 24000u, ANNIBALE_AUDIO_RATE };
+static _Atomic uint32_t codec_rate_hz = ANNIBALE_AUDIO_RATE;
 
 enum {
 	kAudioObjectPropertyCustomPropertyInfoList             = 'cust',
@@ -40,6 +53,146 @@ static CFDictionaryRef codec_max_channels;
 static int mic = -1;
 static UInt64 mic_frames, mic_heard, mic_short;
 static int mic_peak;
+static int16_t mic_rem[CODEC_MAX_DECIM - 1];
+static unsigned mic_rem_count;
+
+#define SET_REJECT_TOLD         64
+static UInt32 set_reject_told[SET_REJECT_TOLD][5];
+static unsigned set_reject_count;
+static unsigned codec_rate_reject_logged;
+static unsigned codec_source_logged;
+
+static int
+fourcc_char(UInt32 v, unsigned shift)
+{
+	unsigned c = (v >> shift) & 0xffu;
+
+	return (c >= 0x20u && c < 0x7fu) ? (int)c : '?';
+}
+
+/* Bounded first-occurrence log for SetPropertyData rejections across all HAL objects. */
+static void
+audio_log_set_rejected(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32 size, OSStatus status)
+{
+	UInt32 s = address->mSelector, c = address->mScope, e = address->mElement, st = (UInt32)status;
+	bool emit = false;
+
+	pthread_mutex_lock(&lock);
+	bool seen = false;
+	for (unsigned i = 0; i < set_reject_count; i++) {
+		if (set_reject_told[i][0] == object && set_reject_told[i][1] == s &&
+		    set_reject_told[i][2] == c && set_reject_told[i][3] == e &&
+		    set_reject_told[i][4] == st) {
+			seen = true;
+			break;
+		}
+	}
+	if (!seen && set_reject_count < SET_REJECT_TOLD) {
+		set_reject_told[set_reject_count][0] = object;
+		set_reject_told[set_reject_count][1] = s;
+		set_reject_told[set_reject_count][2] = c;
+		set_reject_told[set_reject_count][3] = e;
+		set_reject_told[set_reject_count][4] = st;
+		set_reject_count++;
+		emit = true;
+	}
+	pthread_mutex_unlock(&lock);
+	if (emit) {
+		const struct device *d = device_of(object);
+		say("annibale: audio: set rejected on object %u (%s): '%c%c%c%c' (%#x), scope '%c%c%c%c', elem %u, size %u -> %d\n",
+		    (unsigned)object, d ? CFStringGetCStringPtr(d->uid, kCFStringEncodingUTF8) : "-",
+		    fourcc_char(s, 24), fourcc_char(s, 16), fourcc_char(s, 8), fourcc_char(s, 0), (unsigned)s,
+		    fourcc_char(c, 24), fourcc_char(c, 16), fourcc_char(c, 8), fourcc_char(c, 0),
+		    (unsigned)e, (unsigned)size, (int)status);
+	}
+}
+
+static uint32_t
+device_rate_hz(const struct device *d)
+{
+	return d != NULL && d->object == OBJECT_CODEC ?
+	    atomic_load_explicit(&codec_rate_hz, memory_order_relaxed) : (uint32_t)ANNIBALE_AUDIO_RATE;
+}
+
+static uint32_t
+codec_match_rate(Float64 wanted)
+{
+	for (unsigned i = 0; i < CODEC_RATES; i++) {
+		if (wanted == (Float64)codec_rates_hz[i]) {
+			return codec_rates_hz[i];
+		}
+	}
+	return 0;
+}
+
+static void
+codec_list_rates(struct value *v)
+{
+	for (unsigned i = 0; i < CODEC_RATES; i++) {
+		v->u.ranges[i].mMinimum = v->u.ranges[i].mMaximum = (Float64)codec_rates_hz[i];
+	}
+	v->size = CODEC_RATES * sizeof(AudioValueRange);
+}
+
+static void
+codec_list_formats(AudioObjectID stream, struct value *v)
+{
+	for (unsigned i = 0; i < CODEC_RATES; i++) {
+		Float64 rate = (Float64)codec_rates_hz[i];
+
+		v->u.ranged[i].mFormat = format_of_rate(stream, rate);
+		v->u.ranged[i].mSampleRateRange.mMinimum = v->u.ranged[i].mSampleRateRange.mMaximum = rate;
+	}
+	v->size = CODEC_RATES * sizeof(AudioStreamRangedDescription);
+}
+
+static OSStatus
+codec_set_rate(Float64 wanted)
+{
+	uint32_t next_hz = codec_match_rate(wanted);
+	bool changed = false;
+
+	if (next_hz == 0) {
+		pthread_mutex_lock(&lock);
+		bool log_rej = codec_rate_reject_logged < 16;
+		if (log_rej) {
+			codec_rate_reject_logged++;
+		}
+		pthread_mutex_unlock(&lock);
+		if (log_rej) {
+			say("annibale: audio: codec sample rate %.1f Hz rejected\n", wanted);
+		}
+		return kAudioDeviceUnsupportedFormatError;
+	}
+	pthread_mutex_lock(&lock);
+	if (atomic_load_explicit(&codec_rate_hz, memory_order_relaxed) != next_hz) {
+		struct device *cd = device_of(OBJECT_CODEC);
+
+		atomic_store_explicit(&codec_rate_hz, next_hz, memory_order_release);
+		mic_rem_count = 0;
+		if (cd != NULL && (cd->running != 0 || cd->anchor != 0)) {
+			cd->anchor = mach_absolute_time();
+			cd->periods = 0;
+			cd->seed++;
+		}
+		changed = true;
+		say("annibale: audio: codec sample rate is %u Hz\n", (unsigned)next_hz);
+	}
+	pthread_mutex_unlock(&lock);
+	if (changed && host != NULL) {
+		AudioObjectPropertyAddress dev_changed = {
+			kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal, 0
+		};
+		AudioObjectPropertyAddress stm_changed[2] = {
+			{ kAudioStreamPropertyVirtualFormat, kAudioObjectPropertyScopeGlobal, 0 },
+			{ kAudioStreamPropertyPhysicalFormat, kAudioObjectPropertyScopeGlobal, 0 },
+		};
+
+		host->PropertiesChanged(host, OBJECT_CODEC, 1, &dev_changed);
+		host->PropertiesChanged(host, OBJECT_CODEC_INPUT, 2, stm_changed);
+	}
+	return 0;
+}
 
 /* called from initialize(): property() also runs outside the lock (has_property), so nothing is created lazily */
 static void
@@ -179,9 +332,29 @@ codec_set_sources(UInt32 size, const void *data)
 		}
 	}
 	pthread_mutex_lock(&lock);
+	bool changed = codec_source_count != count || memcmp(codec_sources, wanted, size) != 0;
 	memcpy(codec_sources, wanted, size);
 	codec_source_count = count;
+	bool log_src = changed && codec_source_logged < 24;
+	if (log_src) {
+		codec_source_logged++;
+	}
 	pthread_mutex_unlock(&lock);
+	if (log_src) {
+		char list[48];
+		size_t pos = 0;
+
+		list[0] = '\0';
+		for (UInt32 i = 0; i < count && pos + 8 < sizeof(list); i++) {
+			int n = snprintf(list + pos, sizeof(list) - pos, "%s'%c%c%c%c'", i ? " " : "",
+			    fourcc_char(wanted[i], 24), fourcc_char(wanted[i], 16),
+			    fourcc_char(wanted[i], 8), fourcc_char(wanted[i], 0));
+			if (n > 0) {
+				pos += (size_t)n;
+			}
+		}
+		say("annibale: audio: codec sources set (%u): %s\n", (unsigned)count, list);
+	}
 	if (host != NULL) {
 		host->PropertiesChanged(host, OBJECT_CODEC, 1, &device_changed);
 		host->PropertiesChanged(host, OBJECT_CODEC_SOURCE, 1, &control_changed);
@@ -207,6 +380,7 @@ codec_open(void)
 	}
 	mic_frames = mic_heard = mic_short = 0;
 	mic_peak = 0;
+	mic_rem_count = 0;
 	say("annibale: audio: the microphone is listened to (%s: %s)\n", dev_path, mic < 0 ? strerror(errno) : "open");
 }
 
@@ -216,6 +390,7 @@ codec_close(void)
 	int old_mic = mic;
 
 	mic = -1;
+	mic_rem_count = 0;
 	say("annibale: audio: the microphone stops: %llu.%02llu s asked for, %llu.%02llu s of it from the kernel (peak %d of 32768), "
 	    "%llu reads short\n", mic_frames / ANNIBALE_AUDIO_RATE, mic_frames % ANNIBALE_AUDIO_RATE * 100 / ANNIBALE_AUDIO_RATE,
 	    mic_heard / ANNIBALE_AUDIO_RATE, mic_heard % ANNIBALE_AUDIO_RATE * 100 / ANNIBALE_AUDIO_RATE, mic_peak, mic_short);
@@ -224,45 +399,73 @@ codec_close(void)
 	}
 }
 
-/* `frames` frames of CODEC_CHANNELS channels: the kernel's one channel, read into the front, spread backwards */
+/* `frames` frames of CODEC_CHANNELS channels: 48 kHz mono from the kernel, decimated and spread across channels */
 static void
 codec_read(int16_t *samples, UInt32 frames)
 {
 	int fd;
 	ssize_t got;
-	UInt32 have;
+	uint32_t rate_hz;
+	unsigned decim, rem, next_rem;
+	UInt32 got_raw, total_raw, have;
 
-	if (!frames) {
+	if (frames == 0) {
 		return;
 	}
-	/* A control callback may be opening or closing a device. Do not wait
-	 * for it, and keep descriptor use and counters in the same session. */
+	/* Never wait behind HAL control or close. Keep the fd, partial sample
+	 * group and counters in one input session even during rate changes. */
 	if (pthread_mutex_trylock(&lock) != 0) {
 		memset(samples, 0, (size_t)frames * CODEC_CHANNELS * sizeof(*samples));
 		return;
 	}
-	fd = mic;
-	got = fd >= 0 ? read(fd, samples, (size_t)frames * sizeof(*samples)) : -1;
-	if (fd >= 0 && got < 0 && errno == EINTR) {
-		got = read(fd, samples, (size_t)frames * sizeof(*samples));
+	rate_hz = atomic_load_explicit(&codec_rate_hz, memory_order_relaxed);
+	decim = (unsigned)(ANNIBALE_AUDIO_RATE / rate_hz);
+	rem = mic_rem_count < decim ? mic_rem_count : 0;
+	if (rem > 0) {
+		memcpy(samples, mic_rem, rem * sizeof(int16_t));
 	}
-	have = got > 0 ? (UInt32)got / 2 : 0;
+	fd = mic;
+	size_t wanted = ((size_t)frames * decim - rem) * sizeof(*samples);
+	got = fd >= 0 ? read(fd, samples + rem, wanted) : -1;
+	if (fd >= 0 && got < 0 && errno == EINTR) {
+		got = read(fd, samples + rem, wanted);
+	}
+	got_raw = got > 0 ? (UInt32)got / sizeof(int16_t) : 0;
+	total_raw = rem + got_raw;
+	have = total_raw / decim;
+	next_rem = (unsigned)(total_raw % decim);
+	if (next_rem > 0) {
+		memcpy(mic_rem, samples + (size_t)have * decim, next_rem * sizeof(int16_t));
+	}
+	mic_rem_count = next_rem;
 
-	if (have > 0 && mic_heard == 0) {
+	if (got_raw > 0 && mic_heard == 0) {
 		say("annibale: audio: the microphone's first samples, %llu.%02llu s after the input started\n",
 		    mic_frames / ANNIBALE_AUDIO_RATE, mic_frames % ANNIBALE_AUDIO_RATE * 100 / ANNIBALE_AUDIO_RATE);
 	}
-	for (UInt32 i = 0; i < have; i++) {
-		int v = samples[i] < 0 ? -samples[i] : samples[i];
+	for (UInt32 i = rem; i < total_raw; i++) {
+		int v = samples[i] < 0 ? -(int)samples[i] : (int)samples[i];
 
 		mic_peak = v > mic_peak ? v : mic_peak;
 	}
-	if (have < frames) {
-		memset(samples + have, 0, (size_t)(frames - have) * 2);
-		mic_short += mic_heard > 0;
+	if (decim > 1) {
+		int32_t half = (int32_t)(decim / 2);
+
+		for (UInt32 i = 0; i < have; i++) {
+			int32_t sum = 0;
+
+			for (unsigned k = 0; k < decim; k++) {
+				sum += samples[(size_t)i * decim + k];
+			}
+			samples[i] = (int16_t)((sum + (sum >= 0 ? half : -half)) / (int32_t)decim);
+		}
 	}
-	mic_frames += frames;
-	mic_heard += have;
+	if (have < frames) {
+		memset(samples + have, 0, (size_t)(frames - have) * sizeof(int16_t));
+		mic_short += (mic_heard + got_raw) > 0;
+	}
+	mic_frames += (UInt64)frames * decim;
+	mic_heard += got_raw;
 	pthread_mutex_unlock(&lock);
 	for (UInt32 i = frames; i-- > 0;) {
 		int16_t sample = samples[i];

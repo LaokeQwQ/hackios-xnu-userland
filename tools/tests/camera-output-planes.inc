@@ -1,3 +1,27 @@
+/* M15: BWMultiStreamCameraSourceNode reads PrimaryScaler/SecondaryScaler/IntermediateTap unconditionally */
+static void check_required_outputs(CFArrayRef formats) {
+    CFStringRef names[5] = { CFSTR("PrimaryScaler"), CFSTR("SecondaryScaler"),
+        CFSTR("IntermediateTap"), CFSTR("StillImage"), CFSTR("StillImageRaw") };
+    for (CFIndex i = 0; i < CFArrayGetCount(formats); i++) {
+        CFDictionaryRef format = CFArrayGetValueAtIndex(formats, i);
+        CMFormatDescriptionRef desc = CFDictionaryGetValue(format, CFSTR("FormatDescription"));
+        assert(desc != NULL);
+        CFStringRef keys[] = { kCMFormatDescriptionExtension_ColorPrimaries,
+            kCMFormatDescriptionExtension_YCbCrMatrix, kCMFormatDescriptionExtension_TransferFunction };
+        for (size_t c = 0; c < sizeof(keys) / sizeof(keys[0]); ++c) {
+            CFTypeRef expected = CFDictionaryGetValue(colour_attachments_for(0, PF_420F, 0, 0), keys[c]);
+            CFTypeRef actual = CMFormatDescriptionGetExtension(desc, keys[c]);
+            assert(expected != NULL && actual != NULL && CFEqual(expected, actual));
+        }
+        CFDictionaryRef outs = CFDictionaryGetValue(format, CFSTR("SupportedOutputs"));
+        assert(outs != NULL);
+        for (int k = 0; k < 5; k++) {
+            CFDictionaryRef o = CFDictionaryGetValue(outs, names[k]);
+            assert(o != NULL && CFArrayGetCount(CFDictionaryGetValue(o, CFSTR("SupportedPixelFormats"))) == 6);
+        }
+    }
+}
+
 static void check_output_planes(CMBaseObjectRef front, size_t width, size_t height, uint32_t format)
 {
     CVPixelBufferPoolRef pool = NULL;

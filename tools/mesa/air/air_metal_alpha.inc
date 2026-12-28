@@ -39,16 +39,21 @@ alpha_state_for_draw(struct rwa_render *render, const struct rwa_draw *draw,
    struct rwa_device *device = render->device;
    bool no_write = false;
    uint64_t source_serial = 0;
+   bool has_depth = render->shape.depth_format != 0;
+   bool has_stencil = render->shape.stencil_format != 0;
+   uint8_t aspect_mask = (uint8_t)((has_depth ? 1u : 0u) | (has_stencil ? 2u : 0u));
+   struct pipe_depth_stencil_alpha_state masked_state;
    const struct pipe_depth_stencil_alpha_state *base = &render->dsa_state;
    void *plain = render->dsa;
 
-   if (draw->depth_stencil && draw->depth) {
+   if (draw->depth_stencil && draw->depth && aspect_mask != 0) {
       no_write = render->shape.depth_stencil_write_disabled != 0;
       source_serial = draw->depth_stencil->serial;
-      base = no_write ? &draw->depth_stencil->state_no_write
-                      : &draw->depth_stencil->state;
-      plain = no_write ? draw->depth_stencil->cso_no_write
-                       : draw->depth_stencil->cso;
+      plain = depth_stencil_cso_for_aspects(draw->depth_stencil, no_write, has_depth,
+                                            has_stencil, &masked_state);
+      base = &masked_state;
+   } else {
+      aspect_mask = 0;
    }
    if (!render->shape.alpha_test_enabled || render->alpha_func == PIPE_FUNC_ALWAYS)
       return plain;
@@ -67,7 +72,7 @@ alpha_state_for_draw(struct rwa_render *render, const struct rwa_draw *draw,
          continue;
       }
       if (e->source_serial == source_serial && e->no_write == no_write &&
-          e->ref_bits == quantized) {
+          e->aspect_mask == aspect_mask && e->ref_bits == quantized) {
          e->tick = ++render->alpha_tick;
          return e->cso;
       }
@@ -93,8 +98,8 @@ alpha_state_for_draw(struct rwa_render *render, const struct rwa_draw *draw,
       return NULL;
    }
    *e = (struct rwa_alpha_state_entry){
-      .source_serial = source_serial, .no_write = no_write, .ref_bits = quantized,
-      .tick = ++render->alpha_tick, .cso = cso,
+      .source_serial = source_serial, .aspect_mask = aspect_mask, .no_write = no_write,
+      .ref_bits = quantized, .tick = ++render->alpha_tick, .cso = cso,
    };
    return cso;
 }

@@ -1,5 +1,7 @@
 /* AIR entry selection and common NIR finalization. Included by air_to_nir.c. */
 
+#include "air_zero_shared.h"
+
 static bool
 reads_threadgroup(nir_shader *nir)
 {
@@ -50,6 +52,12 @@ reads_threadgroup(nir_shader *nir)
       }
    }
    return false;
+}
+
+static bool
+atomic_is_native(const nir_instr *instr, const void *data)
+{
+   return nir_atomic_op_type(nir_intrinsic_atomic_op(nir_instr_as_intrinsic(instr))) != nir_type_float;
 }
 
 static void
@@ -340,7 +348,14 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
       c.num_outputs = num_fields;
       c.outputs = rzalloc_array(ctx, __typeof__(*c.outputs), MAX2(num_fields, 1));
 
-      unsigned next_out_varying = 0, next_in_varying = 0;
+      unsigned out_varyings = 0;
+      if (out_node && out_node->num_ops == num_fields) {
+         for (unsigned i = 0; i < num_fields; i++) {
+            if (out_node->ops[i] && md_key(out_node->ops[i], "air.vertex_output") >= 0)
+               out_varyings++;
+         }
+      }
+      struct air_varying_packer out_packer = { .pack = out_varyings > AIR_MAX_VARYING_SLOTS };
       if (out_node && out_node->num_ops != num_fields && num_fields) {
          air_error(&c, "interface: %u outputs for %u result fields", out_node->num_ops,
                    num_fields);
@@ -351,14 +366,25 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
                air_error(&c, "interface: result field %u has no metadata", i);
                break;
             }
-            translate_output(&c, out_node->ops[i], i, ft, &next_out_varying);
+            translate_output(&c, out_node->ops[i], i, ft, &out_packer);
          }
       }
 
       /* the inputs */
       in_node = (!wrap && entry->num_ops > 2) ? entry->ops[2] : NULL;
+      unsigned in_varyings = 0;
+      if (stage == MESA_SHADER_FRAGMENT && in_node) {
+         for (unsigned i = 0; i < in_node->num_ops; i++) {
+            const struct air_md *n = in_node->ops[i];
+            if (n && (md_key(n, "air.fragment_input") >= 0 ||
+                      md_key(n, "air.vertex_input") >= 0 ||
+                      md_key(n, "air.stage_in") >= 0))
+               in_varyings++;
+         }
+      }
+      struct air_varying_packer in_packer = { .pack = in_varyings > AIR_MAX_VARYING_SLOTS };
       for (unsigned i = 0; i < (in_node ? in_node->num_ops : 0) && !c.error[0]; i++)
-         translate_input(&c, in_node->ops[i], &next_in_varying);
+         translate_input(&c, in_node->ops[i], &in_packer);
 
       /* Now that every direct argument's Metal index is known, the members of the
        * argument buffers can be given bindings that cannot collide with them --
@@ -621,6 +647,19 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
       NIR_PASS(_, c.nir, nir_opt_algebraic);
       NIR_PASS(_, c.nir, nir_opt_constant_folding);
       NIR_PASS(_, c.nir, nir_opt_dce);
+   }
+   /* ir3 has no floating-point atomics (and turnip offers none): it lowers only 64-bit ones itself. */
+   NIR_PASS(_, c.nir, nir_lower_atomics, atomic_is_native);
+   /* Metal guarantees threadgroup memory reads zero before written. Prepend a parallel
+    * workgroup zero-fill loop + barrier for static threadgroup allocations on compute kernels. */
+   if (stage == MESA_SHADER_COMPUTE && !wrap && c.shared_size > 0) {
+      unsigned zero_bytes = ALIGN_POT(c.shared_size, 4);
+      c.nir->info.shared_size = MAX2(c.nir->info.shared_size, zero_bytes);
+      c.info->threadgroup_bytes = MAX2(c.info->threadgroup_bytes, zero_bytes);
+      if (air_nir_zero_shared_mem(c.nir, 0, zero_bytes)) {
+         NIR_PASS(_, c.nir, nir_lower_vars_to_ssa);
+         NIR_PASS(_, c.nir, nir_opt_dce);
+      }
    }
    mark_unused_direct_resources(c.nir, c.info);
    nir_index_ssa_defs(nir_shader_get_entrypoint(c.nir));

@@ -31,7 +31,51 @@ struct rwa_depth_stencil {
     * no-write form has to exist beside the normal one rather than replace it.
     */
    void *cso_no_write;
+   /* Single-aspect masks, built at create time when a Depth32Float-only or Stencil8-only
+    * pass binds this state over PIPE_FORMAT_Z32_FLOAT_S8X24_UINT combined backing
+    * storage. Indexed by no_write (0 = writable, 1 = write-disabled).
+    */
+   void *cso_depth_only[2];
+   void *cso_stencil_only[2];
 };
+
+static void
+depth_stencil_mask_aspects(struct pipe_depth_stencil_alpha_state *dsa,
+                           bool has_depth, bool has_stencil)
+{
+   if (!has_depth) {
+      dsa->depth_enabled = 0;
+      dsa->depth_func = PIPE_FUNC_ALWAYS;
+      dsa->depth_writemask = 0;
+   }
+   if (!has_stencil) {
+      dsa->stencil[0].enabled = 0;
+      dsa->stencil[1].enabled = 0;
+      dsa->stencil[0].writemask = 0;
+      dsa->stencil[1].writemask = 0;
+   }
+}
+
+static void *
+depth_stencil_cso_for_aspects(const struct rwa_depth_stencil *ds, bool no_write,
+                              bool has_depth, bool has_stencil,
+                              struct pipe_depth_stencil_alpha_state *state_out)
+{
+   const struct pipe_depth_stencil_alpha_state *base =
+      no_write ? &ds->state_no_write : &ds->state;
+   *state_out = *base;
+   depth_stencil_mask_aspects(state_out, has_depth, has_stencil);
+
+   unsigned idx = no_write ? 1u : 0u;
+   void *full = no_write ? ds->cso_no_write : ds->cso;
+   if (has_depth && has_stencil)
+      return full;
+   if (has_depth && !has_stencil)
+      return ds->cso_depth_only[idx] ? ds->cso_depth_only[idx] : full;
+   if (!has_depth && has_stencil)
+      return ds->cso_stencil_only[idx] ? ds->cso_stencil_only[idx] : full;
+   return NULL;
+}
 
 /* MTLCompareFunction, spelled out so a refusal names what the caller passed. */
 static const char *
@@ -214,7 +258,27 @@ rwa_depth_stencil_create(struct rwa_device *device,
    ds->state_no_write = dsa_no_write;
    ds->cso_no_write = device->pipe->create_depth_stencil_alpha_state(device->pipe,
                                                                    &dsa_no_write);
-   if (!ds->cso || !ds->cso_no_write) {
+   bool ok = ds->cso != NULL && ds->cso_no_write != NULL;
+   const struct pipe_depth_stencil_alpha_state *variants[2] = { &dsa, &dsa_no_write };
+   for (unsigned i = 0; ok && i < 2; i++) {
+      if (dsa.stencil[0].enabled) {
+         struct pipe_depth_stencil_alpha_state masked = *variants[i];
+         depth_stencil_mask_aspects(&masked, true, false);
+         ds->cso_depth_only[i] =
+            device->pipe->create_depth_stencil_alpha_state(device->pipe, &masked);
+         if (!ds->cso_depth_only[i])
+            ok = false;
+      }
+      if (ok && dsa.depth_enabled) {
+         struct pipe_depth_stencil_alpha_state masked = *variants[i];
+         depth_stencil_mask_aspects(&masked, false, true);
+         ds->cso_stencil_only[i] =
+            device->pipe->create_depth_stencil_alpha_state(device->pipe, &masked);
+         if (!ds->cso_stencil_only[i])
+            ok = false;
+      }
+   }
+   if (!ok) {
       say(why, why_size, "%s would not make a depth/stencil state of %s%s",
           rwa_device_name(device), compare_function_name(state->depth_compare_function),
           state->depth_write_enabled ? " writing depth" : " not writing depth");
@@ -222,6 +286,14 @@ rwa_depth_stencil_create(struct rwa_device *device,
          device->pipe->delete_depth_stencil_alpha_state(device->pipe, ds->cso);
       if (ds->cso_no_write)
          device->pipe->delete_depth_stencil_alpha_state(device->pipe, ds->cso_no_write);
+      for (unsigned i = 0; i < 2; i++) {
+         if (ds->cso_depth_only[i])
+            device->pipe->delete_depth_stencil_alpha_state(device->pipe,
+                                                           ds->cso_depth_only[i]);
+         if (ds->cso_stencil_only[i])
+            device->pipe->delete_depth_stencil_alpha_state(device->pipe,
+                                                           ds->cso_stencil_only[i]);
+      }
       free(ds);
       return NULL;
    }
@@ -246,5 +318,13 @@ rwa_depth_stencil_destroy(struct rwa_depth_stencil *state)
    state->device->pipe->delete_depth_stencil_alpha_state(state->device->pipe, state->cso);
    state->device->pipe->delete_depth_stencil_alpha_state(state->device->pipe,
                                                         state->cso_no_write);
+   for (unsigned i = 0; i < 2; i++) {
+      if (state->cso_depth_only[i])
+         state->device->pipe->delete_depth_stencil_alpha_state(state->device->pipe,
+                                                              state->cso_depth_only[i]);
+      if (state->cso_stencil_only[i])
+         state->device->pipe->delete_depth_stencil_alpha_state(state->device->pipe,
+                                                              state->cso_stencil_only[i]);
+   }
    free(state);
 }

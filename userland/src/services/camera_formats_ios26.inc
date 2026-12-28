@@ -84,30 +84,45 @@ static CFDictionaryRef
 output_info(int width, int height, double max_fps)
 {
 	CFMutableDictionaryRef o = (CFMutableDictionaryRef)new_dict();
-	CFNumberRef pf[6] = {
-		number_i(PF_420F), number_i(PF_420V),
-		number_i(PF_X420), number_i(PF_X422),
-		number_i(PF_XF20), number_i(PF_BGRA)
-	};
-	CFArrayRef pfs = CFArrayCreate(NULL, (const void **)pf, 6, &kCFTypeArrayCallBacks);
+	static const uint32_t formats[] = { PF_420F, PF_420V, PF_X420, PF_X422, PF_XF20, PF_BGRA };
+	const size_t count = sizeof(formats) / sizeof(formats[0]);
+	CFNumberRef pf[sizeof(formats) / sizeof(formats[0])];
+	size_t n = 0;
 
-	for (int i = 0; i < 6; i++) {
+	if (o == NULL) {
+		return NULL;
+	}
+	for (; n < count; n++) {
+		pf[n] = number_i(formats[n]);
+		if (pf[n] == NULL) {
+			break;
+		}
+	}
+	CFArrayRef pfs = n == count ? CFArrayCreate(NULL, (const void **)pf, (CFIndex)n, &kCFTypeArrayCallBacks) : NULL;
+	for (size_t i = 0; i < n; i++) {
 		CFRelease(pf[i]);
 	}
-	put(o, "SupportedPixelFormats", pfs);
-	put(o, "NativeWidth", number_i(width));
-	put(o, "NativeHeight", number_i(height));
-	put(o, "NativeWidthPostGeometricDistortionCorrection", number_i(width));
-	put(o, "NativeHeightPostGeometricDistortionCorrection", number_i(height));
-	put(o, "MaxDownscaleFactor", number_f(32));
-	put(o, "MaxScaleFactor", number_f(1));
-	put(o, "MinScaleFactor", number_f(1.0 / 32));
-	put(o, "OutputWidthAlignmentRequirement", number_i(16));
-	put(o, "MaxFrameRate", number_f(max_fps));
-	put(o, "SashimiRawPixelFormat", number_i(PF_BGRA));
-	put(o, "SushiRawPixelFormat", number_i(PF_BGRA));
-	put(o, "FocusPixelDataSupported", CFRetain(kCFBooleanFalse));
-	put(o, "GeometricDistortionCorrectionSupported", CFRetain(kCFBooleanTrue));
+	if (pfs == NULL) {
+		CFRelease(o);
+		return NULL;
+	}
+	if (!put(o, "SupportedPixelFormats", pfs) ||
+	    !put(o, "NativeWidth", number_i(width)) ||
+	    !put(o, "NativeHeight", number_i(height)) ||
+	    !put(o, "NativeWidthPostGeometricDistortionCorrection", number_i(width)) ||
+	    !put(o, "NativeHeightPostGeometricDistortionCorrection", number_i(height)) ||
+	    !put(o, "MaxDownscaleFactor", number_f(32)) ||
+	    !put(o, "MaxScaleFactor", number_f(1)) ||
+	    !put(o, "MinScaleFactor", number_f(1.0 / 32)) ||
+	    !put(o, "OutputWidthAlignmentRequirement", number_i(16)) ||
+	    !put(o, "MaxFrameRate", number_f(max_fps)) ||
+	    !put(o, "SashimiRawPixelFormat", number_i(PF_BGRA)) ||
+	    !put(o, "SushiRawPixelFormat", number_i(PF_BGRA)) ||
+	    !put(o, "FocusPixelDataSupported", CFRetain(kCFBooleanFalse)) ||
+	    !put(o, "GeometricDistortionCorrectionSupported", CFRetain(kCFBooleanTrue))) {
+		CFRelease(o);
+		return NULL;
+	}
 	return o;
 }
 
@@ -120,27 +135,37 @@ output_info(int width, int height, double max_fps)
  * array, FigCapturePixelFormatWithLeastAverageBandwidth picks nothing, and
  * FigCapturePixelFormatBytesPerPixel(0) throws 'Unknown pixel format ()', killing cameracaptured.
  */
-static void
+static bool
 populate_outputs(CFMutableDictionaryRef f, uint32_t width, uint32_t height, double fps)
 {
+	static const char *const names[] = { "PrimaryScaler", "SecondaryScaler", "IntermediateTap", "StillImage", "StillImageRaw" };
 	CFMutableDictionaryRef outputs = (CFMutableDictionaryRef)new_dict();
 
-	put(outputs, "PrimaryScaler", output_info((int)width, (int)height, fps));
-	put(outputs, "SecondaryScaler", output_info((int)width, (int)height, fps));
-	put(outputs, "IntermediateTap", output_info((int)width, (int)height, fps));
-	put(outputs, "StillImage", output_info((int)width, (int)height, fps));
-	put(outputs, "StillImageRaw", output_info((int)width, (int)height, fps));
-	put(f, "SupportedOutputs", outputs);
+	if (outputs == NULL) {
+		return false;
+	}
+	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+		CFDictionaryRef output = output_info((int)width, (int)height, fps);
+		if (output == NULL) {
+			CFRelease(outputs);
+			return false;
+		}
+		if (!put(outputs, names[i], output)) {
+			CFRelease(outputs);
+			return false;
+		}
+	}
+	return put(f, "SupportedOutputs", outputs);
 }
 
 /* Use the same SDR primaries, matrix and transfer as VideoOutputsColorInfo
  * and the pixel buffers. Pixel format depth alone is not an HDR signal. */
-static CFDictionaryRef colour_attachments(void);
+static CFDictionaryRef colour_attachments_for(int32_t color_space, uint32_t pf, uint32_t width, uint32_t height);
 
 static CFMutableDictionaryRef
 new_stream_format(uint32_t width, uint32_t height)
 {
-	CFDictionaryRef colours = colour_attachments();
+	CFDictionaryRef colours = colour_attachments_for(0, PF_420F, width, height);
 	CMVideoFormatDescriptionRef fd = NULL;
 
 	if (colours == NULL) {
@@ -157,7 +182,10 @@ new_stream_format(uint32_t width, uint32_t height)
 		CFRelease(fd);
 		return NULL;
 	}
-	put(f, "FormatDescription", fd);
+	if (!put(f, "FormatDescription", fd)) {
+		CFRelease(f);
+		return NULL;
+	}
 	return f;
 }
 
@@ -170,34 +198,37 @@ native_format(const struct annibale_camera_profile *profile, uint32_t width, uin
 	if (f == NULL) {
 		return NULL;
 	}
-	put(f, "VideoMinFrameRate", number_f(fps));
-	put(f, "VideoMaxFrameRate", number_f(fps));
-	put(f, "VideoRawBitDepth", number_i(10));
-	put(f, "VideoMaxWidth", number_i(width));
-	put(f, "VideoMaxHeight", number_i(height));
-	put(f, "VideoFieldOfView", number_f(field_of_view));
-	put(f, "Experimental", CFRetain(kCFBooleanFalse));
-	put(f, "VideoIsBinned", CFRetain(kCFBooleanFalse));
-	put(f, "SensorHDRMode", number_i(0));
-	put(f, "SIFREnabled", CFRetain(kCFBooleanFalse));
-	put(f, "QuadraBinningFactor", number_i(0));
-	put(f, "OptimizedForMidFrameSynchronization", CFRetain(kCFBooleanFalse));
-	put(f, "SensorWidth", number_i(profile->width));
-	put(f, "SensorHeight", number_i(profile->height));
-	put(f, "SashimiRawPixelFormat", number_i(PF_BGRA));
-	put(f, "SushiRawPixelFormat", number_i(PF_BGRA));
-	put(f, "FocusPixelDataSupported", CFRetain(kCFBooleanFalse));
-	put(f, "SensorCropWidth", number_i(profile->width));
-	put(f, "SensorCropHeight", number_i(profile->height));
-	put(f, "PreGDCSensorCropWidth", number_i(profile->width));
-	put(f, "PreGDCSensorCropHeight", number_i(profile->height));
-	put(f, "PostGDCCropWidth", number_i(width));
-	put(f, "PostGDCCropHeight", number_i(height));
-	put(f, "GeometricDistortionCorrectedNativeWidth", number_i(width));
-	put(f, "GeometricDistortionCorrectedNativeHeight", number_i(height));
-	put(f, "FrontEndScalerOutputWidth", number_i(width));
-	put(f, "FrontEndScalerOutputHeight", number_i(height));
-	populate_outputs(f, width, height, fps);
+	if (!put(f, "VideoMinFrameRate", number_f(fps)) ||
+	    !put(f, "VideoMaxFrameRate", number_f(fps)) ||
+	    !put(f, "VideoRawBitDepth", number_i(10)) ||
+	    !put(f, "VideoMaxWidth", number_i(width)) ||
+	    !put(f, "VideoMaxHeight", number_i(height)) ||
+	    !put(f, "VideoFieldOfView", number_f(field_of_view)) ||
+	    !put(f, "Experimental", CFRetain(kCFBooleanFalse)) ||
+	    !put(f, "VideoIsBinned", CFRetain(kCFBooleanFalse)) ||
+	    !put(f, "SensorHDRMode", number_i(0)) ||
+	    !put(f, "SIFREnabled", CFRetain(kCFBooleanFalse)) ||
+	    !put(f, "QuadraBinningFactor", number_i(0)) ||
+	    !put(f, "OptimizedForMidFrameSynchronization", CFRetain(kCFBooleanFalse)) ||
+	    !put(f, "SensorWidth", number_i(profile->width)) ||
+	    !put(f, "SensorHeight", number_i(profile->height)) ||
+	    !put(f, "SashimiRawPixelFormat", number_i(PF_BGRA)) ||
+	    !put(f, "SushiRawPixelFormat", number_i(PF_BGRA)) ||
+	    !put(f, "FocusPixelDataSupported", CFRetain(kCFBooleanFalse)) ||
+	    !put(f, "SensorCropWidth", number_i(profile->width)) ||
+	    !put(f, "SensorCropHeight", number_i(profile->height)) ||
+	    !put(f, "PreGDCSensorCropWidth", number_i(profile->width)) ||
+	    !put(f, "PreGDCSensorCropHeight", number_i(profile->height)) ||
+	    !put(f, "PostGDCCropWidth", number_i(width)) ||
+	    !put(f, "PostGDCCropHeight", number_i(height)) ||
+	    !put(f, "GeometricDistortionCorrectedNativeWidth", number_i(width)) ||
+	    !put(f, "GeometricDistortionCorrectedNativeHeight", number_i(height)) ||
+	    !put(f, "FrontEndScalerOutputWidth", number_i(width)) ||
+	    !put(f, "FrontEndScalerOutputHeight", number_i(height)) ||
+	    !populate_outputs(f, width, height, fps)) {
+		CFRelease(f);
+		return NULL;
+	}
 	return f;
 }
 
@@ -212,39 +243,38 @@ v57_stream_format(const struct ios26_stream_format_spec *sp, double field_of_vie
 	if (f == NULL) {
 		return NULL;
 	}
-	put(f, "VideoMinFrameRate", number_f(1.0));
-	put(f, "VideoMaxFrameRate", number_f(max_fps));
-	put(f, "VideoRawBitDepth", number_i(10));
-	put(f, "VideoMaxWidth", number_i(out_w));
-	put(f, "VideoMaxHeight", number_i(out_h));
-	put(f, "VideoFieldOfView", number_f(field_of_view));
-	put(f, "Experimental", CFRetain(kCFBooleanFalse));
-	put(f, "SensorWidth", number_i(sp->sensor_w));
-	put(f, "SensorHeight", number_i(sp->sensor_h));
-	put(f, "VideoIsBinned", CFRetain(sp->binned ? kCFBooleanTrue : kCFBooleanFalse));
-	put(f, "SensorHDRMode", number_i(sp->hdr ? 1 : 0));
-	if (sp->fes) {
-		put(f, "FrontEndScalerOutputWidth", number_i(sp->fes_w));
-		put(f, "FrontEndScalerOutputHeight", number_i(sp->fes_h));
+	if (!put(f, "VideoMinFrameRate", number_f(1.0)) ||
+	    !put(f, "VideoMaxFrameRate", number_f(max_fps)) ||
+	    !put(f, "VideoRawBitDepth", number_i(10)) ||
+	    !put(f, "VideoMaxWidth", number_i(out_w)) ||
+	    !put(f, "VideoMaxHeight", number_i(out_h)) ||
+	    !put(f, "VideoFieldOfView", number_f(field_of_view)) ||
+	    !put(f, "Experimental", CFRetain(kCFBooleanFalse)) ||
+	    !put(f, "SensorWidth", number_i(sp->sensor_w)) ||
+	    !put(f, "SensorHeight", number_i(sp->sensor_h)) ||
+	    !put(f, "VideoIsBinned", CFRetain(sp->binned ? kCFBooleanTrue : kCFBooleanFalse)) ||
+	    !put(f, "SensorHDRMode", number_i(sp->hdr ? 1 : 0)) ||
+	    (sp->fes && !put(f, "FrontEndScalerOutputWidth", number_i(sp->fes_w))) ||
+	    (sp->fes && !put(f, "FrontEndScalerOutputHeight", number_i(sp->fes_h))) ||
+	    !put(f, "QuadraBinningFactor", number_i(sp->quadra)) ||
+	    !put(f, "SIFREnabled", CFRetain(sp->sifr ? kCFBooleanTrue : kCFBooleanFalse)) ||
+	    (sp->sifr && !put(f, "SIFRBinningFactor", number_i(sp->sifr_bin))) ||
+	    !put(f, "OptimizedForMidFrameSynchronization", CFRetain(sp->midframe ? kCFBooleanTrue : kCFBooleanFalse)) ||
+	    !put(f, "SashimiRawPixelFormat", number_i(PF_BGRA)) ||
+	    !put(f, "SushiRawPixelFormat", number_i(PF_BGRA)) ||
+	    !put(f, "FocusPixelDataSupported", CFRetain(kCFBooleanFalse)) ||
+	    !put(f, "SensorCropWidth", number_i(sp->sensor_w)) ||
+	    !put(f, "SensorCropHeight", number_i(sp->sensor_h)) ||
+	    !put(f, "PreGDCSensorCropWidth", number_i(sp->sensor_w)) ||
+	    !put(f, "PreGDCSensorCropHeight", number_i(sp->sensor_h)) ||
+	    !put(f, "PostGDCCropWidth", number_i(out_w)) ||
+	    !put(f, "PostGDCCropHeight", number_i(out_h)) ||
+	    !put(f, "GeometricDistortionCorrectedNativeWidth", number_i(out_w)) ||
+	    !put(f, "GeometricDistortionCorrectedNativeHeight", number_i(out_h)) ||
+	    !populate_outputs(f, out_w, out_h, max_fps)) {
+		CFRelease(f);
+		return NULL;
 	}
-	put(f, "QuadraBinningFactor", number_i(sp->quadra));
-	put(f, "SIFREnabled", CFRetain(sp->sifr ? kCFBooleanTrue : kCFBooleanFalse));
-	if (sp->sifr) {
-		put(f, "SIFRBinningFactor", number_i(sp->sifr_bin));
-	}
-	put(f, "OptimizedForMidFrameSynchronization", CFRetain(sp->midframe ? kCFBooleanTrue : kCFBooleanFalse));
-	put(f, "SashimiRawPixelFormat", number_i(PF_BGRA));
-	put(f, "SushiRawPixelFormat", number_i(PF_BGRA));
-	put(f, "FocusPixelDataSupported", CFRetain(kCFBooleanFalse));
-	put(f, "SensorCropWidth", number_i(sp->sensor_w));
-	put(f, "SensorCropHeight", number_i(sp->sensor_h));
-	put(f, "PreGDCSensorCropWidth", number_i(sp->sensor_w));
-	put(f, "PreGDCSensorCropHeight", number_i(sp->sensor_h));
-	put(f, "PostGDCCropWidth", number_i(out_w));
-	put(f, "PostGDCCropHeight", number_i(out_h));
-	put(f, "GeometricDistortionCorrectedNativeWidth", number_i(out_w));
-	put(f, "GeometricDistortionCorrectedNativeHeight", number_i(out_h));
-	populate_outputs(f, out_w, out_h, max_fps);
 	return f;
 }
 
@@ -293,4 +323,82 @@ done:
 		CFRelease(list[i]);
 	}
 	return arr;
+}
+
+/*
+ * Per-output CVPixelBuffer color attachments matching 23G90 CMCapture BWVideoFormat
+ * (0x1ae9c82bc, 0x1aea92ae8) and BWVideoCompressorNode (0x1aee1bd28):
+ *   index 0: sRGB + BT.601 ('420f', 'xf20', or SD '420v')
+ *   index 1: sRGB + BT.709 (HD video-range '420v', 'x420', 'x422')
+ *   index 2: P3_D65 + BT.601 (wide color + full range / SD)
+ *   index 3: P3_D65 + BT.709 (wide color + HD video range)
+ */
+static CFDictionaryRef
+colour_attachments_for(int32_t color_space, uint32_t pf, uint32_t width, uint32_t height)
+{
+	static CFDictionaryRef table[4];
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		const void *keys[] = { kCVImageBufferColorPrimariesKey, kCVImageBufferYCbCrMatrixKey,
+		    kCVImageBufferTransferFunctionKey };
+		for (int i = 0; i < 4; i++) {
+			const void *values[] = {
+				(i & 2) ? kCVImageBufferColorPrimaries_P3_D65 : kCVImageBufferColorPrimaries_ITU_R_709_2,
+				(i & 1) ? kCVImageBufferYCbCrMatrix_ITU_R_709_2 : kCVImageBufferYCbCrMatrix_ITU_R_601_4,
+				kCVImageBufferTransferFunction_ITU_R_709_2
+			};
+			table[i] = CFDictionaryCreate(NULL, keys, values, 3, &kCFTypeDictionaryKeyCallBacks,
+			    &kCFTypeDictionaryValueCallBacks);
+		}
+	});
+	int idx = (annibale_cam_color_space_is_wide(color_space) ? 2 : 0) |
+	    (annibale_cam_output_uses_bt709(pf, width, height) ? 1 : 0);
+	return table[idx];
+}
+
+static bool
+dict_u32(CFDictionaryRef d, CFStringRef key, uint32_t *out)
+{
+	CFTypeRef v = d != NULL ? CFDictionaryGetValue(d, key) : NULL;
+	int64_t n = 0;
+
+	if (v != NULL && CFGetTypeID(v) == CFNumberGetTypeID() &&
+	    CFNumberGetValue((CFNumberRef)v, kCFNumberSInt64Type, &n) && n > 0 && n <= UINT32_MAX) {
+		*out = (uint32_t)n;
+		return true;
+	}
+	return false;
+}
+
+static void
+output_config_geometry(CFDictionaryRef config, uint32_t *pf, uint32_t *width, uint32_t *height)
+{
+	*pf = PF_420F;
+	*width = 0;
+	*height = 0;
+	if (config == NULL) {
+		return;
+	}
+	bool has_pf = dict_u32(config, CFSTR("PixelFormat"), pf);
+	bool has_w = dict_u32(config, CFSTR("Width"), width);
+	bool has_h = dict_u32(config, CFSTR("Height"), height);
+	if (has_pf && has_w && has_h) {
+		return;
+	}
+	CFTypeRef pool = CFDictionaryGetValue(config, CFSTR("BufferPool"));
+	if (pool != NULL && CFGetTypeID(pool) == CVPixelBufferPoolGetTypeID()) {
+		CFDictionaryRef attrs = CVPixelBufferPoolGetPixelBufferAttributes((CVPixelBufferPoolRef)pool);
+		if (attrs != NULL) {
+			if (!has_pf) {
+				(void)dict_u32(attrs, kCVPixelBufferPixelFormatTypeKey, pf);
+			}
+			if (!has_w) {
+				(void)dict_u32(attrs, kCVPixelBufferWidthKey, width);
+			}
+			if (!has_h) {
+				(void)dict_u32(attrs, kCVPixelBufferHeightKey, height);
+			}
+		}
+	}
 }

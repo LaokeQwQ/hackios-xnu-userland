@@ -22,6 +22,7 @@
 #include <unistd.h>
 #include <IOKit/IOKitLib.h>
 #include "annibale_input.h"
+#include "input26_als_color.h"
 #include "input26_motion_fusion.h"
 
 static void say(const char *format, ...)
@@ -61,6 +62,7 @@ extern Boolean IOHIDVirtualServiceClientRemove(IOHIDServiceClientRef service);
 extern Boolean IOHIDVirtualServiceClientDispatchEvent(IOHIDServiceClientRef service, IOHIDEventRef event);
 /* 23G90 takes five doubles and 32-bit range/touch values. In the hand call,
  * touch and options occupy adjacent 32-bit stack slots; CF Boolean is one byte. */
+extern IOHIDEventRef IOHIDEventCreate(CFAllocatorRef allocator, uint32_t type, uint64_t timestamp, uint32_t options);
 extern IOHIDEventRef IOHIDEventCreateDigitizerEvent(CFAllocatorRef allocator, uint64_t time, uint32_t transducer, uint32_t index,
     uint32_t identity, uint32_t event_mask, uint32_t button_mask, double x, double y, double z, double tip_pressure,
     double twist, boolean_t range, boolean_t touch, uint32_t options);
@@ -94,12 +96,14 @@ extern void IOHIDEventSetFloatValue(IOHIDEventRef event, uint32_t field, double 
 #define HID_USAGE_CONSUMER_CONTROL      0x01
 #define HID_PAGE_APPLE_VENDOR           0xff00  /* kHIDPage_AppleVendor */
 #define HID_USAGE_APPLE_ALS             0x0004  /* kHIDUsage_AppleVendor_AmbientLightSensor */
+#define HID_USAGE_APPLE_THERMAL         0x0005  /* kHIDUsage_AppleVendor_TemperatureSensor (Tarc) */
 #define HID_USAGE_APPLE_PROXIMITY       0x0008  /* 23G90 backboardd proximity service usage */
 #define HID_USAGE_APPLE_ACCEL           0x0003
 #define HID_USAGE_APPLE_GYRO            0x0009
 #define HID_USAGE_APPLE_MAG             0x000a
 #define HID_EVENT_TYPE_ALS              12      /* kIOHIDEventTypeAmbientLightSensor */
 #define HID_EVENT_TYPE_PROXIMITY        14      /* kIOHIDEventTypeProximity */
+#define HID_EVENT_TYPE_TEMPERATURE      15      /* kIOHIDEventTypeTemperature */
 #define HID_EVENT_TYPE_ACCEL            13
 #define HID_EVENT_TYPE_GYRO             20
 #define HID_EVENT_TYPE_MAG              21
@@ -117,66 +121,16 @@ extern void IOHIDEventSetFloatValue(IOHIDEventRef event, uint32_t field, double 
 #define DIGITIZER_POSITION              0x4
 #define DIGITIZER_IDENTITY              0x20    /* a contact path started or ended */
 #define DIGITIZER_FROM_EDGE_TIP         0x800   /* not a change: this finger came in over an edge of the screen */
+#define DIGITIZER_TAP_TO_WAKE           0x20000 /* not a change: the tap that is to wake the display */
 #define FIELD_IS_BUILT_IN               0x4
 #define FIELD_DIGITIZER_DISPLAY_INTEGRATED 0xb0019
-#define FIELD_ALS_RAW_CH0               0xc0001
-#define FIELD_ALS_RAW_CH1               0xc0002
-#define FIELD_ALS_BRIGHTNESS_CHANGED    0xc0005
-#define FIELD_ALS_ILLUMINANCE           0xc000b
+#define FIELD_TEMPERATURE_LEVEL         0x000f0000u
 #define PROXIMITY_MASK_NEAR             0x440
 
 #define ANNIBALE_SENSORS_DEVICE          "/dev/annibale-sensors"
 #define ANNIBALE_SENSORS_SET_SPU_ID      _IOW('S', 10, uint64_t)
 #define ANNIBALE_SENSORS_WAIT            _IOWR('S', 12, uint32_t)
 #define ANNIBALE_SENSORS_PROX_MODE       _IOW('S', 13, uint32_t)
-
-/* Sample source flags of the kernel driver (bsd/sys/annibale_sensors.h). The ALS service may be
- * registered only while one of these bits is set: the compile-time placeholder carries none of
- * them, so without real hardware data the system never hears of an ambient light sensor and the
- * auto-brightness control loop gets no input. INJECTED covers ALS-carrying writes only; a
- * proximity-only injection does not open the gate. */
-#define SENSOR_SRC_HW_I2C         0x02
-#define SENSOR_SRC_ADSP_SSC       0x04
-#define SENSOR_SRC_INJECTED       0x08
-#define SENSOR_SRC_ALS_PUBLISH    (SENSOR_SRC_HW_I2C | SENSOR_SRC_ADSP_SSC | SENSOR_SRC_INJECTED)
-
-struct annibale_sensor_sample {
-	uint64_t timestamp;
-	uint32_t als_lux;
-	uint32_t clear_raw;
-	uint32_t ir_raw;
-	uint32_t prox_raw;
-	uint16_t prox_distance_mm;
-	uint8_t  prox_near;
-	uint8_t  source_flags;
-};
-
-struct annibale_environment_snapshot_v1 {
-	struct annibale_sensor_sample sample;
-	uint64_t als_received_at;
-	uint64_t prox_received_at;
-};
-#define ANNIBALE_SENSORS_GET_ENVIRONMENT_V1 _IOR('S', 6, struct annibale_environment_snapshot_v1)
-_Static_assert(sizeof(struct annibale_environment_snapshot_v1) == 48, "environment snapshot ABI");
-
-struct annibale_environment_edge_v1 {
-	uint64_t received_at;
-	uint32_t sequence;
-	uint32_t near;
-};
-
-struct annibale_environment_snapshot_v2 {
-	struct annibale_environment_snapshot_v1 front;
-	uint64_t generation;
-	uint64_t back_received_at;
-	uint32_t back_als_lux;
-	uint32_t back_raw;
-	uint32_t valid;
-	uint32_t edge_count;
-	struct annibale_environment_edge_v1 edges[4];
-};
-#define ANNIBALE_SENSORS_GET_ENVIRONMENT_V2 _IOR('S', 9, struct annibale_environment_snapshot_v2)
-_Static_assert(sizeof(struct annibale_environment_snapshot_v2) == 144, "environment v2 ABI");
 
 struct annibale_motion_snapshot_v1 {
 	uint64_t received_at;
@@ -199,8 +153,6 @@ struct annibale_spu_event {
 	uint8_t data[256];
 };
 #define ANNIBALE_SENSORS_SPU_EVENT _IOW('S', 11, struct annibale_spu_event)
-
-_Static_assert(sizeof(struct annibale_sensor_sample) == 32, "annibale sensor sample size");
 
 #define MAX_FINGERS     10
 
@@ -245,6 +197,7 @@ static _Atomic int64_t spu6_report_interval_us = -1;
 static uint64_t spu6_last_dispatch_us;
 static uint32_t spu6_dispatch_count;
 static uint64_t spu6_registry_id;
+static void input26_pedometer_set_report_interval(int64_t interval_us);
 static struct input26_motion_fusion spu6_fusion;
 static struct input26_spu_motion_report spu6_fusion_report;
 static uint64_t spu6_fusion_report_timestamp;
@@ -263,6 +216,8 @@ static uint64_t last_orientation_dispatch_us;
 static int last_orientation_sent;
 static IOHIDEventRef create_motion_event_from_sample(uint32_t type, const struct annibale_motion_snapshot_v2 *sample);
 static IOHIDEventRef create_orientation_event(int orientation, uint64_t ts);
+static IOHIDEventRef thermal_copy_event(IOHIDServiceClientRef service, uint32_t type);
+static bool thermal_set_report_interval(IOHIDServiceClientRef service, CFTypeRef value);
 extern IOHIDEventRef input26_mag_copy_event(uint32_t type);
 extern void input26_mag_start(IOHIDEventSystemClientRef client);
 extern bool input26_mag_poll(void);
@@ -389,20 +344,25 @@ tell_mode(struct input_mode *target, const char *device, unsigned long request, 
 }
 
 static pthread_mutex_t environment_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct annibale_environment_snapshot_v1 cached_environment;
+static struct annibale_environment_snapshot_v3 cached_environment;
 
 static IOHIDEventRef
-create_als_event(uint64_t ts, uint32_t lux, uint32_t clear_raw, uint32_t ir_raw)
+create_als_color_event(uint64_t ts, uint32_t lux, uint32_t clear_raw, uint32_t ir_raw, uint32_t cct_kelvin)
 {
 	IOHIDEventRef event = IOHIDEventCreateAmbientLightSensorEvent(NULL, ts ? ts : mach_absolute_time(), lux, 0);
 	if (!event) {
 		return NULL;
 	}
+	struct input26_cie_xyz xyz = input26_cct_lux_to_xyz(cct_kelvin, (double)lux);
 	IOHIDEventSetIntegerValue(event, FIELD_IS_BUILT_IN, 1);
 	IOHIDEventSetIntegerValue(event, FIELD_ALS_RAW_CH0, (CFIndex)clear_raw);
 	IOHIDEventSetIntegerValue(event, FIELD_ALS_RAW_CH1, (CFIndex)ir_raw);
 	IOHIDEventSetIntegerValue(event, FIELD_ALS_BRIGHTNESS_CHANGED, 0);
-	IOHIDEventSetFloatValue(event, FIELD_ALS_ILLUMINANCE, lux);
+	IOHIDEventSetIntegerValue(event, FIELD_ALS_COLOR_SPACE, HID_ALS_COLOR_SPACE_XYZ);
+	IOHIDEventSetFloatValue(event, FIELD_ALS_COLOR_COMP0, xyz.x);
+	IOHIDEventSetFloatValue(event, FIELD_ALS_COLOR_COMP1, xyz.y);
+	IOHIDEventSetFloatValue(event, FIELD_ALS_COLOR_COMP2, xyz.z);
+	IOHIDEventSetFloatValue(event, FIELD_ALS_ILLUMINANCE, (double)lux);
 	return event;
 }
 
@@ -429,7 +389,7 @@ dispatch_prox_event(IOHIDServiceClientRef service, uint64_t ts, bool near)
 	return sent;
 }
 static IOHIDEventRef
-service_copy_event(__unused void *target, void *refcon, __unused IOHIDServiceClientRef service,
+service_copy_event(__unused void *target, void *refcon, IOHIDServiceClientRef service,
     uint32_t type, __unused IOHIDEventRef matching, __unused uint32_t options)
 {
 	const struct service *srv = refcon;
@@ -456,28 +416,39 @@ service_copy_event(__unused void *target, void *refcon, __unused IOHIDServiceCli
 	if (type == HID_EVENT_TYPE_MAG) {
 		return input26_mag_copy_event(type);
 	}
-	pthread_mutex_lock(&environment_lock);
-	struct annibale_environment_snapshot_v1 env = cached_environment;
-	pthread_mutex_unlock(&environment_lock);
-	if (type == HID_EVENT_TYPE_ALS && env.als_received_at) {
-		return create_als_event(env.als_received_at, env.sample.als_lux,
-		    env.sample.clear_raw, env.sample.ir_raw);
+	if (type == HID_EVENT_TYPE_TEMPERATURE) {
+		return thermal_copy_event(service, type);
 	}
-	if (type == HID_EVENT_TYPE_PROXIMITY && env.prox_received_at) {
+	pthread_mutex_lock(&environment_lock);
+	struct annibale_environment_snapshot_v3 env3 = cached_environment;
+	pthread_mutex_unlock(&environment_lock);
+	const struct annibale_environment_snapshot_v1 *env = &env3.v2.front;
+	if (type == HID_EVENT_TYPE_ALS && env->als_received_at) {
+		uint32_t cct = input26_env3_active_cct(&env3);
+		uint64_t ts = (cct != 0 && env3.cct_received_at > env->als_received_at) ?
+		    env3.cct_received_at : env->als_received_at;
+		return create_als_color_event(ts, env->sample.als_lux,
+		    env->sample.clear_raw, env->sample.ir_raw, cct);
+	}
+	if (type == HID_EVENT_TYPE_PROXIMITY && env->prox_received_at) {
 		if (atomic_load(&prox_detection_mode) == 0) {
 			return NULL;
 		}
-		return create_prox_event(env.prox_received_at, env.sample.prox_near != 0);
+		return create_prox_event(env->prox_received_at, env->sample.prox_near != 0);
 	}
 	return NULL;
 }
 
 static Boolean
-service_set_property(__unused void *target, void *refcon, __unused IOHIDServiceClientRef service, CFStringRef key,
+service_set_property(__unused void *target, void *refcon, IOHIDServiceClientRef service, CFStringRef key,
     CFTypeRef value)
 {
     struct service *srv = (struct service *)refcon;
     if (!srv || !key || !value) {
+        return false;
+    }
+    if (srv->sensor_event_type == HID_EVENT_TYPE_TEMPERATURE &&
+        CFEqual(key, CFSTR("ReportInterval")) && !thermal_set_report_interval(service, value)) {
         return false;
     }
     service_store_property(srv, key, value);
@@ -514,6 +485,9 @@ service_set_property(__unused void *target, void *refcon, __unused IOHIDServiceC
                 if (srv->spu_usage == 5) {
                     atomic_store(&spu6_report_interval_us, (int64_t)asked);
                     say("input26: SPU motion 5 report interval us=%.0f\n", asked);
+                } else if (srv->spu_usage == 1) {
+                    input26_pedometer_set_report_interval((int64_t)asked);
+                    say("input26: SPU pedometer 1 report interval us=%.0f\n", asked);
                 }
             }
         }
@@ -766,6 +740,8 @@ make_service_ext(IOHIDEventSystemClientRef client, const char *product, int page
         made->sensor_event_type = HID_EVENT_TYPE_GYRO;
     } else if (page == HID_PAGE_APPLE_VENDOR && usage == HID_USAGE_APPLE_MAG) {
         made->sensor_event_type = HID_EVENT_TYPE_MAG;
+    } else if (page == HID_PAGE_APPLE_VENDOR && usage == HID_USAGE_APPLE_THERMAL) {
+        made->sensor_event_type = HID_EVENT_TYPE_TEMPERATURE;
     } else if (page == HID_PAGE_SENSOR && usage == HID_USAGE_DEVICE_ORIENTATION) {
         made->sensor_event_type = HID_EVENT_TYPE_ORIENTATION;
     }
@@ -789,6 +765,23 @@ make_service_ext(IOHIDEventSystemClientRef client, const char *product, int page
         }
         CFDictionarySetValue(properties, CFSTR("Placement"), top);
         CFRelease(top);
+    } else if (page == HID_PAGE_APPLE_VENDOR && usage == HID_USAGE_APPLE_ALS) {
+        /* 23G90 CoreBrightness treats ALSSensorType = 9 as a color ALS for True Tone. */
+        CFNumberRef sensor_type = number(HID_ALS_SENSOR_TYPE_COLOR);
+        CFNumberRef front = number(1);
+        if (!sensor_type || !front) {
+            if (sensor_type) CFRelease(sensor_type);
+            if (front) CFRelease(front);
+            CFRelease(properties);
+            dispatch_release(made->opened_sem);
+            free(made);
+            return NULL;
+        }
+        CFDictionarySetValue(properties, CFSTR("ALSSensorType"), sensor_type);
+        CFDictionarySetValue(properties, CFSTR("Placement"), front);
+        CFDictionarySetValue(properties, CFSTR("Orientation"), front);
+        CFRelease(sensor_type);
+        CFRelease(front);
     }
     service = IOHIDVirtualServiceClientCreateWithCallbacks(client, properties, &service_callbacks, NULL, made);
     if (service == NULL) {
@@ -902,123 +895,11 @@ dispatch_input_event(IOHIDServiceClientRef service, IOHIDEventRef event, struct 
     return result;
 }
 
-/* One frame of the touch screen: the hand, and under it every finger that is down or has just lifted. */
-static void
-send_touch(IOHIDServiceClientRef screen, const struct annibale_touch *t, uint64_t read_at)
-{
-	uint32_t type = t->type;
-	unsigned f = t->finger;
-
-	if (f >= MAX_FINGERS) {
-		return;
-	}
-	bool was_active = fingers[f].state >= ANN_FINGER_ACTIVE_INNER;
-	bool was_edge = fingers[f].state == ANN_FINGER_ACTIVE_EDGE;
-	if (!was_active) {
-		if (type == ANNIBALE_TOUCH_MOVE) {
-			type = ANNIBALE_TOUCH_DOWN;
-		} else if (type != ANNIBALE_TOUCH_DOWN) {
-			return;
-		}
-	}
-	uint32_t change = type == ANNIBALE_TOUCH_MOVE ? DIGITIZER_POSITION : DIGITIZER_RANGE | DIGITIZER_TOUCH;
-	IOHIDEventRef hand, finger;
-	bool any = false;
-    struct touch_timing timing, *sample = NULL;
-
-    if (touch_latency && latency_samples < 8192) {
-        latency_samples++;
-        sample = &timing;
-        touch_cpu_snapshot(&sample->cpu[0]);
-    }
-	fingers[f].x = t->x / 65535.0;
-	fingers[f].y = t->y / 65535.0;
-	if (type == ANNIBALE_TOUCH_UP) {
-		fingers[f].state = ANN_FINGER_IDLE;
-	} else if (type == ANNIBALE_TOUCH_DOWN) {
-		bool edge = fingers[f].x < EDGE_SIDE || fingers[f].x > 1 - EDGE_SIDE || fingers[f].y < EDGE_TOP ||
-		    fingers[f].y > 1 - EDGE_BOTTOM;
-		fingers[f].state = edge ? ANN_FINGER_ACTIVE_EDGE : ANN_FINGER_ACTIVE_INNER;
-		was_edge = edge;
-	}
-	for (unsigned i = 0; i < MAX_FINGERS; i++) {
-		any |= fingers[i].state >= ANN_FINGER_ACTIVE_INNER;
-	}
-
-	uint32_t hand_change = change;
-	if (type != ANNIBALE_TOUCH_MOVE) {
-		hand_change |= DIGITIZER_IDENTITY;
-	}
-	hand = IOHIDEventCreateDigitizerEvent(NULL, t->time, DIGITIZER_HAND, 0, 0, hand_change, 0, fingers[f].x,
-	    fingers[f].y, 0, 0, 0, any, any, 0);
-	if (!hand) _exit(1);
-	IOHIDEventSetIntegerValue(hand, FIELD_DIGITIZER_DISPLAY_INTEGRATED, 1);
-	IOHIDEventSetIntegerValue(hand, FIELD_IS_BUILT_IN, 1);
-	for (unsigned i = 0; i < MAX_FINGERS; i++) {
-		bool touching = fingers[i].state >= ANN_FINGER_ACTIVE_INNER;
-		bool edge = i == f ? was_edge : fingers[i].state == ANN_FINGER_ACTIVE_EDGE;
-		if (!touching && i != f) {
-			continue;
-		}
-		finger = IOHIDEventCreateDigitizerFingerEvent(NULL, t->time, i + 1, i + 2,
-		    (i == f ? change : 0) | (edge ? DIGITIZER_FROM_EDGE_TIP : 0), fingers[i].x, fingers[i].y, 0,
-		    touching ? 1.0 : 0.0, 0, touching, touching, 0);
-		if (!finger) _exit(1);
-		IOHIDEventSetIntegerValue(finger, FIELD_DIGITIZER_DISPLAY_INTEGRATED, 1);
-		IOHIDEventAppendEvent(hand, finger, 0);
-		CFRelease(finger);
-	}
-    Boolean dispatched = dispatch_input_event(screen, hand, sample);
-	CFRelease(hand);
-    if (sample) {
-        bool build_valid = sample->cpu[0].result == KERN_SUCCESS && sample->cpu[1].result == KERN_SUCCESS;
-        bool dispatch_valid = sample->cpu[1].result == KERN_SUCCESS && sample->cpu[2].result == KERN_SUCCESS;
-        uint64_t query0 = sample->cpu[0].end - sample->cpu[0].begin;
-        uint64_t query1 = sample->cpu[1].end - sample->cpu[1].begin;
-        uint64_t log_begin = mach_absolute_time();
-        /* Keep the tl:i format; sent is the dispatch return, before the last
-         * CPU query, event release and diagnostic output. */
-        say("tl: i %u posted %llu read %llu sent %llu\n", t->type, micros(t->time), micros(read_at),
-            micros(sample->dispatch_end));
-        say("tl: split n %u type %u ok %u build_us %llu dispatch_us %llu total_us %llu pre_us %llu "
-            "cpu_build_us %lld/%lld cpu_dispatch_us %lld/%lld query_us %llu/%llu/%llu "
-            "kr %d/%d/%d log_prev_us %llu\n",
-            latency_samples, t->type, dispatched, micros(sample->dispatch_begin - read_at - query0 - query1),
-            micros(sample->dispatch_end - sample->dispatch_begin), micros(sample->dispatch_end - read_at),
-            micros(sample->cpu[0].begin - read_at),
-            build_valid ? sample->cpu[1].user_us - sample->cpu[0].user_us : -1,
-            build_valid ? sample->cpu[1].system_us - sample->cpu[0].system_us : -1,
-            dispatch_valid ? sample->cpu[2].user_us - sample->cpu[1].user_us : -1,
-            dispatch_valid ? sample->cpu[2].system_us - sample->cpu[1].system_us : -1,
-            micros(query0), micros(query1),
-            micros(sample->cpu[2].end - sample->cpu[2].begin),
-            sample->cpu[0].result, sample->cpu[1].result, sample->cpu[2].result,
-            micros(latency_log_previous));
-        latency_log_previous = mach_absolute_time() - log_begin;
-    }
-    if (!dispatched) _exit(1);
-}
-
-static void
-send_button(IOHIDServiceClientRef buttons, const struct annibale_touch *t)
-{
-	uint32_t usage = t->finger == ANNIBALE_BUTTON_LOCK ? HID_USAGE_POWER : t->finger == ANNIBALE_BUTTON_HOME ? HID_USAGE_MENU :
-	    t->finger == ANNIBALE_BUTTON_VOLUME_UP ? HID_USAGE_VOLUME_UP : t->finger == ANNIBALE_BUTTON_VOLUME_DOWN ?
-	    HID_USAGE_VOLUME_DOWN : 0;
-	IOHIDEventRef event;
-
-	if (usage == 0) {
-		return;
-	}
-	event = IOHIDEventCreateKeyboardEvent(NULL, t->time, HID_PAGE_CONSUMER, usage, t->type == ANNIBALE_BUTTON_DOWN, 0);
-	if (!event) _exit(1);
-	IOHIDEventSetIntegerValue(event, FIELD_IS_BUILT_IN, 1);
-	dispatch_input_event(buttons, event, NULL);
-	CFRelease(event);
-}
-
+#include "input26_touch.inc"
+#include "input26_environment.inc"
+#include "input26_thermal.inc"
+#include "input26_pedometer.inc"
 #include "input26_pollers.inc"
-
 #include "input26_sensor_reader.inc"
 
 static int
@@ -1026,8 +907,6 @@ input_run(void)
 {
 	IOHIDEventSystemClientRef client = NULL;
 	IOHIDServiceClientRef screen = NULL, buttons = NULL, prox_service = NULL;
-	struct annibale_touch t;
-	unsigned count = 0;
 	int device;
 	bool mag_enabled = false;
 
@@ -1089,6 +968,7 @@ input_run(void)
     }
     start_motion_services(client, prox_service);
     if (mag_enabled) input26_mag_start(client);
+    start_thermal_service(client);
     start_sensor_reader(client, prox_service, mag_enabled);
     screen = make_service(client, "Annibale touch screen", HID_PAGE_DIGITIZER, HID_USAGE_TOUCH_SCREEN, true);
     if (!screen) {
@@ -1112,53 +992,7 @@ input_run(void)
         say("input26: %s: %s\n", ANNIBALE_TOUCH_DEVICE, strerror(errno));
         return 1;
     }
-    for (;;) {
-        ssize_t bytes = read(device, &t, sizeof(t));
-        if (bytes < 0 && errno == EINTR) continue;
-        if (bytes != (ssize_t)sizeof(t)) {
-            if (bytes < 0) say("input26: read: %s\n", strerror(errno));
-            else say("input26: short read %zd, expected %zu\n", bytes, sizeof(t));
-            close(device);
-            return 1;
-        }
-		uint64_t read_at = mach_absolute_time();
-
-		if (count++ < 4) {
-			say("annibale: input: sample type %u finger %u at %u %u\n", t.type, t.finger, t.x, t.y);
-		}
-		if (t.type > ANNIBALE_TOUCH_UP) {
-			send_button(buttons, &t);
-			continue;
-		}
-		if (t.finger >= MAX_FINGERS) {
-			continue;
-		}
-		int mode_low = touch_mode & 0xff;
-		if (mode_low == ANNIBALE_TOUCH_MODE_TAP || mode_low == ANNIBALE_TOUCH_MODE_NONE) {
-			for (unsigned i = 0; i < MAX_FINGERS; i++) {
-				if (fingers[i].state >= ANN_FINGER_ACTIVE_INNER) {
-					fingers[i].state = ANN_FINGER_IDLE;
-				}
-			}
-			if (mode_low == ANNIBALE_TOUCH_MODE_TAP && t.type == ANNIBALE_TOUCH_DOWN) {
-				struct annibale_touch press = {
-					.time = t.time, .type = ANNIBALE_BUTTON_DOWN, .finger = ANNIBALE_BUTTON_LOCK
-				};
-				send_button(buttons, &press);
-				press.type = ANNIBALE_BUTTON_UP;
-				send_button(buttons, &press);
-				fingers[t.finger].state = ANN_FINGER_WAKE_SWALLOWED;
-			} else if (t.type == ANNIBALE_TOUCH_UP) {
-				fingers[t.finger].state = ANN_FINGER_IDLE;
-			}
-		} else if (fingers[t.finger].state == ANN_FINGER_WAKE_SWALLOWED && t.type != ANNIBALE_TOUCH_DOWN) {
-			if (t.type == ANNIBALE_TOUCH_UP) {
-				fingers[t.finger].state = ANN_FINGER_IDLE;
-			}
-		} else {
-			send_touch(screen, &t, read_at);
-		}
-	}
+    return input_loop(screen, buttons, device);
 }
 
 _Static_assert(sizeof(struct virtual_service_callbacks) == 0x38, "23G90 callbacks v2 size");

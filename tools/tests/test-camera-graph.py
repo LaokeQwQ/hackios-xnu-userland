@@ -35,14 +35,34 @@ def main():
         tmp = Path(directory)
         # The colour fixture is single-threaded. Keep the actual dictionary and
         # its keys/values, substituting only the dispatch_once block syntax.
-        colour = section(camera, "static CFDictionaryRef\ncolour_attachments(", "#define MAX_ZOOM")
+        formats = (SERVICES / "camera_formats_ios26.inc").read_text(encoding="utf-8")
+        colour = formats[:formats.index("static bool\ndict_u32(")]
         colour = colour.replace("dispatch_once(&once, ^{", "if (!once++) {").replace("\t});", "\t}")
         (tmp / "sdr_colour.inc").write_text(colour, encoding="utf-8")
         run("camera-colour", tmp)
+        run("camera-properties", tmp)
+        (tmp / "camera-formats.inc").write_text(
+            section(formats, "#define PF_420F", "struct ios26_stream_format_spec"), encoding="utf-8"
+        )
+        run("camera-buffers", tmp)
+
+        # The driver API is mocked, including the ioctl IDs on non-Darwin hosts.
+        system = tmp / "sys"
+        system.mkdir()
+        (system / "ioctl.h").write_text("", encoding="utf-8")
+        (system / "ioccom.h").write_text(
+            "#define _IOR(group, nr, type) (nr)\n#define _IOWR(group, nr, type) (nr)\n",
+            encoding="utf-8",
+        )
+        state = section(camera, "enum camera_stream_state {", "};\n") + "};\n"
+        (tmp / "camera-state.inc").write_text(state, encoding="utf-8")
+        run("camera-native", tmp)
 
         types = (
             section(camera, "#define HELD", "#define PICTURE_OUTPUTS")
-            + section(camera, "static const struct camera {", "static struct stream *\nstream_of")
+            + section(camera, "static const struct camera {", "enum camera_stream_state {")
+            + state
+            + section(camera, "#define AF_POSITIONS", "static struct stream *\nstream_of")
             + section(worker, "enum { AF_WATCH", "static void\naf_go(")
             + section(worker, "struct flash_meter {", "static bool\nflash_wait_for_exposure")
             + section(stream, "struct shot_env {", "static CVPixelBufferRef\npicture_buffer")

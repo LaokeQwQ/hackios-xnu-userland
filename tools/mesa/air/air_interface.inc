@@ -229,11 +229,71 @@ make_io_var(struct air_ctx *c, nir_variable_mode mode, const struct air_type *t,
  * compiled (air_metal_render_create.inc), which is the pipeline-time link docs/air.md 7.5
  * scopes out.
  */
-static unsigned
-varying_slot(const char *name, unsigned *next_varying)
+#define AIR_MAX_VARYING_SLOTS 32u
+
+struct air_varying_pack_slot {
+   uint8_t used_comps;
+   uint8_t interp_key;
+   unsigned driver_location;
+};
+
+struct air_varying_packer {
+   bool pack;
+   unsigned num_slots;
+   struct air_varying_pack_slot slots[AIR_MAX_VARYING_SLOTS];
+};
+
+static uint8_t
+varying_interp_key(struct air_ctx *c, const struct air_md *node, const struct air_type *t)
 {
-   (void)name;
-   return VARYING_SLOT_VAR0 + (*next_varying)++;
+   uint8_t key = 0;
+   if (md_key(node, "air.flat") >= 0)
+      key |= 1u << 0;
+   if (md_key(node, "air.no_perspective") >= 0)
+      key |= 1u << 1;
+   if (md_key(node, "air.centroid") >= 0)
+      key |= 1u << 2;
+   if (md_key(node, "air.sample") >= 0)
+      key |= 1u << 3;
+   if (!air_type_is_float(air_type_scalar(t)))
+      key |= 1u << 4;
+   if (air_nir_bit_size(c, t) == 16)
+      key |= 1u << 5;
+   return key;
+}
+
+static bool
+alloc_varying_slot(struct air_ctx *c, struct air_varying_packer *packer,
+                   unsigned comps, uint8_t interp_key, unsigned *num_io,
+                   unsigned *out_slot, unsigned *out_comp, unsigned *out_driver_loc)
+{
+   if (comps < 1 || comps > 4)
+      return air_error(c, "interface: varying with %u components", comps);
+   if (packer->pack) {
+      for (unsigned s = 0; s < packer->num_slots; s++) {
+         struct air_varying_pack_slot *ps = &packer->slots[s];
+         if (ps->interp_key == interp_key && ps->used_comps + comps <= 4) {
+            *out_slot = VARYING_SLOT_VAR0 + s;
+            *out_comp = ps->used_comps;
+            ps->used_comps += (uint8_t)comps;
+            *out_driver_loc = ps->driver_location;
+            return true;
+         }
+      }
+   }
+   if (packer->num_slots >= AIR_MAX_VARYING_SLOTS)
+      return air_error(c, "interface: shader exceeds %u varying vec4 slots",
+                       AIR_MAX_VARYING_SLOTS);
+   unsigned s = packer->num_slots++;
+   packer->slots[s] = (struct air_varying_pack_slot) {
+      .used_comps = (uint8_t)comps,
+      .interp_key = interp_key,
+      .driver_location = (*num_io)++,
+   };
+   *out_slot = VARYING_SLOT_VAR0 + s;
+   *out_comp = 0;
+   *out_driver_loc = packer->slots[s].driver_location;
+   return true;
 }
 
 /* The two sides spell one semantic two ways: the vertex output's air.vertex_output
@@ -260,14 +320,17 @@ varying_semantic_name(void *mem_ctx, const char *name)
  * the runtime links the two sides by name (docs/air.md section 7.5)
  */
 static void
-add_varying(struct air_ctx *c, const char *name, unsigned slot, unsigned comps,
-            const struct air_md *node)
+add_varying(struct air_ctx *c, const char *name, unsigned slot, unsigned component,
+            unsigned comps, const struct air_md *node)
 {
    struct air_shader_info *info = c->info;
    info->varyings = reralloc(c->mem_ctx, info->varyings, struct air_varying,
                              info->num_varyings + 1);
    info->varyings[info->num_varyings++] = (struct air_varying) {
-      .name = varying_semantic_name(c->mem_ctx, name), .slot = slot, .components = comps,
+      .name = varying_semantic_name(c->mem_ctx, name),
+      .slot = slot,
+      .component = component,
+      .components = comps,
       .flat = md_key(node, "air.flat") >= 0,
       .centroid = md_key(node, "air.centroid") >= 0,
       .sample = md_key(node, "air.sample") >= 0,
@@ -502,7 +565,8 @@ translate_vertex_attribute(struct air_ctx *c, const struct air_md *node, unsigne
 #include "air_argbuf.inc"
 
 static bool
-translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_varying)
+translate_input(struct air_ctx *c, const struct air_md *node,
+                struct air_varying_packer *in_packer)
 {
    uint64_t param;
    if (!md_int(node, 0, &param))
@@ -815,6 +879,19 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
        */
       if (c->nir->info.stage == MESA_SHADER_VERTEX)
          return translate_vertex_attribute(c, node, param, t);
+      if (c->nir->info.stage != MESA_SHADER_FRAGMENT) {
+         if (md_key(node, "air.arg_unused") >= 0) {
+            c->params[param] = air_val_ssa(c, nir_undef(&c->b,
+                                                        MAX2(air_nir_components(t), 1),
+                                                        MAX2(air_nir_bit_size(c, t), 1)));
+            return true;
+         }
+         const char *key = md_key(node, "air.stage_in") >= 0 ? "air.stage_in" :
+                           md_key(node, "air.vertex_input") >= 0 ? "air.vertex_input" :
+                           "air.fragment_input";
+         return air_error(c, "interface: %s in a %s shader", key,
+                          _mesa_shader_stage_to_string(c->nir->info.stage));
+      }
       /* The varying's name is the string the key carries -- the user(...) semantic the
        * vertex stage's air.vertex_output spells the same way, which is what the
        * pipeline-time link matches. air.arg_name is the argument's own spelling and can
@@ -829,9 +906,14 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
          name = md_str(node, fk + 1);
       if (!name)
          name = md_key_str(node, "air.arg_name");
-      unsigned slot = varying_slot(name, next_varying);
+      unsigned comps = air_nir_components(t);
+      unsigned slot = 0, comp = 0, driver_loc = 0;
+      if (!alloc_varying_slot(c, in_packer, comps, varying_interp_key(c, node, t),
+                              &c->nir->num_inputs, &slot, &comp, &driver_loc))
+         return false;
       nir_variable *var = make_io_var(c, nir_var_shader_in, t, slot, name);
-      var->data.driver_location = c->nir->num_inputs++;
+      var->data.location_frac = comp;
+      var->data.driver_location = driver_loc;
       if (md_key(node, "air.flat") >= 0)
          var->data.interpolation = INTERP_MODE_FLAT;
       else if (md_key(node, "air.no_perspective") >= 0)
@@ -840,8 +922,7 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
          var->data.interpolation = INTERP_MODE_SMOOTH;
       var->data.centroid = md_key(node, "air.centroid") >= 0;
       var->data.sample = md_key(node, "air.sample") >= 0;
-      if (c->nir->info.stage == MESA_SHADER_FRAGMENT)
-         add_varying(c, name, slot, air_nir_components(t), node);
+      add_varying(c, name, slot, comp, comps, node);
       c->params[param] = air_val_ssa(c, nir_load_var(&c->b, var));
       return true;
    }
@@ -867,9 +948,10 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
 
 static bool
 translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
-                 const struct air_type *t, unsigned *next_varying)
+                 const struct air_type *t, struct air_varying_packer *out_packer)
 {
-   unsigned location = ~0u, index = 0;
+   unsigned location = ~0u, index = 0, comp = 0, driver_loc = ~0u;
+   bool is_vertex_varying = false;
    const char *name = md_key_str(node, "air.arg_name");
 
    int rt = md_key(node, "air.render_target");
@@ -902,10 +984,7 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
    } else if (md_key(node, "air.viewport_array_index") >= 0) {
       location = VARYING_SLOT_VIEWPORT;
    } else if (md_key(node, "air.vertex_output") >= 0) {
-      const char *varying_name = md_str(node, md_key(node, "air.vertex_output") + 1);
-      location = varying_slot(varying_name, next_varying);
-      add_varying(c, varying_name, location,
-                  air_nir_components(t), node);
+      is_vertex_varying = true;
    } else {
       for (unsigned i = 0; i < node->num_ops; i++) {
          const char *s = md_str(node, i);
@@ -953,9 +1032,21 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
                        name ? name : "unnamed", tn ? tn : "an aggregate", t->num_members);
    }
 
+   if (is_vertex_varying) {
+      const char *varying_name = md_str(node, md_key(node, "air.vertex_output") + 1);
+      unsigned comps = air_nir_components(t);
+      if (!alloc_varying_slot(c, out_packer, comps, varying_interp_key(c, node, t),
+                              &c->nir->num_outputs, &location, &comp, &driver_loc))
+         return false;
+      add_varying(c, varying_name, location, comp, comps, node);
+   } else {
+      driver_loc = c->nir->num_outputs++;
+   }
+
    nir_variable *var = make_io_var(c, nir_var_shader_out, t, location, name);
    var->data.index = index;
-   var->data.driver_location = c->nir->num_outputs++;
+   var->data.location_frac = comp;
+   var->data.driver_location = driver_loc;
    c->outputs[field].location = location;
    c->outputs[field].index = index;
    c->outputs[field].var = var;

@@ -18,8 +18,10 @@ frames only, and the capture graph or photo coordinator fails when the resources
   StudioLightingSupported, StudioAndContourPreviewRenderingSupported, StagePreviewRenderingSupported:
   Front Ultra Wide claims ANE monocular depth and Portrait Lighting without E5 segmentation networks,
   making BWVideoDepthConfiguration return nil and BWGraph raise on a nil BWVideoDepthNode.
-- ZeroShutterLagSupported, IrisSupported, IrisVideoStabilizationSupported: ZSL time-machine waits on
-  ISP motion metadata and Live Photo preroll waits on BWIrisStagingNode before firing the still shutter.
+- ZeroShutterLagSupported, IrisVideoStabilizationSupported, livePhotoVitalityScoringSupported:
+  ZSL time-machine waits on ISP motion metadata, Iris VIS requires Apple's ISP motion pipeline,
+  and vitality scoring adds motionAnalysisInferenceNode (MediaAnalysis VCPCaptureAnalysisSession).
+  IrisSupported stays enabled in V57 and is gated at runtime in cameracaptured on AppleJPEGDriver.
 - smartCameraSupported, LensSmudgeDetectionSupported, geometricDistortionCorrection,
   geometricDistortionCorrectionForSmartCropEnabled, IntelligentDistortionCorrectionSupported:
   SmartCamera, SmudgeNet, and PhotonicEngine IDC (0->15) load H18-only E5 bundles
@@ -29,6 +31,16 @@ frames only, and the capture graph or photo coordinator fails when the resources
   studio array and Apple ANE/E5RT for SoundAnalysis AudioRemix; K90 has a single main mic and
   no Apple ANE, so SoundAnalysis errors out and triggers AudioRemixSubscriber's re-entrant
   dispatch_sync trap in cameracaptured when switching to Video mode.
+- Variants, 7MP-10Bit: V57 device format Variants entries advertise only 10-bit HDR video
+  formats ('x420', 'x422'), which make Camera enter 10-bit HDR Video mode by default and render
+  preview surfaces into 2-plane 'p420' (MTLPixelFormat 546) that backboardd's Metal layer
+  rejects; K90's ISP outputs 8-bit SDR only.
+- HEVCPreferred: AVCaptureDeviceCommonSettings.HEVCPreferred defaults Camera video recording to
+  HEVC ('hvc1') on CPU software VCPHEVC, which cannot sustain real-time 1080p capture; setting
+  it to False keeps Camera on H.264 ('avc1') so SM8750 Iris hardware encoding handles recording.
+- UsesQuantizationScalingMatrix_H264_Steep_16_48: AVH264Settings requests Apple AVE2's custom
+  steep quantization scaling matrix preset and scales bitrate tables for it; SM8750 Iris H.264
+  uses standard quantization matrices.
 """
 
 import argparse
@@ -50,11 +62,14 @@ ISP_FEATURES = (
     "BackgroundBlurSupported", "BackgroundReplacementSupported", "ReactionEffectsSupported",
     "StudioLightingSupported",
     "StudioAndContourPreviewRenderingSupported", "StagePreviewRenderingSupported",
-    "ZeroShutterLagSupported", "IrisSupported", "IrisVideoStabilizationSupported",
+    "ZeroShutterLagSupported", "IrisVideoStabilizationSupported",
+    "livePhotoVitalityScoringSupported",
     "smartCameraSupported", "LensSmudgeDetectionSupported",
     "geometricDistortionCorrection", "geometricDistortionCorrectionForSmartCropEnabled",
     "IntelligentDistortionCorrectionSupported",
     "cinematicAudioCaptureSupported",
+    "HEVCPreferred",
+    "UsesQuantizationScalingMatrix_H264_Steep_16_48",
 )
 OMITTED_KEYS = (
     "stillImageDepthDataType", "SupportedDepthDataFormats",
@@ -66,6 +81,7 @@ OMITTED_KEYS = (
     "SmartStyleRenderingVersion", "SemanticRenderingVersion",
     "SemanticDevelopmentVersion", "SubjectRelightingPreviewVersion",
     "SupportedSemanticSegmentationMatteURNs",
+    "Variants", "7MP-10Bit",
 )
 
 

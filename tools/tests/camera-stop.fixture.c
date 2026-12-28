@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "camera_pool_policy.h"
 
 typedef struct stream *CMBaseObjectRef;
 typedef int OSStatus, kern_return_t;
@@ -27,7 +28,7 @@ struct annibale_camera_frame {
 };
 struct annibale_camera_capture { uint32_t state, flags, error; };
 struct annibale_camera_command { uint32_t x; };
-struct isp { float wb[3], bias, zoom; bool turned; unsigned ae_wait, asked_lines, asked_gain, asked_frame_lines; };
+struct isp { float wb[3], bias, zoom; bool turned; unsigned ae_wait, asked_lines, asked_gain, asked_frame_lines, mains_hz; };
 struct isp_stats { float bright, key, mean[3]; };
 struct focus_cmdid_echo { int x; };
 struct still_job { int x; };
@@ -35,8 +36,8 @@ struct pdaf_cal { int x; };
 #include "types.inc"
 
 enum scenario {
-    STOP_OPEN, STOP_ALLOC, STOP_READ, STOP_ISP, STOP_AE, STOP_METADATA,
-    OPEN_ERROR, CAPTURE_ERROR, RETRY, POOLS_DELAYED, NO_OUTPUT, FLASH, NORMAL
+    STOP_OPEN, STOP_ACQUIRED, STOP_ALLOC, STOP_READ, STOP_ISP, STOP_AE, STOP_METADATA,
+    OPEN_ERROR, CAPTURE_ERROR, RETRY, POOLS_DELAYED, NO_OUTPUT, LOCK_FAILED, FLASH, RESTART, NORMAL
 };
 static struct stream *live;
 static enum scenario mode;
@@ -57,10 +58,16 @@ static void stop_during_call(void) {
     while (live->state == CAM_STREAM_ACTIVE) sched_yield();
 }
 
-static int camera_native_open(unsigned sensor, struct annibale_camera_profile *p) {
+static int camera_native_open(unsigned sensor, struct annibale_camera_profile *p, const _Atomic int *state) {
+    assert(state == &live->state && *state == CAM_STREAM_ACTIVE);
     opened++;
+    if (mode == RESTART && opened == 2) {
+        assert(!live->metadata && !metadata_refs && !pictures);
+        assert(!live->stills_wanted && !live->recording_in_progress && !live->still_flash_wanted);
+        assert(live->frames == 0 && closed == 1);
+    }
     *p = (struct annibale_camera_profile){sensor, sensor == 1 ? 24u : 4u, 1, 32, 16, 30000};
-    if (mode == STOP_OPEN) stop_during_call();
+    if (mode == STOP_OPEN || mode == STOP_ACQUIRED) stop_during_call();
     if (mode == STOP_OPEN || mode == OPEN_ERROR) {
         errno = EBUSY;
         return -1;
@@ -86,7 +93,7 @@ static int camera_native_frame(int fd, const struct annibale_camera_profile *p, 
         c->state = 2;
         return -1;
     }
-    if (mode == CAPTURE_ERROR || captures > 5) return -1;
+    if (mode == CAPTURE_ERROR || captures % 6 == 0) return -1;
     *(struct annibale_camera_frame *)buf = (struct annibale_camera_frame){
         .sensor = p->sensor, .header_bytes = sizeof(struct annibale_camera_frame),
         .width = 2560, .height = 1920, .sequence = captures, .time = mach_absolute_time()
@@ -119,7 +126,7 @@ static void drop(void *p) {
 }
 
 static int mock_close(int fd) {
-    assert(fd == 41 && drains == (mode == STOP_ALLOC ? 0u : 2u));
+    assert(fd == 41 && drains == ((mode == STOP_ALLOC || mode == STOP_ACQUIRED) ? 0u : 2u * (closed + 1)));
     closed++;
     return 0;
 }
@@ -137,11 +144,13 @@ static ssize_t mock_write(int fd, const void *buf, size_t n) {
 }
 
 static void drain(void *q) {
-    assert((drains == 0 && q == &q1) || (drains == 1 && q == &q2));
+    assert(q == (drains % 2 ? &q2 : &q1));
     drains++;
 }
 
-static CVPixelBufferRef picture_buffer(struct output *o, uint32_t *pf, uint32_t *w, uint32_t *h) {
+static CVPixelBufferRef picture_buffer(struct stream *s, struct output *o, bool still,
+                                       uint32_t *pf, uint32_t *w, uint32_t *h) {
+    assert(s == live && !still);
     bool secondary = !strcmp(o->name, "SecondaryScaler");
     if (mode == NO_OUTPUT || (mode == POOLS_DELAYED && captures <= (secondary ? 2u : 1u))) return NULL;
     *pf = 0x78343230;
@@ -149,6 +158,12 @@ static CVPixelBufferRef picture_buffer(struct output *o, uint32_t *pf, uint32_t 
     *h = secondary ? 480 : 1080;
     pictures++;
     return &picture;
+}
+
+static CVPixelBufferRef CVPixelBufferRetain(void *p) {
+    assert(p == &picture && pictures);
+    pictures++;
+    return p;
 }
 
 static void CVPixelBufferRelease(void *p) {
@@ -161,6 +176,17 @@ static void callback(CVPixelBufferRef p, CMTime pts) {
     callbacks++;
 }
 
+/* Mock only the Mach scheduling and CoreVideo boundaries. The worker and
+ * deliver() still run on a real pthread for all the Stop interleavings. */
+struct camera_preview_pool { bool initialized; };
+static _Thread_local struct camera_preview_pool *camera_preview_active_pool;
+static void camera_preview_pool_destroy(struct camera_preview_pool *p) {
+    assert(!camera_preview_active_pool && p->initialized);
+    p->initialized = false;
+}
+#define camera_preview_pool_init(p,...) ((p)->initialized = true)
+#define copy_rendered_picture(...) false
+#define mains_hz() 50u
 #define CFRelease drop
 #define CFRetain retain
 #define malloc frame_alloc
@@ -204,7 +230,7 @@ static void callback(CVPixelBufferRef p, CMTime pts) {
 #define flash_wait_for_exposure(m,i,f) ((void)(m),false)
 #define still_prepare(...) ((struct still_job *)NULL)
 #define still_dispatch(s,j,b) ((void)(j))
-#define render_picture(out,pb,pf,w,h,i,f,r,b) ((void)(i),(void)(r),(void)(b))
+#define render_picture(out,pb,pf,w,h,i,f,r,b) ((void)(i),(void)(r),(void)(b),mode != LOCK_FAILED || captures != 1)
 #define CVBufferSetAttachments(...) ((void)0)
 #define still_exif_orientation(s) 0
 #define attach_metadata(s,out,pb,m,i,e) ((void)(m),(void)(e))
@@ -251,6 +277,18 @@ static void one(enum scenario sample, bool trace, unsigned sensor) {
         assert(measured == (mode >= STOP_ISP));
         assert(exposures == (mode >= STOP_AE));
         assert(focused == (mode == STOP_METADATA));
+    } else if (mode == RESTART) {
+        for (unsigned session = 1; session <= 2; session++) {
+            assert(stream_start(&s) == 0);
+            while (s.state == CAM_STREAM_ACTIVE) sched_yield();
+            assert(s.state == CAM_STREAM_FAULTED && s.worker_started && s.metadata && pictures);
+            assert(callbacks == session * 10 && closed == session && captures == session * 6);
+            /* Simulate a request still pending when the graph is restarted. */
+            s.recording_in_progress = true;
+            s.still_flash_wanted = true;
+            s.stills_wanted = 1;
+        }
+        assert(stream_stop(&s) == 0 && !s.worker_started);
     } else {
         s.state = CAM_STREAM_ACTIVE;
         assert(worker(&s) == NULL && s.state == CAM_STREAM_FAULTED);
@@ -260,13 +298,17 @@ static void one(enum scenario sample, bool trace, unsigned sensor) {
         } else {
             assert(captures == 6 && measured == (mode == RETRY ? 3u : 5u));
             assert(measured == focused && measured == exposures && publications == measured);
-            assert(callbacks == (mode == NO_OUTPUT ? 0u : mode == POOLS_DELAYED ? 7u : mode == RETRY ? 6u : 10u));
+            if (mode == LOCK_FAILED) {
+                assert(s.out[0].refused == 1 && s.out[1].refused == 1);
+                assert(s.out[0].delivered == 4 && s.out[1].delivered == 4);
+            }
+            assert(callbacks == (mode == NO_OUTPUT ? 0u : mode == POOLS_DELAYED ? 7u : mode == LOCK_FAILED ? 8u : mode == RETRY ? 6u : 10u));
         }
         assert(torch_on == (mode == FLASH) && torch_off == torch_on);
     }
-    assert(!s.metadata && !metadata_refs && !pictures && opened == 1);
-    assert(closed == (mode != STOP_OPEN && mode != OPEN_ERROR));
-    assert(drains == (mode == STOP_ALLOC ? 0u : 2u * closed));
+    assert(!s.metadata && !metadata_refs && !pictures && opened == (mode == RESTART ? 2u : 1u));
+    assert(closed == ((mode == STOP_OPEN || mode == OPEN_ERROR) ? 0u : opened));
+    assert(drains == ((mode == STOP_ALLOC || mode == STOP_ACQUIRED) ? 0u : 2u * closed));
     pthread_mutex_destroy(&s.lock);
     pthread_mutex_destroy(&s.metadata_lock);
 }

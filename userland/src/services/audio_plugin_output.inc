@@ -85,8 +85,8 @@ output_route_to_kernel(uint32_t route)
 	return !speaker_unconfigured;
 }
 
-/* Only during initialization or at the first StartIO after both outputs
- * stopped. Never close a live descriptor on a real-time callback. */
+/* Control thread only: prepare the first output or retry an absent sink.
+ * Never close a live descriptor on a real-time callback. */
 static void
 speaker_prepare(uint32_t route)
 {

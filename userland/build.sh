@@ -61,6 +61,21 @@ IOS=${IOS:-../ios26}
 CACHE=$IOS/23G90__iPhone18,3
 DSC=dyld_shared_cache_arm64e
 V=26
+
+stage_sapd() {
+	local dest_dir=$1
+	mkdir -p obj/sapd "$dest_dir"
+	local stamp=obj/sapd/inputs.sha256
+	local current
+	current=$(shasum -a 256 src/sapd/main.go src/sapd/build.sh src/sapd/sapd.entitlements)
+	if [ ! -f obj/sapd/sapd ] || [ "$(cat "$stamp" 2>/dev/null)" != "$current" ]; then
+		sh src/sapd/build.sh --no-assets obj/sapd
+		printf '%s\n' "$current" > "$stamp"
+	fi
+	cp obj/sapd/sapd "$dest_dir/sapd"
+	chmod 0755 "$dest_dir/sapd"
+}
+
 if [ -n "$FLASHBOOT_ONLY" ]; then
 	[ -n "$FLASHBOOT" ] || { echo "build.sh: FLASHBOOT_ONLY=1 requires FLASHBOOT=1" >&2; exit 1; }
 	[ "$CRYPTEXES" = flash ] || { echo "build.sh: FLASHBOOT_ONLY=1 requires CRYPTEXES=flash" >&2; exit 1; }
@@ -68,9 +83,10 @@ if [ -n "$FLASHBOOT_ONLY" ]; then
 	trap 'rm -rf "$boot_tree"' EXIT
 	$CC -Ilibmini -c libmini/mini.c -o "$boot_tree/mini.o"
 	$CC -c libmini/start.S -o "$boot_tree/start.o"
-	mkdir -p "$boot_tree/root"/{sbin,annibale,dev,flash,Cryptexes/OS,Cryptexes/App}
+	mkdir -p "$boot_tree/root"/{sbin,bin,annibale,dev,flash,Cryptexes/OS,Cryptexes/App}
 	$CC -Ilibmini $LD -o "$boot_tree/root/sbin/launchd" src/boot/stage0.c "$boot_tree/mini.o" "$boot_tree/start.o"
 	sign_adhoc "$boot_tree/root/sbin/launchd"
+	[ "${SAPD-1}" = 0 ] || stage_sapd "$boot_tree/root/bin"
 	python3 mkbbfw.py $IOS/rootfs "$boot_tree/root"   # the baseband firmware directory ABM looks for under /private/preboot
 	python3 ../tools/apfs/mkapfs.py -z -o flashboot.apfs "Boot=$boot_tree/root"
 	[ -z "$CHECK" ] || ../tools/apfs/check-image.sh flashboot.apfs "Boot=$boot_tree/root"
@@ -107,9 +123,13 @@ case "$BB_LAND_MASK" in
 *) echo "build.sh: BB_LAND_MASK must be 0 (none), 1 (pkt only), 2 (PDP only) or 3 (both)" >&2; exit 1 ;;
 esac
 
+# Local files from legacy image tests must never change an ordinary build.
+legacy_sileo_image() {
+	[ -n "${rc_jobs_src:-}" ] && [ "$rc_jobs_src" -ef jobs/rc.jobs.sileo ] && [ -d ../jb/root/var/jb ]
+}
 SILEO_BIN="chmod cp mkdir mv rm"
 INJECT=${INJECT-"/annibale/lib/libannibale-sb26.dylib SpringBoard PosterBoard MercuryPosterExtension WidgetRenderer_Default SharingUIService Preferences lsd wifid
-/annibale/lib/libannibale-vt.dylib videocodecd mediaserverd com.apple.WebKit.GPU video_decode_test video_player_test mediaplaybackd replayd"}
+/annibale/lib/libannibale-vt.dylib videocodecd mediaserverd cameracaptured Camera com.apple.WebKit.GPU video_decode_test video_player_test mediaplaybackd replayd"}
 
 [ -n "$STOREFRONT" ] && INJECT="$INJECT
 /annibale/lib/libannibale-store.dylib appstored AppStore
@@ -202,7 +222,9 @@ cp obj/input26-service root/bin/
 cp com.annibale.input26.plist root/LaunchDaemons/
 echo "Darwin on annibale: image built $(date '+%Y-%m-%d %H:%M')" > root/etc/motd
 python3 -c "import sys; sys.stdout.buffer.write(bytes((i*31 + (i>>8)) & 0xff for i in range(300000)))" > root/share/pattern.bin
-[ -f ../out/av-test-4s.mp4 ] && cp ../out/av-test-4s.mp4 root/share/av-test-4s.mp4
+if [ "${AV_TEST:-0}" = 1 ]; then
+	cp ../out/av-test-4s.mp4 root/share/av-test-4s.mp4
+fi
 
 for d in $EXTRA_SHARE; do
 	[ -d "$d" ] || { echo "build.sh: EXTRA_SHARE: $d is not a directory"; exit 1; }
@@ -210,8 +232,8 @@ for d in $EXTRA_SHARE; do
 done
 
 if [ -d $IOS/rootfs/usr/lib ]; then
-	for t in hello_dyn bbfw_extract svc_test svcprobe surf_test drawable_test anntouch annsh gnsslog annsig framewatch lsprobe mg_test \
-		cpu_test cow_test cg_test metal_dev metal_stubdev metal_drv_test ubo_test metal_caps metal_props orientd \
+	for t in hello_dyn bbfw_extract svc_test svcprobe surf_test drawable_test anntouch annsh annibale-remoted gnsslog irtool nfctool fptool exthidtool aks-migrate annsig framewatch lsprobe mg_test \
+		cpu_test cow_test cg_test metal_dev metal_stubdev metal_drv_test ubo_test metal_caps metal_props orientd annibale-settingsd annibale-jpegd \
 		shm_test apfs_mmap_test dpw_test fhw_test vol_ls snap_test font_test metal_test net_test store_test \
 		battery_test keychain_test attn_test wifipw_test a80211_test sound_test torch_test camera_test camera_avtest \
 		record_test video_decode_test video_encode_test video_player_test video_combined_test; do
@@ -318,6 +340,31 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 		echo "  AnnibaleGPS.ipa: $(du -sk obj/AnnibaleGPS.ipa | cut -f1) KB for trollstorehelper"
 	fi
 
+	if [ -f obj/annibale_remote ]; then
+		rm -rf obj/AnnibaleRemote.app obj/ipa obj/AnnibaleRemote.ipa
+		mkdir -p obj/AnnibaleRemote.app obj/ipa/Payload
+		cp obj/annibale_remote obj/AnnibaleRemote.app/AnnibaleRemote
+		cp src/apps/ir_app.plist obj/AnnibaleRemote.app/Info.plist
+		printf 'APPL????' > obj/AnnibaleRemote.app/PkgInfo
+		if [ "$(uname)" = Darwin ]; then
+			/usr/bin/codesign --force --sign - --entitlements obj/.deps/annibale_remote.entitlements obj/AnnibaleRemote.app
+		fi
+		cp -a obj/AnnibaleRemote.app obj/ipa/Payload/
+		(cd obj/ipa && python3 -m zipfile -c ../AnnibaleRemote.ipa Payload)
+		rm -rf obj/ipa
+		echo "  AnnibaleRemote.ipa: $(du -sk obj/AnnibaleRemote.ipa | cut -f1) KB for trollstorehelper"
+	fi
+
+	if [ -f obj/annibale_control ]; then
+		mkdir -p obj/bootstrap
+		sh src/bootstrap/build.sh obj/bootstrap/annibale-bootstrap
+		install -m 0755 obj/bootstrap/annibale-bootstrap root/bin/annibale-bootstrap
+		python3 control_ipa.py obj obj
+		mkdir -p root/share
+		install -m 0644 obj/AnnibaleControl.ipa root/share/AnnibaleControl.ipa
+		echo "  AnnibaleControl.ipa: $(du -sk obj/AnnibaleControl.ipa | cut -f1) KB -> /annibale/share/AnnibaleControl.ipa"
+	fi
+
 	mkdir -p root/dev root/private/var root/lib
 	apple_spu_plist=$IOS/rootfs/System/Library/Extensions/AppleSPU.kext/PlugIns/AppleSPULib.plugin/Info.plist
 	if [ -f obj/AppleSPULib ] && [ -f "$apple_spu_plist" ]; then
@@ -338,7 +385,7 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 	for l in libannibale.dylib libannibale-sb26.dylib libannibale-sbmetal-experiment.dylib \
 		libannibale-media.dylib libannibale-vt.dylib libannibale-store.dylib \
 		libannibale-fairplay.dylib libannibale-app.dylib libannibale-tweaks.dylib \
-		libannibalemetal.dylib libannibale-bb.dylib; do
+		libannibalemetal.dylib libannibale-bb.dylib libBKDM1.dylib; do
 		[ -f obj/$l ] && cp obj/$l root/lib/
 	done
 
@@ -368,6 +415,11 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 		cp obj/AnnibaleMetal root/lib/AnnibaleMetal.bundle/
 		chmod 0755 root/lib/AnnibaleMetal.bundle/AnnibaleMetal
 		cp src/gfx/metal_plugin.plist root/lib/AnnibaleMetal.bundle/Info.plist
+	fi
+
+	if [ -f obj/H264H7.videoencoder ]; then
+		mkdir -p root/lib/VideoEncoders
+		cp obj/H264H7.videoencoder root/lib/VideoEncoders/H264H7.videoencoder
 	fi
 
 	if [ -n "$GL" ]; then
@@ -448,10 +500,35 @@ PY
 	rm -f root/etc/quiet
 	[ -n "$QUIET" ] && : > root/etc/quiet
 
-	cp com.annibale.demo.plist com.annibale.wifi.plist com.annibale.trollstore.plist com.annibale.orientd.plist root/LaunchDaemons/
+	cp com.annibale.demo.plist com.annibale.wifi.plist com.annibale.trollstore.plist com.annibale.orientd.plist com.annibale.settingsd.plist com.annibale.jpegd.plist com.annibale.remoted.plist root/LaunchDaemons/
 	VOLUME=""
 	[ -n "$FLASHBOOT" ] && [ -f $IOS/rootfs.slt ] && VOLUME="--root-volume $IOS/rootfs.slt"
+	[ "${THERMALMONITORD:-0}" = "1" ] && IOS_JOBS="${IOS_JOBS:+$IOS_JOBS }com.apple.thermalmonitord"
 	[ -n "$IOS_JOBS" ] && OSLOG=${OSLOG-com.apple.backboardd} ./mkjobs.py $REST_ARG $VOLUME $IOS/rootfs root/LaunchDaemons $IOS_JOBS
+	for _jp in "$IOS/rootfs/System/Library/LaunchDaemons"/com.apple.jetsamproperties.*.plist; do
+		if [ -f "$_jp" ]; then
+			install -m 0644 "$_jp" root/LaunchDaemons/
+			python3 -c '
+import plistlib, sys
+p = sys.argv[1]
+doc = plistlib.loads(open(p, "rb").read())
+ov = doc.get("Version4", {}).get("Daemon", {}).get("Override")
+changed = False
+if isinstance(ov, dict):
+    ent = ov.get("com.apple.iconservices.iconservicesagent")
+    if isinstance(ent, dict) and isinstance(ent.get("InactiveHardMemoryLimit"), int) and not isinstance(ent.get("InactiveHardMemoryLimit"), bool) and 0 < ent["InactiveHardMemoryLimit"] < 256:
+        ent["InactiveHardMemoryLimit"] = 256
+        changed = True
+    if "com.annibale.jpegd" not in ov:
+        ov["com.annibale.jpegd"] = {"ActiveSoftMemoryLimit": 256, "InactiveHardMemoryLimit": 256, "JetsamPriority": 140}
+        changed = True
+if changed:
+    open(p, "wb").write(plistlib.dumps(doc, fmt=plistlib.FMT_BINARY))
+' "root/LaunchDaemons/$(basename "$_jp")"
+			chmod 0644 "root/LaunchDaemons/$(basename "$_jp")"
+		fi
+	done
+	unset _jp
 fi
 
 # the GPU firmware Qualcomm redistributes is in the repository (firmware-gen8/README.md); ../fw-gpu holds
@@ -562,9 +639,10 @@ python3 ../tools/apfs/mkapfs.py -z --plain fw -o root$V.apfs annibale=root | tai
 # --- the RAM part of a boot off the flash: FLASHBOOT=1 -> flashboot.apfs --------------------------------
 if [ -n "$FLASHBOOT" ] && [ -f "$CACHE/$DSC" ]; then
 	rm -rf flashboot flashboot.os
-	mkdir -p flashboot/sbin flashboot/annibale flashboot/dev flashboot/flash flashboot/Cryptexes/OS flashboot/Cryptexes/App
+	mkdir -p flashboot/sbin flashboot/bin flashboot/annibale flashboot/dev flashboot/flash flashboot/Cryptexes/OS flashboot/Cryptexes/App
 	cp obj/stage0 flashboot/sbin/launchd
 	sign_adhoc flashboot/sbin/launchd
+	[ "${SAPD-1}" = 0 ] || stage_sapd flashboot/bin
 	python3 mkbbfw.py $IOS/rootfs flashboot
 
 	if [ "$CRYPTEXES" != flash ]; then
@@ -586,7 +664,7 @@ if [ -n "$FLASHBOOT" ] && [ -f "$CACHE/$DSC" ]; then
 		cp ../fw-audio/aw882xx_acf.bin flashboot/fw/
 	fi
 
-	if [ -d ../jb/root/var/jb ]; then
+	if legacy_sileo_image; then
 		cp -a ../jb/root/var/jb flashboot/jb
 		mkdir -p flashboot/jb-rw
 		mkdir -p flashboot/jb-bin
@@ -615,8 +693,10 @@ if [ -n "$FLASHBOOT" ] && [ -f "$CACHE/$DSC" ]; then
 fi
 
 # --- the system image -----------------------------------------------------------------------------
+plain_stamp=obj/.deps/system$V.plain
 if [ -f $IOS/system.manifest ] && [ -f $CACHE/$DSC ] &&
-	{ [ ! -f system$V.apfs ] || [ obj/stage0 -nt system$V.apfs ] || [ $IOS/system.manifest -nt system$V.apfs ] ||
+	{ legacy_sileo_image || [ ! -f "$plain_stamp" ] || [ system$V.apfs -nt "$plain_stamp" ] ||
+	  [ ! -f system$V.apfs ] || [ obj/stage0 -nt system$V.apfs ] || [ $IOS/system.manifest -nt system$V.apfs ] ||
 	  [ $IOS/.done-rootfs -nt system$V.apfs ] || [ $IOS/cryptex -nt system$V.apfs ] ||
 	  [ $IOS/cryptex-app -nt system$V.apfs ] || [ -n "$SYSTEM" ]; }; then
 	rm -rf sysroot
@@ -643,7 +723,7 @@ if [ -f $IOS/system.manifest ] && [ -f $CACHE/$DSC ] &&
 		cp ../fw-audio/aw882xx_acf.bin sysroot/fw/
 	fi
 
-	if [ -d ../jb/root/var/jb ]; then
+	if legacy_sileo_image; then
 		rm -rf sysroot/jb
 		cp -a ../jb/root/var/jb sysroot/jb
 		for app in sysroot/jb/Applications/*.app; do
@@ -669,6 +749,14 @@ if [ -f $IOS/system.manifest ] && [ -f $CACHE/$DSC ] &&
 		echo "  PhotoImport.app in /Applications (com.annibale.photoimport)"
 	fi
 
+	# AnnibaleControl.ipa is staged in /annibale/share/AnnibaleControl.ipa and auto-installed
+	# onto the writable Data volume by annibale-settingsd via trollstorehelper (so updates work
+	# across firmware flashes without a duplicate /Applications copy triggering error 179).
+	if [ -d obj/AnnibaleControl.app ] && [ "${CONTROL_APP_IN_APPLICATIONS-0}" != 0 ]; then
+		cp -a obj/AnnibaleControl.app sysroot/Applications/
+		echo "  AnnibaleControl.app in /Applications (com.annibale.control)"
+	fi
+
 	for app in ../apps/*.app; do
 		[ -d "$app" ] || continue
 		cp -aL "$app" sysroot/Applications/
@@ -680,6 +768,9 @@ if [ -f $IOS/system.manifest ] && [ -f $CACHE/$DSC ] &&
 
 	mkdir -p sysroot/System/Library/Extensions
 	ln -sf /annibale/lib/AnnibaleMetal.bundle sysroot/System/Library/Extensions/AnnibaleMetal.bundle
+	[ -f root/lib/libBKDM1.dylib ] && ln -sf /annibale/lib/libBKDM1.dylib sysroot/usr/lib/libBKDM1.dylib
+	mkdir -p sysroot/System/Library/VideoEncoders
+	[ -f root/lib/VideoEncoders/H264H7.videoencoder ] && ln -sf /annibale/lib/VideoEncoders/H264H7.videoencoder sysroot/System/Library/VideoEncoders/H264H7.videoencoder
 
 	mkdir -p sysroot/System/Cryptexes
 	rm -rf sysroot/System/Cryptexes/OS sysroot/System/Cryptexes/App
@@ -696,7 +787,10 @@ if [ -f $IOS/system.manifest ] && [ -f $CACHE/$DSC ] &&
 		-print -delete | sed 's|^sysroot/|build.sh: left out of the system image: /|'
 	[ -z "$HIGHRATE" ] || python3 mkhighrate.py sysroot
 
-	python3 ../tools/apfs/mkapfs.py -z -o system$V.apfs System=sysroot,manifest=$IOS/system.manifest | tail -1
+	# Only a completed ordinary build can be reused after a job change.
+	rm -f "$plain_stamp"
+	(set -o pipefail; python3 ../tools/apfs/mkapfs.py -z -o system$V.apfs System=sysroot,manifest=$IOS/system.manifest | tail -1)
 	[ -z "$CHECK" ] || ../tools/apfs/check-image.sh system$V.apfs System=sysroot,manifest=$IOS/system.manifest
+	if [ ! -d sysroot/jb ]; then touch "$plain_stamp"; fi
 	rm -rf sysroot
 fi

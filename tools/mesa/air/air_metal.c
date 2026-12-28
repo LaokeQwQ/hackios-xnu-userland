@@ -50,6 +50,8 @@ static const char k90_air_identity[] = K90_AIR_INPUT_ID;
 #include "air_metal.h"
 #include "air_reflection.h"
 #include "air_clear_plan.h"
+#include "air_zero_shared.h"
+#include "air_render_area.h"
 #include "air_metal_yuv.h"
 #include "air_metal_rgb2p.h"
 #include "air_metal_purgeable.h"
@@ -267,6 +269,8 @@ struct rwa_compute {
    unsigned variable_max;
    unsigned cso_block[3];
    unsigned cso_ib_dim[2];
+   unsigned cso_dyn_tg_base;
+   unsigned cso_dyn_tg_bytes;
    struct rwa_yuv_key yuv;
    /* the states of the parts of split grids (rwa_dispatch_split), the last few kept */
    struct {
@@ -274,6 +278,8 @@ struct rwa_compute {
       struct rwa_grid_split split;
       unsigned block[3];
       unsigned ib_dim[2];
+      unsigned dyn_tg_base;
+      unsigned dyn_tg_bytes;
       struct rwa_yuv_key yuv;
    } split_states[8];
    unsigned split_next;

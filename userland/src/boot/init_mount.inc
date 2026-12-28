@@ -26,7 +26,7 @@ copy_tree(const char *from, const char *to, int *files)
 		return 0;
 	}
 	mode = st.st_mode & 07777;
-	if ((mkdir(to, mode) != 0 && errno != EEXIST) || chown(to, 0, 0) != 0) {
+	if (mkdir(to, mode) != 0 || chown(to, 0, 0) != 0) {
 		return 0;
 	}
 	if ((fd = open(from, O_RDONLY | O_DIRECTORY, 0)) < 0) {
@@ -58,9 +58,6 @@ copy_tree(const char *from, const char *to, int *files)
 				ssize_t length = readlink(f, target, sizeof(target) - 1);
 
 				target[length > 0 ? length : 0] = 0;
-				if (lstat(t, &st) == 0) {
-					(void)unlink(t);
-				}
 				ok = length > 0 && symlink(target, t) == 0;
 				(*files)++;
 			} else {
@@ -93,7 +90,7 @@ graft_tree(const char *from, const char *to, int top, int *made, int *linked)
 		return 0;
 	}
 	mode = st.st_mode & 07777;
-	if ((mkdir(to, mode) != 0 && errno != EEXIST) || chown(to, 0, 0) != 0) {
+	if (mkdir(to, mode) != 0 || chown(to, 0, 0) != 0) {
 		return 0;
 	}
 	(*made)++;
@@ -129,9 +126,6 @@ graft_tree(const char *from, const char *to, int top, int *made, int *linked)
 			} else if ((st.st_mode & S_IFMT) == S_IFDIR) {
 				ok = graft_tree(f, t, 0, made, linked);
 			} else {
-				if (lstat(t, &st) == 0) {
-					(void)unlink(t);
-				}
 				ok = symlink(f, t) == 0;
 				(*linked)++;
 			}
@@ -163,7 +157,7 @@ graft_tree(const char *from, const char *to, int top, int *made, int *linked)
  * The length, or -1 if there is no such file.
  */
 static ssize_t
-read_whole(const char *path, char *buf, size_t size)
+read_config(const char *path, char *buf, size_t size, int *read_error)
 {
 	int fd = open(path, O_RDONLY, 0);
 	size_t got = 0;
@@ -176,6 +170,9 @@ read_whole(const char *path, char *buf, size_t size)
 	while (got < size - 1 && (n = read(fd, buf + got, size - 1 - got)) > 0) {
 		got += (size_t)n;
 	}
+	if (got < size - 1 && n < 0 && read_error) {
+		*read_error = errno;
+	}
 	/* one byte left to read means the buffer ended, not the file */
 	if (got == size - 1 && read(fd, &over, 1) > 0) {
 		printf("init: %s does not fit in %zu bytes: the rest of it is not used\n", path, size - 1);
@@ -183,6 +180,12 @@ read_whole(const char *path, char *buf, size_t size)
 	close(fd);
 	buf[got] = 0;
 	return (ssize_t)got;
+}
+
+static ssize_t
+read_whole(const char *path, char *buf, size_t size)
+{
+	return read_config(path, buf, size, NULL);
 }
 
 /*
@@ -200,12 +203,24 @@ var_is_apfs(void)
 	int fd, is = 0;
 
 	if (sysctlbyname("kern.annibale.darwin_var_bytes", &var_bytes, &len, NULL, 0) != 0 || var_bytes == 0) {
-		return boot_arg("root_apfs") != NULL ? -1 : 0;
+		if (boot_arg("root_apfs") == NULL) {
+			return 0;
+		}
+		BOOT_FAILURES("init.data.unavailable", 1);
+		return -1;
 	}
 	fd = open("/dev/rdisk1s2", O_RDONLY, 0);
 	if (fd >= 0) {
-		is = pread(fd, blk, sizeof(blk), 0) == (ssize_t)sizeof(blk) && memcmp(blk + 32, "NXSB", 4) == 0;
+		ssize_t n = pread(fd, blk, sizeof(blk), 0);
+		is = n == (ssize_t)sizeof(blk) && memcmp(blk + 32, "NXSB", 4) == 0;
+		if (n < 0) {
+			BOOT_ERRNO("init.data.read", errno);
+		} else if (!is) {
+			BOOT_FAILURES("init.data.header", 1);
+		}
 		close(fd);
+	} else {
+		BOOT_ERRNO("init.data.open", errno);
 	}
 	return is ? 1 : -1;
 }
@@ -284,6 +299,17 @@ mount_writable(void)
 	static char skeleton[16384];
 	static const char *const markers[] = { "/private/var/db/diagnostics/.migrated",
 		                               "/private/var/db/diagnostics/timesync/.migrated", "/private/var/db/uuidtext/.migrated" };
+	/*
+	 * Platform-invariant boot preferences with no user-facing Settings toggles:
+	 * always refresh from the boot image so Mode 3 Reset All Settings (or an OS build bump
+	 * when datamigrator is denied) cannot leave stale or empty plists that break next boot.
+	 */
+	static const char *const always_refresh[] = {
+		"/private/var/mobile/Library/Preferences/com.apple.coreanimation.plist",
+		"/private/var/mobile/Library/Preferences/com.apple.frontboard.plist",
+		"/private/var/mobile/Library/Preferences/com.apple.migration.plist",
+		"/private/var/mobile/Library/Preferences/com.apple.purplebuddy.plist",
+	};
 	int ok = 0, kind, fd, made = 0, files = 0;
 	const char *jb;
 	struct stat st;
@@ -295,11 +321,13 @@ mount_writable(void)
 		if (ok) {
 			printf("  mounted the APFS data volume on /private/var (/dev/disk1s2)\n");
 		} else {
+			BOOT_ERRNO("init.data.apfs", errno);
 			printf("  mount of the APFS data volume (/dev/disk1s2): %s\n", strerror(errno));
 		}
 	} else if (kind == 0) {
 		ok = mount("ramfs", "/private/var", 0, NULL) == 0;
 		if (!ok) {
+			BOOT_ERRNO("init.data.ramfs", errno);
 			printf("  mount: %s\n", strerror(errno));
 		}
 	} else {
@@ -335,8 +363,16 @@ mount_writable(void)
 		} else if (count == 3 && f[0][0] == 'l') {
 			symlink(f[1], f[2]);
 		} else if (count == 6 && f[0][0] == 'f') {
-			/* a file of ours to start with (build.sh: the var/ directory): keep existing persistent file */
-			if (lstat(f[4], &st) != 0) {
+			/* Keep existing user-mutable persistent files; refresh platform-invariant boot plists. */
+			int refresh = 0;
+
+			for (unsigned i = 0; i < sizeof(always_refresh) / sizeof(always_refresh[0]); i++) {
+				if (strcmp(f[4], always_refresh[i]) == 0) {
+					refresh = 1;
+					break;
+				}
+			}
+			if (lstat(f[4], &st) != 0 || refresh) {
 				if (!copy_file(in_image(f[5]), f[4], (int)parse_number(f[1], 8),
 				    (int)parse_number(f[2], 10), (int)parse_number(f[3], 10))) {
 					printf("  %s: %s\n", f[4], strerror(errno));
@@ -361,7 +397,9 @@ mount_writable(void)
 		}
 	}
 	printf("  %d directories, %d files\n", made, files);
-	check(ok && made > 50, "create the directories of the data volume");
+	int prepared = ok && made > 50;
+	check(prepared, "create the directories of the data volume");
+	BOOT_FAILURES("init.data.prepare", !prepared);
 	/* Clear cached camera source backings so mounted V57 changes take effect on every boot. */
 	(void)unlink("/private/var/mobile/Library/Preferences/com.apple.cameracapture.volatile.plist");
 	(void)unlink("/private/var/root/Library/Preferences/com.apple.cameracapture.volatile.plist");
@@ -375,31 +413,36 @@ mount_writable(void)
 	 * -- the boot volume, where a rootless jailbreak on an iPhone keeps its Procursus too
 	 * (/var/jb leads into /private/preboot there)
 	 */
-	jb = stat("/jb", &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR ? "/jb" :
-	    stat("/private/preboot/jb", &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR ? "/private/preboot/jb" : NULL;
+	jb = lstat("/jb", &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR ? "/jb" :
+	    lstat("/private/preboot/jb", &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR ? "/private/preboot/jb" : NULL;
 	if (ok && jb != NULL) {
 		const char *to = "/private/var/jb";
 		int dirs = 0, entries = 0, grafted, users = 0;
 
-		/*
-		 * With the root on the flash, the prefix's writable copy goes into a memory filesystem of its own
-		 * on the boot volume's jb-rw, as procursus, and /var/jb is a link to it: where /var/jb leads on
-		 * an iPhone with a rootless jailbreak, into /private/preboot. LaunchServices registers an
-		 * application from there, and from /private/var not at all -- everything a package put in
-		 * /var/jb/Applications was "Unable to register", with nothing on the files even looked at.
-		 */
-		if (strcmp(jb, "/private/preboot/jb") == 0 && stat("/private/preboot/jb-rw", &st) == 0) {
-			if (lstat("/private/var/jb", &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK) {
-				(void)unlink("/private/var/jb");
+		/* An existing prefix, even a dangling link, has no proof of ownership here. */
+		if (lstat(to, &st) == 0 || errno != ENOENT) {
+			return 1;
+		}
+		/* Only a fresh ramfs may receive this optional tree. */
+		if (strcmp(jb, "/private/preboot/jb") == 0) {
+			const char *mountpoint = "/private/preboot/jb-rw";
+			const char *temporary = "/private/preboot/jb-rw/procursus";
+			if (lstat(mountpoint, &st) != 0 || (st.st_mode & S_IFMT) != S_IFDIR) {
+				return 1;
 			}
-			if (mount("ramfs", "/private/preboot/jb-rw", 0, NULL) == 0 &&
-			    symlink("/private/preboot/jb-rw/procursus", "/private/var/jb") == 0) {
-				to = "/private/preboot/jb-rw/procursus";
-			} else {
+			if (mount("ramfs", mountpoint, 0, NULL) != 0 || symlink(temporary, to) != 0) {
 				printf("  the prefix on /private/preboot/jb-rw: %s\n", strerror(errno));
+				return 1;
 			}
+			to = temporary;
+		} else if (var_on_flash) {
+			return 1;
 		}
 		grafted = graft_tree(jb, to, 1, &dirs, &entries);
+		if (!grafted) {
+			check(0, "graft the package manager's prefix onto the data volume");
+			return 1;
+		}
 
 		/*
 		 * All of it belongs to root, as it does on a phone, but for the user's corner of it: an
@@ -499,6 +542,11 @@ restore_var(void)
 	chmod("/private/var/db/annibale-aircache", 0777);
 	mkdir("/private/var/db/annibale-ir3cache", 0777);
 	chmod("/private/var/db/annibale-ir3cache", 0777);
+	mkdir("/private/var/annibale", 0755);
+	chown("/private/var/annibale", 0, 0);
+	mkdir("/private/var/annibale/fingerprint", 0700);
+	chmod("/private/var/annibale/fingerprint", 0700);
+	chown("/private/var/annibale/fingerprint", 0, 0);
 	mkdir("/private/var/preferences", 0755);
 	mkdir("/private/var/root", 0750);
 	mkdir("/private/var/root/Library", 0750);
@@ -612,13 +660,20 @@ mount_cryptex(const char *name, const char *container, const char *flashdev)
 		}
 		strcpy(spec, join(flashdev, container, ""));
 		if (attach_cryptex(at, spec, &how) != 0) {
+			int attach_error = errno;
+
 			if (lstat(join("/System/Cryptexes/", name, ""), &st) == 0 &&
 			    (st.st_mode & S_IFMT) == S_IFDIR) {
 				strcpy(what, join("the ", name, " cryptex is in /System/Cryptexes"));
 				check(1, what);
 				return;
 			}
-			printf("  the %s cryptex from %s: %s\n", name, spec, strerror(errno));
+			if (strcmp(name, "OS") == 0) {
+				BOOT_ERRNO("init.flash.cryptex.os", attach_error);
+			} else {
+				BOOT_ERRNO("init.flash.cryptex.app", attach_error);
+			}
+			printf("  the %s cryptex from %s: %s\n", name, spec, strerror(attach_error));
 			strcpy(what, join("the ", name, " cryptex: in neither md0 nor the flash"));
 			check(0, what);
 			return;
@@ -641,11 +696,13 @@ flash_root(const char *dev)
 	off_t pos = 0;
 	ssize_t n;
 	int fd, ok, apps = 0, bound = 0, before = failures;
+	int checked;
 
 	printf("\n-- the iOS root volume on /dev/%s as the root --\n", dev);
 	strcpy(devpath, join("/dev/", dev, ""));
 	ok = mount("apfs", "/flash", MNT_RDONLY, devpath) == 0;
 	if (!ok) {
+		BOOT_ERRNO("init.flash.mount", errno);
 		printf("  mount %s: %s\n", devpath, strerror(errno));
 	}
 	check(ok, "mount the iOS volume read only");
@@ -654,6 +711,8 @@ flash_root(const char *dev)
 	}
 	check(mount_dir("/flash/annibale"), "prepare /annibale");
 	check(mount_dir("/flash/private/preboot"), "prepare /private/preboot");
+	BOOT_FAILURES("init.flash.prepare", failures - before);
+	checked = failures;
 	static const struct { const char *from, *to; } mounts[] = {
 		{ "/LaunchDaemons", "/flash/System/Library/LaunchDaemons" },
 		{ "/empty", "/flash/System/Library/NanoLaunchDaemons" },
@@ -663,11 +722,17 @@ flash_root(const char *dev)
 	for (unsigned i = 0; i < sizeof(mounts) / sizeof(mounts[0]); i++) {
 		check(mount_dir(mounts[i].to) && bind_dir(in_image(mounts[i].from), mounts[i].to), mounts[i].to);
 	}
+	BOOT_FAILURES("init.flash.jobs", failures - checked);
+	checked = failures;
 	static const struct { const char *from, *to, *what; } bundles[] = {
 		{ "/lib/AnnibaleAudio.driver", "/flash/System/Library/Audio/Plug-Ins/HAL/AnnibaleAudio.driver",
 		  "our audio HAL bundle in /System/Library/Audio/Plug-Ins/HAL" },
 		{ "/lib/AnnibaleMetal.bundle", "/flash/System/Library/Extensions/AnnibaleMetal.bundle",
 		  "our Metal driver bundle in /System/Library/Extensions" },
+		{ "/lib/libBKDM1.dylib", "/flash/usr/lib/libBKDM1.dylib",
+		  "our Touch ID BKDM plugin at /usr/lib/libBKDM1.dylib" },
+		{ "/lib/VideoEncoders", "/flash/System/Library/VideoEncoders",
+		  "our native VideoToolbox encoder plugins in /System/Library/VideoEncoders" },
 	};
 	for (unsigned i = 0; i < sizeof(bundles) / sizeof(bundles[0]); i++) {
 		if (stat(in_image(bundles[i].from), &fw_st) == 0) {
@@ -675,9 +740,12 @@ flash_root(const char *dev)
 			    bundles[i].what);
 		}
 	}
+	BOOT_FAILURES("init.flash.bundles", failures - checked);
+	checked = failures;
 	if (stat("/fw", &fw_st) == 0 && lstat("/flash/fw", &fw_st) != 0) {
 		/* the audio DSP's firmware and the speakers' configuration, from the RAM image as in a RAM boot */
 		check(synthetic_dir("/flash/fw") && bind_dir("/fw", "/flash/fw"), "the firmware on /fw (adsp=1, sound=N)");
+		BOOT_FAILURES("init.flash.firmware", failures - checked);
 	}
 	if (stat("/jb-bin", &fw_st) == 0) {
 		/*
@@ -688,11 +756,13 @@ flash_root(const char *dev)
 		 */
 		ok = mount("bindfs", "/flash/bin", MNT_RDONLY | MNT_UNION, (void *)"/jb-bin") == 0;
 		if (!ok) {
+			BOOT_ERRNO("init.flash.bin", errno);
 			printf("  bindfs /jb-bin on /flash/bin, union: %s\n", strerror(errno));
 		}
 		check(ok, "Sileo's programs in /bin, over the volume's own");
 	}
 
+	checked = failures;
 	fd = open("/flash/private/var/staged_system_apps", O_RDONLY | O_DIRECTORY, 0);
 	while (fd >= 0 && (n = getdirentries(fd, buf, sizeof(buf), &pos)) > 0) {
 		for (char *p = buf; p < buf + n;) {
@@ -726,11 +796,13 @@ flash_root(const char *dev)
 		    "the system applications in /Applications");
 	}
 
+	BOOT_FAILURES("init.flash.apps", failures - checked);
 	if (failures != before) {
 		return 0;
 	}
 	ok = sysctlbyname("kern.annibale_switch_root", NULL, NULL, "/flash private/preboot", 22) == 0;
 	if (!ok) {
+		BOOT_ERRNO("init.flash.switch", errno);
 		printf("  switching the root: %s\n", strerror(errno));
 	}
 	check(ok, "the iOS volume is the root, the RAM part of the boot on /private/preboot");
@@ -748,7 +820,9 @@ flash_root(const char *dev)
 	 */
 	mount_cryptex("OS", ",c=1", devpath);
 	mount_cryptex("App", ",c=2", devpath);
+	checked = failures;
 	check(bind_dir("/private/preboot/annibale", "/annibale"), "this image back on /annibale");
+	BOOT_FAILURES("init.flash.rebind", failures - checked);
 	if (failures != before) {
 		return 0;
 	}

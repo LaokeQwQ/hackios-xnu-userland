@@ -16,15 +16,20 @@
  * for SpringBoard). Loading it twice is harmless: the second time does nothing.
  *
  * A Filter says any of:
- *   Bundles       the identifier of the program's main bundle (com.apple.springboard)
- *   Executables   the file name of the program (SpringBoard)
- *   Classes       an Objective-C class the program has
- * and takes the tweak if any of them matches, unless Mode is "Any", where all must. A list with no
- * Filter at all belongs in every program, as it does on a phone.
+ *   Bundles               the identifier of the program's main bundle (com.apple.springboard)
+ *   Executables           the file name of the program (SpringBoard)
+ *   Classes               an Objective-C class the program has
+ *   CoreFoundationVersion [min] or [min, max) mandatory version gate
+ * Matching follows Cydia Substrate / ElleKit rules: by default (no Mode or "All"), every specified
+ * target category must match (AND); with Mode = "Any", any matching target category suffices (OR).
+ * A Filter dict with no target categories fails closed. A list with no Filter key at all belongs
+ * in every non-denylisted program, as it does on a phone.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <dirent.h>
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <objc/runtime.h>
@@ -32,8 +37,16 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <sys/time.h>
+#include <sys/un.h>
 #include <unistd.h>
+
+#include "annibale_safemode.h"
+#include "annibale_settings_core.h"
+#include "annibale_tweak_filter.h"
 
 /*
  * Both places a package may put a tweak: the one ElleKit uses now, and the one Cydia Substrate used,
@@ -93,85 +106,53 @@ bundle_identifier(char *out, size_t size)
 	return identifier != NULL && CFStringGetCString(identifier, out, (CFIndex)size, kCFStringEncodingUTF8);
 }
 
-/* Does this array of strings hold `want`? */
 static bool
-array_has(CFArrayRef array, const char *want)
+objc_class_exists(const char *cls_name, void *ctx)
 {
-	CFIndex count = array != NULL ? CFArrayGetCount(array) : 0;
-
-	for (CFIndex i = 0; i < count; i++) {
-		CFStringRef string = CFArrayGetValueAtIndex(array, i);
-		char text[256];
-
-		if (CFGetTypeID(string) == CFStringGetTypeID() &&
-		    CFStringGetCString(string, text, sizeof(text), kCFStringEncodingUTF8) && strcmp(text, want) == 0) {
-			return true;
-		}
-	}
-	return false;
-}
-
-static bool
-array_has_class(CFArrayRef array)
-{
-	CFIndex count = array != NULL ? CFArrayGetCount(array) : 0;
-
-	for (CFIndex i = 0; i < count; i++) {
-		CFStringRef string = CFArrayGetValueAtIndex(array, i);
-		char text[256];
-
-		if (CFGetTypeID(string) == CFStringGetTypeID() &&
-		    CFStringGetCString(string, text, sizeof(text), kCFStringEncodingUTF8) && objc_getClass(text) != NULL) {
-			return true;
-		}
-	}
-	return false;
-}
-
-static CFArrayRef
-filter_array(CFDictionaryRef filter, const char *key)
-{
-	CFStringRef name = CFStringCreateWithCString(NULL, key, kCFStringEncodingUTF8);
-	CFArrayRef array = NULL;
-
-	if (name != NULL) {
-		CFTypeRef value = CFDictionaryGetValue(filter, name);
-
-		if (value != NULL && CFGetTypeID(value) == CFArrayGetTypeID()) {
-			array = value;
-		}
-		CFRelease(name);
-	}
-	return array;
+	(void)ctx;
+	return cls_name != NULL && objc_getClass(cls_name) != NULL;
 }
 
 /* Whether the list at `path` names this program. */
 static bool
 wanted_here(const char *path, const char *name, const char *identifier)
 {
-	CFDictionaryRef plist, filter;
-	CFArrayRef bundles, executables, classes;
-	CFStringRef mode_key, filter_key;
+	CFPropertyListRef plist;
 	CFDataRef data;
-	CFTypeRef mode;
-	bool all, hits[3], wanted;
-	int fd, used = 0;
+	bool wanted;
+	int fd;
 	uint8_t buffer[65536];
-	ssize_t n;
+	size_t got = 0;
 
 	fd = open(path, O_RDONLY);
-	n = fd >= 0 ? read(fd, buffer, sizeof(buffer)) : -1;
-	if (fd >= 0) {
-		close(fd);
-	}
-	if (n <= 0) {
+	if (fd < 0) {
 		return false;
 	}
-	data = CFDataCreate(NULL, buffer, (CFIndex)n);
+	while (got < sizeof(buffer)) {
+		ssize_t r = read(fd, buffer + got, sizeof(buffer) - got);
+		if (r < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			close(fd);
+			return false;
+		}
+		if (r == 0) {
+			break;
+		}
+		got += (size_t)r;
+	}
+	uint8_t extra = 0;
+	bool too_large = (got == sizeof(buffer) && read(fd, &extra, 1) > 0);
+	close(fd);
+	if (got == 0 || too_large) {
+		return false;
+	}
+	data = CFDataCreate(NULL, buffer, (CFIndex)got);
 	if (data == NULL) {
 		return false;
 	}
-	plist = (CFDictionaryRef)CFPropertyListCreateWithData(NULL, data, kCFPropertyListImmutable, NULL, NULL);
+	plist = CFPropertyListCreateWithData(NULL, data, kCFPropertyListImmutable, NULL, NULL);
 	CFRelease(data);
 	if (plist == NULL || CFGetTypeID(plist) != CFDictionaryGetTypeID()) {
 		if (plist != NULL) {
@@ -180,33 +161,79 @@ wanted_here(const char *path, const char *name, const char *identifier)
 		say("annibale: tweaks: %s is not a property list\n", path);
 		return false;
 	}
-	filter_key = CFSTR("Filter");
-	filter = CFDictionaryGetValue(plist, filter_key);
-	if (filter == NULL || CFGetTypeID(filter) != CFDictionaryGetTypeID()) {
-		CFRelease(plist);                       /* no Filter: it belongs everywhere */
-		return true;
-	}
-	bundles = filter_array(filter, "Bundles");
-	executables = filter_array(filter, "Executables");
-	classes = filter_array(filter, "Classes");
-	hits[0] = bundles != NULL && identifier != NULL && array_has(bundles, identifier);
-	hits[1] = executables != NULL && name != NULL && array_has(executables, name);
-	hits[2] = classes != NULL && array_has_class(classes);
-	/* Mode "Any" means every kind that is given has to match; by default one is enough. */
-	mode_key = CFSTR("Mode");
-	mode = CFDictionaryGetValue(filter, mode_key);
-	all = mode != NULL && CFGetTypeID(mode) == CFStringGetTypeID() &&
-	    CFStringCompare(mode, CFSTR("Any"), 0) == kCFCompareEqualTo;
-	used = (bundles != NULL) + (executables != NULL) + (classes != NULL);
-	if (used == 0) {
-		wanted = true;
-	} else if (all) {
-		wanted = (bundles == NULL || hits[0]) && (executables == NULL || hits[1]) && (classes == NULL || hits[2]);
-	} else {
-		wanted = hits[0] || hits[1] || hits[2];
-	}
+	wanted = ann_tweak_filter_match_plist((CFDictionaryRef)plist, name, identifier,
+	    kCFCoreFoundationVersionNumber, objc_class_exists, NULL);
 	CFRelease(plist);
 	return wanted;
+}
+
+static bool
+settingsd_rpc(const char *cmd, char *reply, size_t reply_cap)
+{
+	if (reply != NULL && reply_cap > 0) {
+		reply[0] = '\0';
+	}
+	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (fd < 0) {
+		return false;
+	}
+	struct timeval tv = { .tv_sec = 0, .tv_usec = 250000 };
+	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+	struct sockaddr_un addr;
+	memset(&addr, 0, sizeof(addr));
+	addr.sun_family = AF_UNIX;
+	snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", ANN_SETTINGS_SOCK_DEFAULT);
+	addr.sun_len = (unsigned char)sizeof(addr);
+	if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+		close(fd);
+		return false;
+	}
+	char wire[320];
+	int n = snprintf(wire, sizeof(wire), "%s\n", cmd);
+	if (n <= 0 || (size_t)n >= sizeof(wire) || write(fd, wire, (size_t)n) != n) {
+		close(fd);
+		return false;
+	}
+	if (reply != NULL && reply_cap > 1) {
+		ssize_t r = read(fd, reply, reply_cap - 1);
+		if (r > 0) {
+			reply[r] = '\0';
+		}
+	}
+	close(fd);
+	return true;
+}
+
+static bool
+tweaks_allowed_for_process(const char *name)
+{
+	if (ann_sm_is_process_denylisted(name)) {
+		return false;
+	}
+	char bootargs[2048];
+	size_t blen = sizeof(bootargs) - 1;
+	memset(bootargs, 0, sizeof(bootargs));
+	if (sysctlbyname("kern.bootargs", bootargs, &blen, NULL, 0) == 0) {
+		bool boot_sm = false;
+		ann_sm_parse_bootargs(bootargs, &boot_sm, NULL);
+		if (boot_sm) {
+			say("annibale: tweaks: skipped %s (boot safemode)\n", name);
+			return false;
+		}
+	}
+	if (access(ANN_JB_FLAG_DEFAULT, F_OK) != 0 ||
+	    access(ANN_TWEAKS_FLAG_DEFAULT, F_OK) != 0) {
+		return false;
+	}
+	if (access("/var/jb/" ANN_JB_INJECTOR_REL, R_OK) != 0) {
+		return false;
+	}
+	if (access(ANN_SM_ACTIVE_FILE_DEFAULT, F_OK) == 0) {
+		say("annibale: tweaks: skipped %s (crash-loop safemode active)\n", name);
+		return false;
+	}
+	return true;
 }
 
 static void
@@ -214,6 +241,11 @@ load_the_tweaks(void)
 {
 	char identifier[256];
 	const char *name = executable_name();
+	if (!tweaks_allowed_for_process(name)) {
+		return;
+	}
+	bool is_sb = (name != NULL && strcmp(name, "SpringBoard") == 0);
+	bool sb_boot_recorded = false;
 	const char *who = bundle_identifier(identifier, sizeof(identifier)) ? identifier : NULL;
 	int opened = 0, tried = 0;
 
@@ -243,15 +275,43 @@ load_the_tweaks(void)
 			if (!wanted_here(plist, name, who)) {
 				continue;
 			}
+			if (is_sb && !sb_boot_recorded) {
+				char cmd[64], reply[256];
+				sb_boot_recorded = true;
+				snprintf(cmd, sizeof(cmd), "SM_SB_BOOT %ld", (long)getpid());
+				if (settingsd_rpc(cmd, reply, sizeof(reply)) &&
+				    (strstr(reply, "tripped=1") != NULL || strstr(reply, "active=1") != NULL)) {
+					say("annibale: tweaks: SpringBoard crash-loop safemode engaged\n");
+					closedir(dir);
+					return;
+				}
+			}
 			tried++;
+			if (is_sb) {
+				char cmd[256];
+				snprintf(cmd, sizeof(cmd), "SM_SB_LOADING %.*s.dylib", (int)(length - 6), entry->d_name);
+				(void)settingsd_rpc(cmd, NULL, 0);
+			}
 			if (dlopen(dylib, RTLD_NOW | RTLD_GLOBAL) != NULL) {
 				opened++;
 				say("annibale: tweaks: %s\n", dylib);
 			} else {
 				say("annibale: tweaks: %s: %s\n", dylib, dlerror());
 			}
+			if (is_sb) {
+				(void)settingsd_rpc("SM_SB_LOADED", NULL, 0);
+			}
 		}
 		closedir(dir);
+	}
+	if (is_sb && sb_boot_recorded) {
+		pid_t sb_pid = getpid();
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)ANN_SM_STABLE_UPTIME_SEC * NSEC_PER_SEC),
+		    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+			char cmd[64];
+			snprintf(cmd, sizeof(cmd), "SM_SB_STABLE %ld", (long)sb_pid);
+			(void)settingsd_rpc(cmd, NULL, 0);
+		});
 	}
 	if (tried > 0) {
 		say("annibale: tweaks: %s (%s): %d of %d opened\n", name != NULL ? name : "?",

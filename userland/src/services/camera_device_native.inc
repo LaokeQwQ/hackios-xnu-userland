@@ -5,9 +5,11 @@
 #define CAMERA_FRONT_PROFILE "/annibale/fw/camera-ov20b-front-mode4.tab"
 #define CAMERA_BACK_PROFILE "/annibale/fw/camera-ovx8000-wide-mode24.tab"
 
-/* close() releases the installed profile, so every device session installs it once. */
+/* close() releases the installed profile, so every session installs it once.
+ * Probe with a NULL state; during Start, Stop can cancel the hand-off between
+ * the two sensors. The driver only lets one session own the device at a time. */
 static int
-camera_native_open(uint32_t sensor, struct annibale_camera_profile *profile)
+camera_native_open(uint32_t sensor, struct annibale_camera_profile *profile, const _Atomic int *state)
 {
 	struct {
 		struct annibale_camera_command command;
@@ -33,7 +35,7 @@ camera_native_open(uint32_t sensor, struct annibale_camera_profile *profile)
 	if (fstat(source, &st) != 0) {
 		goto fail;
 	}
-	if (st.st_size != profile_bytes) {
+	if (st.st_size != (off_t)profile_bytes) {
 		errno = EINVAL;
 		goto fail;
 	}
@@ -57,12 +59,25 @@ camera_native_open(uint32_t sensor, struct annibale_camera_profile *profile)
 		errno = EINVAL;
 		goto fail;
 	}
-	for (int tries = 0; tries < 20; tries++) {
+	/* Probe once after each of the existing 20 waits. Previously the last
+	 * wait always returned EBUSY, even if the previous owner closed there.
+	 * A signal before open acquired an fd consumes a try but no sleep. */
+	for (unsigned tries = 0; ; tries++) {
+		if (state != NULL && atomic_load(state) != CAM_STREAM_ACTIVE) {
+			errno = ECANCELED;
+			goto fail;
+		}
 		device = open(ANNIBALE_CAMERA_DEVICE, O_RDWR);
-		if (device >= 0 || errno != EBUSY) {
+		if (device >= 0 || tries == 20 || (errno != EBUSY && errno != EINTR)) {
 			break;
 		}
-		usleep(25000);
+		if (errno == EBUSY) {
+			usleep(25000);
+		}
+	}
+	if (device >= 0 && state != NULL && atomic_load(state) != CAM_STREAM_ACTIVE) {
+		errno = ECANCELED;
+		goto fail;
 	}
 	if (device < 0 || ioctl(device, CAMIOC_G_INFO, &info) != 0) {
 		goto fail;
@@ -146,7 +161,15 @@ camera_native_frame(int device, const struct annibale_camera_profile *profile, v
 		errno = EIO;
 		return -1;
 	}
-	ssize_t n = read(device, buffer, bytes);
+	/* EINTR before the copy is not a new capture: read the same completed
+	 * frame. Never combine two short reads or retry a HELD capture. */
+	ssize_t n;
+	for (unsigned tries = 0; ; tries++) {
+		n = read(device, buffer, bytes);
+		if (n >= 0 || errno != EINTR || tries == 3) {
+			break;
+		}
+	}
 	if (n < (ssize_t)main_total) {
 		if (n >= 0) errno = EIO;
 		return -1;

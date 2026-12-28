@@ -202,6 +202,7 @@ struct air_resource {
 struct air_varying {
    const char *name;  /* the AIR name that links vertex to fragment */
    unsigned slot;     /* gl_varying_slot assigned by the translator */
+   unsigned component;/* first component (0..3) within slot (location_frac) */
    unsigned components;
    bool flat, centroid, sample, no_perspective;
 };

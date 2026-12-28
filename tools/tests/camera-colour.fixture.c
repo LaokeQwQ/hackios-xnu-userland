@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include "camera_pool_policy.h"
 
 enum kind { DICT = 1, ARRAY, NUM, DESC };
 typedef struct object {
@@ -31,10 +32,12 @@ static const object truth = {.kind=NUM, .value=1}, falsehood = {.kind=NUM};
 #define kCVImageBufferTransferFunctionKey "TransferFunction"
 #define kCVImageBufferColorPrimaries_ITU_R_709_2 "ITU_R_709_2"
 #define kCVImageBufferYCbCrMatrix_ITU_R_601_4 "ITU_R_601_4"
+#define kCVImageBufferColorPrimaries_P3_D65 "P3_D65"
+#define kCVImageBufferYCbCrMatrix_ITU_R_709_2 "ITU_R_709_2"
 #define kCVImageBufferTransferFunction_ITU_R_709_2 "ITU_R_709_2"
 
 static object arena[7000];
-static size_t used, released, attempts, fail_at;
+static size_t used, released, attempts, fail_at, pixel_lists, fail_list_at;
 static bool null_description;
 static void say(const char *fmt, ...) { (void)fmt; }
 
@@ -58,10 +61,13 @@ static CFNumberRef number_f(double x) {
 }
 static CFNumberRef number_i(int64_t x) { return number_f((double)x); }
 
-static void put(object *d, const char *k, const void *v) {
+static size_t writes, fail_write;
+static bool put(object *d, const char *k, const void *v) {
+    if (++writes == fail_write) return false;
     assert(d && d->kind == DICT && d->count < 48 && v);
     d->keys[d->count] = k;
     d->values[d->count++] = v;
+    return true;
 }
 
 static const void *get(const object *d, const char *k) {
@@ -89,6 +95,7 @@ static CFDictionaryRef CFDictionaryCreate(void *a, const void **k, const void **
 
 static CFArrayRef CFArrayCreate(void *a, const void **v, CFIndex n, const int *callbacks) {
     assert(!a && callbacks && n >= 0 && n <= 48);
+    if (n == 6 && ++pixel_lists == fail_list_at) return NULL;
     object *r = take(ARRAY);
     for (CFIndex i = 0; i < n; i++) r->values[r->count++] = v[i];
     return r;
@@ -112,7 +119,6 @@ static OSStatus CMVideoFormatDescriptionCreate(void *a, uint32_t pf, int32_t w, 
 
 struct annibale_camera_profile { uint32_t sensor, width, height, fps_milli; };
 #include "sdr_colour.inc"
-#include "camera_formats_ios26.inc"
 
 static void check(uint32_t sensor, size_t expected) {
     const struct annibale_camera_profile p = {sensor, sensor == 1 ? 2560 : 2592, sensor == 1 ? 1920 : 1458, 30000};
@@ -127,8 +133,37 @@ static void check(uint32_t sensor, size_t expected) {
         assert(!build_stream_formats(&p, fov));
         assert(attempts == fail_at && released == fail_at - 1);
     }
+    /* Every one of the five required outputs must have its pixel list.
+     * Dropping a single output, or skipping that descriptor, is not valid. */
+    fail_at = 0;
+    for (fail_list_at = 1; fail_list_at <= expected * 5; fail_list_at++) {
+        used = mark;
+        attempts = released = pixel_lists = 0;
+        assert(!build_stream_formats(&p, fov));
+        assert(pixel_lists == fail_list_at && attempts == 1 + (fail_list_at - 1) / 5);
+        /* Completed formats plus the failed output, its parent and its format. */
+        assert(released == attempts + 2);
+    }
     used = mark;
-    fail_at = attempts = released = 0;
+    fail_list_at = pixel_lists = attempts = released = 0;
+    /* Fail each required key of the first native descriptor, then the
+     * first V57 descriptor; neither may silently shift FormatIndex. */
+    writes = 0;
+    assert(native_format(&p, p.width, p.height, fov));
+    size_t native_fields = writes;
+    const struct ios26_stream_format_spec *sp = sensor == 1 ? v57_back_specs : v57_front_specs;
+    writes = 0;
+    assert(v57_stream_format(sp, fov));
+    size_t v57_fields = writes;
+    for (size_t i = 1; i <= native_fields + v57_fields; i++) {
+        used = mark;
+        attempts = writes = 0;
+        fail_write = i <= native_fields ? i : 2 * native_fields + i;
+        assert(!build_stream_formats(&p, fov));
+        assert(writes == fail_write && attempts == (i <= native_fields ? 1 : 4));
+    }
+    used = mark;
+    fail_write = attempts = released = 0;
     CFArrayRef list = build_stream_formats(&p, fov);
     assert(list && list->kind == ARRAY && list->count == expected && released == expected);
     for (size_t i = 0; i < list->count; i++) {
@@ -142,7 +177,7 @@ static void check(uint32_t sensor, size_t expected) {
             assert(d->w == 2464 && d->h == 1764);
         }
         const object *e = d->extensions;
-        assert(e && e == colour_attachments() && e->count == 3);
+        assert(e && e == colour_attachments_for(0, d->pf, d->w, d->h) && e->count == 3);
         assert(!strcmp(get(e, "ColorPrimaries"), "ITU_R_709_2"));
         assert(!strcmp(get(e, "YCbCrMatrix"), "ITU_R_601_4"));
         assert(!strcmp(get(e, "TransferFunction"), "ITU_R_709_2"));
@@ -159,10 +194,22 @@ static void check(uint32_t sensor, size_t expected) {
 }
 
 int main(void) {
-    assert(colour_attachments() != NULL); /* Keep the singleton across arena rewinds. */
+    /* Force all four cached dictionaries to be created before rewinding the arena. */
+    CFDictionaryRef sdr = colour_attachments_for(0, PF_420F, 1920, 1080);
+    CFDictionaryRef video = colour_attachments_for(0, PF_X420, 1920, 1080);
+    CFDictionaryRef wide = colour_attachments_for(1, PF_XF20, 1920, 1080);
+    CFDictionaryRef wide_video = colour_attachments_for(1, PF_420V, 1080, 1920);
+    assert(sdr == colour_attachments_for(0, PF_420V, 640, 480));
+    assert(video != sdr && wide != sdr && wide_video != wide && wide_video != video);
+    assert(!strcmp(get(video, "ColorPrimaries"), "ITU_R_709_2"));
+    assert(!strcmp(get(video, "YCbCrMatrix"), "ITU_R_709_2"));
+    assert(!strcmp(get(wide, "ColorPrimaries"), "P3_D65"));
+    assert(!strcmp(get(wide, "YCbCrMatrix"), "ITU_R_601_4"));
+    assert(!strcmp(get(wide_video, "ColorPrimaries"), "P3_D65"));
+    assert(!strcmp(get(wide_video, "YCbCrMatrix"), "ITU_R_709_2"));
     assert(build_stream_formats(NULL, 0)->count == 0);
     check(1, 19);
     check(2, 30);
-    puts("PASS: 49 SDR descriptors, 49 creation failures, rear format 15 and 245 output lists");
+    puts("PASS: 49 SDR descriptors, 49 creation failures, rear format 15 and 245 output lists plus failures");
     return 0;
 }

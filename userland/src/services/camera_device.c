@@ -50,7 +50,7 @@
 #define CM_PTRAUTH_FUNC(disc)
 #endif
 #include "camera_isp.h"
-#include "camera_device_native.inc"
+#include "camera_pool_policy.h"
 
 void annibale_camera_say(const char *format, ...) __attribute__((format(printf, 1, 2)));
 
@@ -283,21 +283,7 @@ number_f(double v)
 	return CFNumberCreate(NULL, kCFNumberDoubleType, &v);
 }
 
-static void
-put(CFMutableDictionaryRef d, const char *key, CFTypeRef value)
-{
-	CFStringRef k = CFStringCreateWithCString(NULL, key, kCFStringEncodingUTF8);
-
-	CFDictionarySetValue(d, k, value);
-	CFRelease(k);
-	CFRelease(value);
-}
-
-static CFDictionaryRef
-new_dict(void)
-{
-	return CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-}
+#include "camera_device_properties.inc"
 
 static bool
 key_is(CFStringRef key, const char *name)
@@ -305,66 +291,6 @@ key_is(CFStringRef key, const char *name)
 	char buffer[128];
 
 	return CFStringGetCString(key, buffer, sizeof(buffer), kCFStringEncodingUTF8) && strcmp(buffer, name) == 0;
-}
-
-/* ---- what the device and the stream say they have ---------------------------------------------------- */
-
-struct prop {
-	const char *name, *type, *access;
-};
-
-static const struct prop stream_props[] = {
-	{ "PortType", "String", "ReadOnly" }, { "UniqueID", "String", "ReadOnly" }, { "NonLocalizedName", "String", "ReadOnly" },
-	{ "ModuleInfo", "Collection", "ReadOnly" }, { "SensorRawOutputBufferPoolRequirements", "Collection", "ReadOnly" },
-	{ "SupportedFormatsArray", "Collection", "ReadOnly" },
-	{ "MaxZoomFactor", "Number", "ReadOnly" }, { "SupportedColorSpaces", "Collection", "ReadOnly" },
-	{ "HasAutoFocusPositionSensor", "Boolean", "ReadOnly" }, { "Clock", "Clock", "ReadOnly" },
-	{ "PixelSize", "Number", "ReadOnly" }, { "FormatIndex", "Number", "ReadWrite" }, { "MinimumFrameRate", "Number", "ReadWrite" }, { "MaximumFrameRate", "Number", "ReadWrite" },
-	{ "MaximumAllowedFrameRate", "Number", "ReadWrite" }, { "VideoOutputConfigurations", "Collection", "ReadWrite" },
-	{ "VideoOutputsEnabled", "Collection", "ReadWrite" }, { "VideoOutputHandlers", "Collection", "WriteOnly" },
-	{ "DeferAdditionOfAttachments", "Boolean", "ReadWrite" },
-	{ "ColorSpace", "Number", "ReadWrite" }, { "ZoomFactor", "Number", "ReadWrite" },
-	{ "ExposureBias", "Number", "ReadWrite" }, { "DeviceOrientation", "Number", "ReadWrite" }, { "FlashMode", "String", "ReadWrite" },
-	{ "StillImageCaptureNow", "Collection", "WriteOnly" }, { "LockAENow", "Boolean", "WriteOnly" }, { "UnlockAENow", "Boolean", "WriteOnly" },
-	{ "LockAWBNow", "Boolean", "WriteOnly" }, { "UnlockAWBNow", "Boolean", "WriteOnly" }, { "MaxIntegrationTime", "Number", "ReadWrite" },
-	{ "AEMaxGain", "Number", "ReadWrite" }, { "AEMinGain", "Number", "ReadWrite" }, { "FaceDetectionEnabled", "Boolean", "ReadWrite" },
-	{ "FaceDetectionConfiguration", "Collection", "ReadWrite" },
-	{ "VideoRecordingInProgress", "Boolean", "ReadWrite" }, { "MemoryPoolID", "Number", "ReadWrite" },
-	{ "ChromaNoiseReductionEnabled", "Boolean", "ReadWrite" }, { "TemporalNoiseReductionEnabled", "Boolean", "ReadWrite" },
-	{ "MultipleOutputSupportEnabled", "Boolean", "ReadWrite" }, { "VideoOutputsColorInfo", "Collection", "ReadOnly" },
-	{ "GeometricDistortionCorrectedRects", "Collection", "ReadOnly" },
-	{ "RegionOfInterestForCameraControls", "Collection", "ReadWrite" }, { "AEMeteringMode", "Number", "ReadWrite" },
-	{ "MaxFrameCoalescingDuration", "Number", "ReadWrite" }, { "LimitAERange", "Boolean", "ReadWrite" },
-	{ "TimeMachineSuspendNow", "Boolean", "WriteOnly" }, { "TimeMachineResumeNow", "Boolean", "WriteOnly" },
-	/* focus (the wide camera's lens motor; see af_frame()) */
-	{ "AutoFocusNow", "Collection", "WriteOnly" }, { "ContinuousAutoFocusNow", "Collection", "WriteOnly" },
-	{ "FocusNow", "Collection", "WriteOnly" }, { "PeakTrackingFocusNow", "Collection", "WriteOnly" },
-	{ "LockAFNow", "Boolean", "WriteOnly" }, { "ManualFocusNow", "Collection", "WriteOnly" },
-	{ "AFWindowParams", "Collection", "ReadWrite" }, { "AutoFocusMode", "Number", "ReadWrite" },
-	{ "AFPeakPredictionEnabled", "Boolean", "ReadWrite" }, { "AFSearchPositions", "Collection", "ReadWrite" },
-	{ "AFEarlyOutParams", "Collection", "ReadWrite" },
-}, device_props[] = {
-	{ "StreamArray", "Collection", "ReadOnly" }, { "Clock", "Clock", "ReadOnly" }, { "ClientIsActive", "Boolean", "ReadWrite" },
-	{ "SupportedSynchronizedStreamsGroups", "Collection", "ReadOnly" }, { "MemoryPoolID", "Number", "ReadWrite" },
-}, torch_props[] = {
-	{ "PortType", "String", "ReadOnly" }, { "UniqueID", "String", "ReadOnly" }, { "NonLocalizedName", "String", "ReadOnly" },
-	{ "ModuleInfo", "Collection", "ReadOnly" }, { "SupportedFormatsArray", "Collection", "ReadOnly" },
-	{ "Clock", "Clock", "ReadOnly" }, { "TorchLevel", "Number", "ReadWrite" },
-};
-
-static CFDictionaryRef
-supported(const struct prop *p, size_t n)
-{
-	CFMutableDictionaryRef all = (CFMutableDictionaryRef)new_dict();
-
-	for (size_t i = 0; i < n; i++) {
-		CFMutableDictionaryRef one = (CFMutableDictionaryRef)new_dict();
-
-		put(one, "PropertyType", CFStringCreateWithCString(NULL, p[i].type, kCFStringEncodingUTF8));
-		put(one, "ReadWriteStatus", CFStringCreateWithCString(NULL, p[i].access, kCFStringEncodingUTF8));
-		put(all, p[i].name, one);
-	}
-	return all;
 }
 
 /* ---- the formats ----------------------------------------------------------------------------------- */
@@ -381,6 +307,7 @@ struct output {
 	bool            enabled;
 	void *          handler;                /* a block: ^(CVPixelBufferRef, CMTime) */
 	bool            said_shape;
+	uint32_t        last_w, last_h, last_pf;
 	uint64_t        delivered, refused;
 	CVPixelBufferRef held[HELD];            /* the pictures given last, kept from the pool (see deliver) */
 	unsigned        held_next;
@@ -389,31 +316,12 @@ struct output {
 
 static void let_go(struct output *out);
 
-#define OUTPUTS 6
+#define OUTPUTS 7
 static const char *const output_names[OUTPUTS] = {
-	"PrimaryScaler", "SecondaryScaler", "StillImage",
+	"PrimaryScaler", "SecondaryScaler", "IntermediateTap", "StillImage",
 	"StillImageQuadra", "StillImageRaw", "Depth"
 };
-#define PICTURE_OUTPUTS 4               /* the first four: YCbCr pictures, of colour_attachments() */
-
-/* sRGB as CMCapture tags it (AVCaptureColorSpace_sRGB): BT.709 primaries and transfer, BT.601 matrix */
-static CFDictionaryRef
-colour_attachments(void)
-{
-	static CFDictionaryRef attachments;
-	static dispatch_once_t once;
-
-	dispatch_once(&once, ^{
-		const void *keys[] = { kCVImageBufferColorPrimariesKey, kCVImageBufferYCbCrMatrixKey,
-		    kCVImageBufferTransferFunctionKey };
-		const void *values[] = { kCVImageBufferColorPrimaries_ITU_R_709_2, kCVImageBufferYCbCrMatrix_ITU_R_601_4,
-		    kCVImageBufferTransferFunction_ITU_R_709_2 };
-
-		attachments = CFDictionaryCreate(NULL, keys, values, 3, &kCFTypeDictionaryKeyCallBacks,
-		    &kCFTypeDictionaryValueCallBacks);
-	});
-	return attachments;
-}
+#define PICTURE_OUTPUTS 5               /* the first five: YCbCr pictures, of colour_attachments_for() */
 
 #define MAX_ZOOM                16      /* (the most the iPhone's wide camera zooms digitally) */
 /*
@@ -437,6 +345,7 @@ enum camera_stream_state {
 	CAM_STREAM_ACTIVE  = 2,
 	CAM_STREAM_FAULTED = 3,
 };
+#include "camera_device_native.inc"
 
 /* how a focus search goes, as CMCapture asks (AFSearchPositions, AFEarlyOutParams, AFPeakPredictionEnabled) */
 #define AF_POSITIONS    16
@@ -467,7 +376,9 @@ struct stream {
 	pthread_mutex_t metadata_lock;  /* (not `lock': AddAttachmentsToSampleBuffer may come while a frame is given out) */
 	unsigned        stills_wanted;  /* photographs asked for by StillImageCaptureNow, not yet given */
 	int             format_index;
-	double          min_fps, max_fps;
+	_Atomic int32_t color_space;
+	double          min_fps, max_fps, max_allowed_fps;
+	struct annibale_cam_pool_state pool_state;
 	_Atomic float   zoom;           /* ZoomFactor: the picture is the middle 1/zoom of the sensor each way */
 	/*
 	 * ExposureBias: the exposure the user asked for over AE's, 2^EV in 1/256ths, 1 to 65535 -- as
@@ -494,9 +405,7 @@ struct stream {
 	bool            worker_started;
 	int             torch;
 	int             flash_mode;     /* 0 ForceFlashOff, 1 ForceFlashOn, 2 Auto */
-	bool            still_flash_wanted;
-	bool            still_redeye_wanted;
-	bool            flash_lit;
+	bool            still_flash_wanted, still_redeye_wanted, flash_lit, recording_in_progress;
 	float           last_lux, last_cct;
 	uint64_t        frames, stills_given;
 };
@@ -519,8 +428,9 @@ output_index(CFStringRef name)
 }
 
 static CFDictionaryRef stream_module_info(const struct stream *s);
-static CFDictionaryRef stream_raw_pool_requirements(const struct stream *s);
-static CFDictionaryRef stream_gdc_rects(const struct stream *s);
+static CFDictionaryRef stream_raw_pool_requirements(const struct stream *s), stream_gdc_rects(const struct stream *s);
+static bool stream_copy_recording_prop(struct stream *s, CFStringRef key, CFTypeRef *value_out),
+    stream_set_recording_prop(struct stream *s, CFStringRef key, CFTypeRef value);
 
 static OSStatus
 stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocator, void *out)
@@ -649,15 +559,19 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 		value = d;
 	} else if (key_is(key, "VideoOutputsColorInfo")) {
 		/*
-		 * The colour of each picture output, as its buffers' attachments: BWMultiStreamCameraSourceNode
-		 * compares a still image output's with the colour space it asked for before it makes its buffer
-		 * pools, and the session does not start when they differ.
+		 * Per-output color attachments matching deliver(): HD video-range outputs report BT.709
+		 * matrix while full-range and SD outputs report BT.601.
 		 */
 		CFMutableDictionaryRef d = (CFMutableDictionaryRef)new_dict();
 
+		pthread_mutex_lock(&s->lock);
+		int32_t cs = atomic_load(&s->color_space);
 		for (int i = 0; i < PICTURE_OUTPUTS; i++) {
-			put(d, output_names[i], CFRetain(colour_attachments()));
+			uint32_t pf, w, h;
+			output_config_geometry(s->out[i].config, &pf, &w, &h);
+			put(d, output_names[i], CFRetain(colour_attachments_for(cs, pf, w, h)));
 		}
+		pthread_mutex_unlock(&s->lock);
 		value = d;
 	} else if (key_is(key, "SupportedPropertiesDictionary")) {
 		value = CFRetain(s->supported);
@@ -675,7 +589,7 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 		value = number_i(s->device_orientation);
 		pthread_mutex_unlock(&s->lock);
 	} else if (key_is(key, "ColorSpace")) {
-		value = number_i(0);
+		value = number_i(atomic_load(&s->color_space));
 	} else if (key_is(key, "FlashMode")) {
 		pthread_mutex_lock(&s->lock);
 		int fm = s->flash_mode;
@@ -687,7 +601,7 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 		pthread_mutex_lock(&s->lock);
 		value = stream_gdc_rects(s);
 		pthread_mutex_unlock(&s->lock);
-	} else {
+	} else if (!stream_copy_recording_prop(s, key, &value)) {
 		say_once("stream: no answer for", key, NULL);
 		return ERR_NOT_AVAILABLE;
 	}
@@ -807,6 +721,7 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		say_once("stream: set", key, value);
 		return 0;
 	}
+	if (stream_set_recording_prop(s, key, value)) return 0;
 	if (key_is(key, "VideoOutputConfigurations") || key_is(key, "VideoOutputsEnabled") || key_is(key, "VideoOutputHandlers")) {
 		bool configs = key_is(key, "VideoOutputConfigurations"), enabled = key_is(key, "VideoOutputsEnabled");
 
@@ -937,6 +852,18 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 	}
 	if (key_is(key, "DeviceOrientation")) {
 		device_orientation_set(s, value);
+		return 0;
+	}
+	if (key_is(key, "ColorSpace")) {
+		int32_t cs = 0;
+		if (value == NULL || CFGetTypeID(value) != CFNumberGetTypeID() ||
+		    !CFNumberGetValue((CFNumberRef)value, kCFNumberSInt32Type, &cs)) {
+			return ERR_PARAM;
+		}
+		int32_t prev = atomic_exchange(&s->color_space, cs);
+		if (prev != cs) {
+			say("stream: color space %d", (int)cs);
+		}
 		return 0;
 	}
 	if (key_is(key, "StillImageCaptureNow")) {
@@ -1130,32 +1057,39 @@ static const struct device_vtable device_vtable = { NULL, &device_base, &device_
 /* The vendor's device create function (as H10ISPCaptureDeviceCreate / H16ISP is called). */
 OSStatus annibale_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, CMBaseObjectRef *out);
 
+/* The camera graph and a torch-only client can perform their first probe
+ * simultaneously. Publish the complete set of resolved functions once. */
+static bool camera_available;
+
+static void
+camera_resolve_once(void)
+{
+	camera_available = find_functions();
+}
+
 OSStatus
 annibale_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, CMBaseObjectRef *out)
 {
-	static bool found, usable;
+	static pthread_once_t once = PTHREAD_ONCE_INIT;
 	CMBaseObjectRef device = NULL, stream[MAX_STREAMS] = { NULL };
 	CFIndex nstreams = 0;
 	struct device *d;
 
 	(void)options;
-	if (out != NULL) {
-		*out = NULL;
+	if (out == NULL) {
+		return ERR_UNSUPPORTED;
 	}
-	if (!found) {
-		found = true;
-		usable = find_functions();
-	}
-	if (!usable || out == NULL) {
+	*out = NULL;
+	if (pthread_once(&once, camera_resolve_once) != 0 || !camera_available) {
 		return ERR_UNSUPPORTED;
 	}
 	for (unsigned i = 0; i < sizeof(cameras) / sizeof(cameras[0]); i++) {
 		struct annibale_camera_profile profile;
 		int torch_fd = cameras[i].sensor == 1 ? open("/dev/annibale-torch", O_RDWR) : -1;
-		int fd = camera_native_open(cameras[i].sensor, &profile);
+		int fd = camera_native_open(cameras[i].sensor, &profile, NULL);
 		for (int attempt = 0; fd < 0 && errno == EBUSY && attempt < 10; attempt++) {
 			usleep(100000);
-			fd = camera_native_open(cameras[i].sensor, &profile);
+			fd = camera_native_open(cameras[i].sensor, &profile, NULL);
 		}
 
 		if (fd < 0 && torch_fd < 0) {
@@ -1187,10 +1121,16 @@ annibale_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options,
 	memset(d, 0, sizeof(*d));
 	d->streams = CFArrayCreate(NULL, (const void **)stream, nstreams, &kCFTypeArrayCallBacks);
 	for (CFIndex i = 0; i < nstreams; i++) {
-		all_streams[i] = stream[i];
 		CFRelease(stream[i]);
 	}
-	d->supported = supported(device_props, sizeof(device_props) / sizeof(device_props[0]));
+	if (d->streams != NULL) {
+		d->supported = supported(device_props, sizeof(device_props) / sizeof(device_props[0]));
+	}
+	if (d->streams == NULL || d->supported == NULL) {
+		/* device_finalize releases the array and its streams, if retained. */
+		CFRelease(device);
+		return ERR_NOT_AVAILABLE;
+	}
 	*out = device;
 	say("the device made: %ld streams", (long)nstreams);
 	return 0;

@@ -406,8 +406,9 @@ void rwa_depth_stencil_destroy(struct rwa_depth_stencil *state);
  *     is legal and is the one exception, because the parameter exists whatever the
  *     predicate says and a pipeline whose constants make it false may configure nothing
  *     there (docs/air.md 3.1, and six of QuartzCore's 46 attributes are such).
- *   - a format whose converted type is not the type the shader declared: an integer
- *     format for a `float` member or a normalised one for a `uint` member. This is what
+ *   - a format whose converted type is not the type the shader declared: a 32-bit integer
+ *     format for a `float` member (8- and 16-bit ones are widened, as Metal does), a
+ *     normalised one for a `uint` member, or an integer of the other sign. This is what
  *     air_vertex_attribute.base_type is for, and why the frontend keeps INT and UINT
  *     apart although `int4` and `uint4` are the same <4 x i32>.
  *   - MTLVertexFormatInt1010102Normalized, UInt1010102Normalized, and the two formats
@@ -817,6 +818,9 @@ struct rwa_draw {
 int rwa_render_clear(struct rwa_device *, const struct rwa_draw *, char *, size_t);
 int rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
 		    char *why, size_t why_size);
+unsigned rwa_render_fbfetch_targets(const struct rwa_render *render);
+int rwa_texture_copy_stencil(struct rwa_texture *src, struct rwa_texture *dst,
+			     char *why, size_t why_size);
 
 /* A texture over a buffer the caller holds (-newTextureWithDescriptor:offset:bytesPerRow:), 2D with
  * one level and one sample. Its bytes are copied from the buffer when it is made and at every

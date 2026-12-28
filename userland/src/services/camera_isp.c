@@ -1,7 +1,7 @@
 /*
- * The cameras' frames made into pictures by the processor (see camera_isp.h): one pixel per 2x2
- * cell, the nearest cell for each pixel of the picture (previews), or every pixel by bilinear
- * demosaic (stills); per pixel, in this order: the black level off, lens shading (a grid of gains per
+ * The cameras' frames made into pictures by the processor (see camera_isp.h): green-guided
+ * demosaic for video, complete Bayer cells for reduced previews, bilinear demosaic for stills.
+ * Per pixel, in this order: the black level off, lens shading (a grid of gains per
  * colour, when there is one), the white balance's and AE's gains, the colour matrix (identity until
  * one is set), AE's tone curve, sRGB's curve. Grey-world white balance; no noise reduction yet. The
  * colour matrix and the lens shading can come from the camera's own tuning (isp_load_tuning(),
@@ -10,6 +10,7 @@
 #include <arm_neon.h>
 #include <fcntl.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -43,6 +44,7 @@ isp_init(struct isp *isp)
 	isp->wb[0] = isp->wb[1] = isp->wb[2] = 1;
 	isp->digital = 1;
 	isp->bias = 1;
+	isp->mains_hz = 50;
 	isp->zoom = 1;
 	for (int i = 0; i < 3; i++) {
 		isp->ccm[i][i] = 1;
@@ -237,6 +239,57 @@ isp_measure(const struct isp *isp, const struct annibale_camera_frame *f, const 
 }
 
 /*
+ * Where the mains are 60 Hz, by the region's ISO 3166 code: Wikipedia, "Mains electricity by country",
+ * read on 2026-12-25. Everywhere else 50 Hz, as in China, where this phone is sold; Japan has both.
+ */
+uint32_t
+isp_mains_hz(const char *region)
+{
+	static const char sixty[] = "AG AI AS BL BM BR BS BZ CA CO CR CU DO EC FM GT GU HN HT KN KP KR KY MF MH MS MX NI PA PE PH "
+	    "PR PW SA SR SV SX TC TT TW US VE VG VI ";
+
+	for (const char *p = sixty; region != NULL && strlen(region) == 2 && *p != 0; p += 3) {
+		if (p[0] == region[0] && p[1] == region[1]) {
+			return 60;
+		}
+	}
+	return 50;
+}
+
+/*
+ * A lamp on the mains flashes twice a period. The rows of a frame are exposed one after another, so
+ * unless each sees whole flashes (of FLASH lines) the picture has dark stripes. The longest exposure
+ * of whole flashes within LINES; LINES itself when it is shorter than one flash. An exposure up to 1 %
+ * short of whole flashes counts as whole: at 60 Hz the frame's whole length is 0.5 % short of four.
+ */
+static uint32_t
+whole_flashes(double flash, uint32_t lines)
+{
+	double count = floor(lines * 1.01 / flash);
+	uint32_t whole = (uint32_t)(count * flash + 0.5);
+
+	return count < 1 || whole > lines ? lines : whole;
+}
+
+/*
+ * The exposure that is to follow NOW, of whole flashes within LINES. Where one more flash only just
+ * fits, it stays as it is until WANT, the exposure without that limit, is 10 % past it: the light
+ * wavering there would otherwise change the noise and the blur back and forth.
+ */
+static uint32_t
+steady_lines(double flash, uint32_t now, uint32_t lines, double want)
+{
+	uint32_t whole = whole_flashes(flash, lines);
+
+	if (whole > now && now * 1.01 >= flash && whole_flashes(flash, now) == now) {
+		uint32_t past = whole_flashes(flash, want / 1.1 < lines ? (uint32_t)(want / 1.1) : lines);
+
+		return past > now ? past : now;
+	}
+	return whole;
+}
+
+/*
  * The picture's middle grey (the key: green's log average, lens-shaded) towards 18 % of white (times
  * the exposure bias asked for), unless
  * that would put 1 % of the picture into white (then down to half of it, the tone curve's drc making
@@ -244,7 +297,8 @@ isp_measure(const struct isp *isp, const struct annibale_camera_frame *f, const 
  * sRGB, as the gamma here does. The log average: the scene in stops as exposure counts them, so that a
  * lamp or a window in it does not darken the rest as it would a mean's. The exposure, longest first:
  * the frame's lines at the shortest frame, then gain to 16x, then frames up to max_frame_lines, then
- * gain to the most; beyond that, digital gain (up to 4x).
+ * gain to the most; beyond that, digital gain (up to 4x). Lines given up for whole flashes of the
+ * lamps are made up for by gain.
  */
 bool
 isp_ae(struct isp *isp, const struct annibale_camera_frame *f, const struct isp_stats *s, struct annibale_camera_command *c)
@@ -258,7 +312,7 @@ isp_ae(struct isp *isp, const struct annibale_camera_frame *f, const struct isp_
 	double bright = s->bright * isp->digital;
 	uint32_t fast = f->frame_lines_min - f->margin, longest = isp->max_frame_lines ? isp->max_frame_lines : 2 * f->frame_lines_min;
 	uint32_t lines, gain, frame_lines = 0;
-	double digital = 1, drc;
+	double digital = 1, drc, flash = 1e9 / (2.0 * isp->mains_hz) / f->line_ns;
 
 	/*
 	 * As Qualcomm's ADRC does, on this frame's picture: where the highlights keep the exposure short of
@@ -282,30 +336,27 @@ isp_ae(struct isp *isp, const struct annibale_camera_frame *f, const struct isp_
 		ratio = 0.9 * white / bright > target / mean * 0.5 ? 0.9 * white / bright : target / mean * 0.5;
 	}
 	ratio = ratio < 0.25 ? 0.25 : ratio > 4 ? 4 : ratio;
-	if (ratio > 0.94 && ratio < 1.06) {
+	if (ratio > 0.94 && ratio < 1.06 && whole_flashes(flash, f->exposure_lines) == f->exposure_lines) {
 		return false;
 	}
 	double damp = (ratio < 0.5 || ratio > 2.0) ? 0.85 : 0.7;
 	want = now * pow(ratio, damp);
-	if (want <= fast) {
-		lines = want < 4 ? 4 : (uint32_t)want;
-		gain = f->gain_unity;
-	} else if (want <= (double)fast * 16) {
-		lines = fast;
-		gain = (uint32_t)(want / fast * f->gain_unity);
+	if (want <= (double)fast * 16) {
+		lines = steady_lines(flash, f->exposure_lines, want < 4 ? 4 : want < fast ? (uint32_t)want : fast, want);
 	} else {
 		lines = (uint32_t)(want / 16);
 		lines = lines > longest - f->margin ? longest - f->margin : lines < fast ? fast : lines;
-		frame_lines = lines + f->margin;
-		double g = want / lines;
-
-		if (g > (double)f->gain_max / f->gain_unity) {
-			digital = g / ((double)f->gain_max / f->gain_unity);
-			digital = digital > 4 ? 4 : digital;
-			g = (double)f->gain_max / f->gain_unity;
-		}
-		gain = (uint32_t)(g * f->gain_unity);
+		lines = steady_lines(flash, f->exposure_lines, lines, want / 16);
 	}
+	if (lines > fast) {
+		frame_lines = lines + f->margin;
+	}
+	double g = want / lines, most = (double)f->gain_max / f->gain_unity;
+	if (g > most) {
+		digital = g / most > 4 ? 4 : g / most;
+		g = most;
+	}
+	gain = g < 1 ? f->gain_unity : (uint32_t)(g * f->gain_unity);
 	isp->digital = (float)digital;
 	isp->asked_lines = lines;
 	isp->asked_gain = gain;
@@ -493,164 +544,34 @@ lsc_at(const struct isp *isp, float u, float v, float g[3])
 	}
 }
 
-/*
- * A line of cells (cy) as R, G, B above black, lens-shaded: what the magnified picture is made of,
- * each line made once for the two or three lines of the picture between it and the next.
- */
-struct x_sample {
-	uint32_t left, right;          /* channel offsets in the source RGB row */
-	float weight;
-};
+#include "camera_isp_video.inc"
 
-struct cell_lines {
-	struct x_sample *horizontal;
-	uint32_t x0, y0, cw, ch;
-	uint32_t first_cell, last_cell;
-	int32_t         cy[2];          /* which line each holds (-1: none) */
-	float           *rgb[2];        /* 3 floats a cell */
-	float           *vert;          /* the two blended top to bottom, once a line */
-};
-
-static void
-cell_line(const struct isp *isp, const struct annibale_camera_frame *f, const uint8_t *raw, uint32_t cy, int r, int b,
-    const struct cell_lines *lines, float *out)
-{
-	uint32_t cells_w = f->width / 2, cells_h = f->height / 2;
-	const uint8_t *top = raw + (size_t)cy * 2 * f->stride;
-	float row[3][LSC_W];
-
-	if (isp->lsc.on) {
-		/* (the grid's line here, once: across the line only x changes) */
-		float gy = cells_h > 1 ? (float)cy / (cells_h - 1) * (LSC_H - 1) : 0;
-		int y = (int)gy > LSC_H - 2 ? LSC_H - 2 : (int)gy;
-		float fy = gy - y;
-
-		for (int c = 0; c < 3; c++) {
-			for (int x = 0; x < LSC_W; x++) {
-				row[c][x] = isp->lsc.gain[c][y][x] * (1 - fy) + isp->lsc.gain[c][y + 1][x] * fy;
-			}
-		}
-	}
-	for (uint32_t cx = lines->first_cell; cx <= lines->last_cell; cx++) {
-		int v[4], g = 0;
-		float gains[3] = { 1, 1, 1 };
-
-		cell(top, f->stride, cx, f->black, v);
-		for (int j = 0; j < 4; j++) {
-			g += j != r && j != b ? v[j] : 0;
-		}
-		if (isp->lsc.on) {
-			float gx = cells_w > 1 ? (float)cx / (cells_w - 1) * (LSC_W - 1) : 0;
-			int x = (int)gx > LSC_W - 2 ? LSC_W - 2 : (int)gx;
-			float fx = gx - x;
-
-			for (int c = 0; c < 3; c++) {
-				gains[c] = row[c][x] + (row[c][x + 1] - row[c][x]) * fx;
-			}
-		}
-		out[3 * cx] = v[r] * gains[0];
-		out[3 * cx + 1] = g * 0.5f * gains[1];
-		out[3 * cx + 2] = v[b] * gains[2];
-	}
-}
-
-/* the cells of line cy, made into one of the two slots unless one has them (keeping `keep''s) */
-static const float *
-cells_of(const struct isp *isp, const struct annibale_camera_frame *f, const uint8_t *raw, uint32_t cy, int r, int b,
-    struct cell_lines *lines, int32_t keep)
-{
-	for (int i = 0; i < 2; i++) {
-		if (lines->cy[i] == (int32_t)cy) {
-			return lines->rgb[i];
-		}
-	}
-	int slot = lines->cy[0] == keep ? 1 : 0;
-
-	cell_line(isp, f, raw, cy, r, b, lines, lines->rgb[slot]);
-	lines->cy[slot] = (int32_t)cy;
-	return lines->rgb[slot];
-}
-
-/* one line of the picture as 8-bit R, G, B (lines: the cells made for the line before, kept) */
 static void
 render_line(const struct isp *isp, const struct annibale_camera_frame *f, const uint8_t *raw, uint32_t width, uint32_t height,
-    uint32_t row, uint8_t *rgb, struct cell_lines *lines)
+    uint32_t row, uint8_t *rgb, struct video_lines *lines)
 {
+	if (isp->turned) row = height - 1 - row;
+	if (lines->map) {
+		video_render_line(isp, f, raw, width, height, row, rgb, lines);
+		return;
+	}
+	/* A reduced preview can use one complete Bayer cell per destination pixel. */
 	uint32_t x0 = lines->x0, y0 = lines->y0, cw = lines->cw, ch = lines->ch;
 	uint32_t cells_w = f->width / 2, cells_h = f->height / 2;
 	int r, b;
-	struct pipe p;
-
 	cell_places(f->bayer, &r, &b);
-	pipe_init(isp, &p, f->black);
-	if (isp->turned) {
-		row = height - 1 - row;         /* (and each line from its end, below) */
-	}
-	if (lines->horizontal != NULL) {
-		/*
-		 * Magnified (the zoom): each pixel between the four cells around it. The nearest cell blown up
-		 * to a square of pixels showed every cell's own colour, its noise and the colours a 2x2 cell
-		 * gets wrong at an edge, as coloured dots.
-		 */
-		float fy = y0 + (row + 0.5f) * ch / height - 0.5f, ty;
-		uint32_t cy0 = fy < 0 ? 0 : (uint32_t)fy, cy1;
-
-		cy0 = cy0 > cells_h - 1 ? cells_h - 1 : cy0;
-		cy1 = cy0 + 1 > cells_h - 1 ? cells_h - 1 : cy0 + 1;
-		ty = fy < (float)cy0 ? 0 : fy - cy0;
-		const float *a = cells_of(isp, f, raw, cy0, r, b, lines, -1);
-		const float *c1 = cells_of(isp, f, raw, cy1, r, b, lines, (int32_t)cy0);
-		/*
-		 * The two cell lines are blended top to bottom once for the whole line, so each pixel's
-		 * colour is one lerp across cells instead of three. And since the colour matrix is a
-		 * linear map, a run of pixels between the same two cells (a `sample->left' that does not
-		 * change) shares one pair of line equations: out[c] = curve(m_c.A + m_c.D * tx), where
-		 * every pixel used to lerp twice and apply the matrix in full.
-		 */
-		float *vert = lines->vert;
-		uint32_t i0 = lines->first_cell * 3, n = (lines->last_cell - lines->first_cell + 1) * 3;
-		uint8_t *dst = rgb + (isp->turned ? 3 * (width - 1) : 0);
-		const int dstep = isp->turned ? -3 : 3;
-		const float32x4_t red = { p.m[0][0], p.m[1][0], p.m[2][0], 0 };
-		const float32x4_t green = { p.m[0][1], p.m[1][1], p.m[2][1], 0 };
-		const float32x4_t blue = { p.m[0][2], p.m[1][2], p.m[2][2], 0 };
-
-		for (uint32_t i = 0; i < n; i++) {
-			vert[i] = a[i0 + i] + (c1[i0 + i] - a[i0 + i]) * ty;
-		}
-		for (uint32_t x = 0; x < width;) {
-			const struct x_sample *sample = &lines->horizontal[x];
-			const float *v = vert + sample->left - i0;
-			uint32_t d = sample->right - sample->left, xe = x + 1;
-
-			while (xe < width && lines->horizontal[xe].left == sample->left) {
-				xe++;
-			}
-			float32x4_t ve = vfmaq_n_f32(vmulq_n_f32(green, v[1]), red, v[0]);
-			ve = vfmaq_n_f32(ve, blue, v[2]);
-			float32x4_t vg = vfmaq_n_f32(vmulq_n_f32(green, v[d + 1] - v[1]), red, v[d] - v[0]);
-			vg = vfmaq_n_f32(vg, blue, v[d + 2] - v[2]);
-
-			for (; x < xe; x++, dst += dstep) {
-				float32x4_t colour = vfmaq_n_f32(ve, vg, lines->horizontal[x].weight);
-				int32x4_t at = vcvtq_s32_f32(vaddq_f32(colour, vdupq_n_f32(0.5f)));
-
-				at = vmaxq_s32(at, vdupq_n_s32(0));
-				at = vminq_s32(at, vdupq_n_s32(LUT_WHITE + 3));
-				dst[0] = isp->gamma[vgetq_lane_s32(at, 0)];
-				dst[1] = isp->gamma[vgetq_lane_s32(at, 1)];
-				dst[2] = isp->gamma[vgetq_lane_s32(at, 2)];
-			}
-		}
-		return;
-	}
-	uint32_t cy = y0 + (uint32_t)((uint64_t)row * ch / height);
+	/* Sample the centre of each footprint. Keep the horizontal step in Q32
+	 * so the last column stays in phase on non-integral reductions. */
+	uint32_t cy = y0 + (uint32_t)(((uint64_t)row * ch + ch / 2) / height);
+	if (cy >= cells_h) cy = cells_h - 1;
 	const uint8_t *top = raw + (size_t)cy * 2 * f->stride;
-	uint64_t step = ((uint64_t)cw << 16) / width, at = (uint64_t)x0 << 16;
+	uint64_t step = (((uint64_t)cw << 32) + width - 1) / width;
+	uint64_t at = ((uint64_t)x0 << 32) + step / 2;
 	float v_pos = cells_h > 1 ? (float)cy / (cells_h - 1) : 0, gains[3] = { 1, 1, 1 };
 
 	for (uint32_t x = 0; x < width; x++, at += step) {
-		uint32_t cx = (uint32_t)(at >> 16);
+		uint32_t cx = (uint32_t)(at >> 32);
+		if (cx >= cells_w) cx = cells_w - 1;
 		int v[4], g = 0;
 
 		cell(top, f->stride, cx, f->black, v);
@@ -660,62 +581,28 @@ render_line(const struct isp *isp, const struct annibale_camera_frame *f, const 
 		if (isp->lsc.on) {
 			lsc_at(isp, cells_w > 1 ? (float)cx / (cells_w - 1) : 0, v_pos, gains);
 		}
-		pixel(isp, &p, v[r] * gains[0], g * 0.5f * gains[1], v[b] * gains[2], rgb + 3 * (isp->turned ? width - 1 - x : x));
+		pixel(isp, &lines->pipe, v[r] * gains[0], g * 0.5f * gains[1], v[b] * gains[2], rgb + 3 * (isp->turned ? width - 1 - x : x));
 	}
-}
-
-/* A worker uses the same source columns for every row in its output slice. */
-static struct cell_lines
-thread_cell_lines(const struct isp *isp, const struct annibale_camera_frame *f, uint32_t width, uint32_t height)
-{
-	static __thread void *storage;
-	static __thread size_t capacity;
-	struct cell_lines lines = { .cy = { -1, -1 } };
-	size_t cells = f->width / 2, row_bytes = cells * 3 * sizeof(float);
-	size_t need = 3 * row_bytes + width * sizeof(struct x_sample);
-
-	crop(isp, f, width, height, &lines.x0, &lines.y0, &lines.cw, &lines.ch);
-	if (lines.cw >= width || lines.ch >= height)
-		return lines;
-	if (need > capacity) {
-		void *resized = realloc(storage, need);
-		if (resized == NULL)
-			return lines;
-		storage = resized;
-		capacity = need;
-	}
-	lines.horizontal = storage;
-	lines.rgb[0] = (float *)(lines.horizontal + width);
-	lines.rgb[1] = lines.rgb[0] + 3 * cells;
-	lines.vert = lines.rgb[1] + 3 * cells;
-	for (uint32_t x = 0; x < width; x++) {
-		float fx = lines.x0 + (x + 0.5f) * lines.cw / width - 0.5f;
-		uint32_t left = fx < 0 ? 0 : (uint32_t)fx;
-		left = left >= cells ? (uint32_t)cells - 1 : left;
-		uint32_t right = left + 1 < cells ? left + 1 : left;
-
-		lines.horizontal[x] = (struct x_sample){ 3 * left, 3 * right, fx < (float)left ? 0 : fx - left };
-	}
-	/* The interpolation endpoints include the neighbouring cells at both crop edges. */
-	lines.first_cell = lines.horizontal[0].left / 3;
-	lines.last_cell = lines.horizontal[width - 1].right / 3;
-	return lines;
 }
 
 /*
- * Two lines of 8-bit R, G, B as NV12 (BT.601's matrix, which CoreVideo's 420f and 420v and
- * tools/camraw.py take): each pixel's Y (y1 NULL: the second line has none, the picture's last of an
- * odd height), each 2x2's Cb and Cr from the sum of its four. The coefficients in 1/65536ths, video
- * range's scaled to its 219 steps of luma (16 to 235) and 224 of chroma (16 to 240); every value
- * rounded to the nearest step, so that the primaries come back within one step of 0 and 255 (red's and
- * blue's cannot be exact: no 8-bit Y, Cb, Cr is both).
+ * Two lines of 8-bit R, G, B as NV12 (BT.601 for 420f/SD or BT.709 for HD video-range 420v):
+ * each pixel's Y (y1 NULL: the second line has none, the picture's last of an odd height), each
+ * 2x2's Cb and Cr from the sum of its four. The coefficients in 1/65536ths, video range's scaled
+ * to its 219 steps of luma (16 to 235) and 224 of chroma (16 to 240); every value rounded to the
+ * nearest step, so that the primaries come back within one step of 0 and 255 (red's and blue's
+ * cannot be exact: no 8-bit Y, Cb, Cr is both).
  */
 static void
-nv12_pair(const uint8_t *rgb0, const uint8_t *rgb1, uint32_t width, uint8_t *y0, uint8_t *y1, uint8_t *uv, bool video_range)
+nv12_pair(const uint8_t *rgb0, const uint8_t *rgb1, uint32_t width, uint8_t *y0, uint8_t *y1, uint8_t *uv,
+    bool video_range, bool bt709)
 {
-	static const int32_t full[9] = { 19595, 38470, 7471, -11058, -21710, 32768, 32768, -27439, -5329 };
-	static const int32_t video[9] = { 16829, 33039, 6416, -9714, -19070, 28784, 28784, -24103, -4681 };
-	const int32_t *k = video_range ? video : full;
+	static const int32_t bt601_full[9] = { 19595, 38470, 7471, -11058, -21710, 32768, 32768, -27439, -5329 };
+	static const int32_t bt601_video[9] = { 16829, 33039, 6416, -9714, -19070, 28784, 28784, -24103, -4681 };
+	static const int32_t bt709_full[9] = { 13933, 46871, 4732, -7509, -25259, 32768, 32768, -29763, -3005 };
+	static const int32_t bt709_video[9] = { 11966, 40254, 4064, -6596, -22188, 28784, 28784, -26145, -2639 };
+	const int32_t *k = bt709 ? (video_range ? bt709_video : bt709_full) :
+	    (video_range ? bt601_video : bt601_full);
 	int32_t oy = (video_range ? 16 << 16 : 0) + (1 << 15);
 
 	for (int l = 0; l < 2; l++) {
@@ -826,23 +713,32 @@ isp_expand_10bit_plane(uint8_t *plane, size_t stride, uint32_t width, uint32_t h
 }
 
 void
-isp_render_nv12(const struct isp *isp, const struct annibale_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
-    uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row, bool video_range)
+isp_render_nv12_color(const struct isp *isp, const struct annibale_camera_frame *f, const uint8_t *raw, uint8_t *y,
+    size_t y_stride, uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row,
+    bool video_range, bool bt709)
 {
 	uint8_t line[2][3 * 8192];
 
 	if (width == 0 || width > 8192 || height == 0) {
 		return;
 	}
-	struct cell_lines lines = thread_cell_lines(isp, f, width, height);
+	struct video_lines lines = { 0 };
+	if (!video_init(&lines, isp, f, width, height)) return;
 	for (uint32_t row = first_row & ~1u; row < end_row && row < height; row += 2) {
 		bool second = row + 1 < height;
 
 		render_line(isp, f, raw, width, height, row, line[0], &lines);
 		render_line(isp, f, raw, width, height, second ? row + 1 : row, line[1], &lines);
 		nv12_pair(line[0], line[1], width, y + (size_t)row * y_stride, second ? y + (size_t)(row + 1) * y_stride : NULL,
-		    uv + (size_t)(row / 2) * uv_stride, video_range);
+		    uv + (size_t)(row / 2) * uv_stride, video_range, bt709);
 	}
+}
+
+void
+isp_render_nv12(const struct isp *isp, const struct annibale_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
+    uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row, bool video_range)
+{
+	isp_render_nv12_color(isp, f, raw, y, y_stride, uv, uv_stride, width, height, first_row, end_row, video_range, false);
 }
 
 void
@@ -854,7 +750,8 @@ isp_render_bgra(const struct isp *isp, const struct annibale_camera_frame *f, co
 	if (width == 0 || width > 8192 || height == 0) {
 		return;
 	}
-	struct cell_lines lines = thread_cell_lines(isp, f, width, height);
+	struct video_lines lines = { 0 };
+	if (!video_init(&lines, isp, f, width, height)) return;
 	for (uint32_t row = first_row; row < end_row && row < height; row++) {
 		uint8_t *o = out + (size_t)row * stride;
 
@@ -937,7 +834,7 @@ isp_render_full_nv12(const struct isp *isp, const struct annibale_camera_frame *
 		full_line(isp, f, above, row, colour, &p, rgb[0]);
 		full_line(isp, f, below, second ? row + 1 : row, colour, &p, rgb[1]);
 		nv12_pair(rgb[0], rgb[1], width, y + (size_t)row * y_stride, second ? y + (size_t)(row + 1) * y_stride : NULL,
-		    uv + (size_t)(row / 2) * uv_stride, video_range);
+		    uv + (size_t)(row / 2) * uv_stride, video_range, false);
 	}
 }
 
@@ -953,8 +850,9 @@ demosaic_row(const struct isp *isp, const struct annibale_camera_frame *f, const
 }
 
 void
-isp_render_still_nv12(const struct isp *isp, const struct annibale_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
-    uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row, bool video_range)
+isp_render_still_nv12_color(const struct isp *isp, const struct annibale_camera_frame *f, const uint8_t *raw, uint8_t *y,
+    size_t y_stride, uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row,
+    bool video_range, bool bt709)
 {
 	uint32_t x0, y0, cw, ch, fw = f->width;
 	int colour[4];
@@ -1035,8 +933,15 @@ isp_render_still_nv12(const struct isp *isp, const struct annibale_camera_frame 
 		bool second = row + 1 < height;
 
 		nv12_pair(out[0], out[1], width, y + (size_t)row * y_stride, second ? y + (size_t)(row + 1) * y_stride : NULL,
-		    uv + (size_t)(row / 2) * uv_stride, video_range);
+		    uv + (size_t)(row / 2) * uv_stride, video_range, bt709);
 	}
+}
+
+void
+isp_render_still_nv12(const struct isp *isp, const struct annibale_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
+    uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row, bool video_range)
+{
+	isp_render_still_nv12_color(isp, f, raw, y, y_stride, uv, uv_stride, width, height, first_row, end_row, video_range, false);
 }
 
 #include "camera_isp_tuning.inc"

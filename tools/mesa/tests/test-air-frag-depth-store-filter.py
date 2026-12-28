@@ -53,7 +53,11 @@ fragment DepthOut fs_depth_store() {
 
 
 def find_replay_build() -> tuple[pathlib.Path, pathlib.Path]:
+    # Use the same stamped source as the archive and executable, not an
+    # air2nir symlink that another checkout may have updated in the meantime.
     src, build = replay_dirs()
+    if not (src / "src/gallium/air_fd_hints.c").is_file():
+        raise FileNotFoundError("refresh the host build with tools/air/mk-replay.sh")
     return build, src
 
 
@@ -61,7 +65,6 @@ def build_air_metal_test(build_dir: pathlib.Path, src_dir: pathlib.Path, tmp: pa
     inc = [
         f"-I{src_dir}/include",
         f"-I{src_dir}/include/drm-uapi",
-        f"-I{ROOT}/tools/mesa/annibale-drm",
         f"-I{src_dir}/src",
         f"-I{src_dir}/src/compiler",
         f"-I{src_dir}/src/compiler/nir",
@@ -91,20 +94,18 @@ def build_air_metal_test(build_dir: pathlib.Path, src_dir: pathlib.Path, tmp: pa
     ]
     air_metal_o = tmp / "air_metal.o"
     air_test_o = tmp / "air_metal_test.o"
-    drm_stub_c = tmp / "drm_stub.c"
-    drm_stub_o = tmp / "drm_stub.o"
+    hints_o = tmp / "air_fd_hints.o"
     bin_path = tmp / "air_metal_test"
-    drm_stub_c.write_text("int drmIoctl(int fd, unsigned long req, void *arg) { (void)fd; (void)req; (void)arg; return -1; }\n")
 
     subprocess.run(
         [
             "clang", "-O2", "-std=c11", *defs, *inc,
-            "-include", "drm_fourcc.h", "-include", "xf86drm.h",
             "-c", str(AIR_DIR / "air_metal.c"), "-o", str(air_metal_o),
         ],
         check=True,
     )
-    subprocess.run(["clang", "-O2", "-c", str(drm_stub_c), "-o", str(drm_stub_o)], check=True)
+    # Use the same attachment hints as the software replay library. Softpipe has no GMEM.
+    subprocess.run(["clang", "-O2", "-c", str(src_dir / "src/gallium/air_fd_hints.c"), "-o", str(hints_o)], check=True)
     subprocess.run(
         ["clang", "-O2", "-std=c11", *defs, *inc, "-c", str(AIR_DIR / "air_metal_test.c"), "-o", str(air_test_o)],
         check=True,
@@ -126,7 +127,7 @@ def build_air_metal_test(build_dir: pathlib.Path, src_dir: pathlib.Path, tmp: pa
     ).strip()
     subprocess.run(
         [
-            "clang++", "-O2", str(air_metal_o), str(air_test_o), str(drm_stub_o),
+            "clang++", "-O2", str(air_metal_o), str(air_test_o), str(hints_o),
             *[str(lib) for lib in libs],
             brew_file("zstd", "lib/libzstd.dylib"),
             f"-L{llvm_libdir}", "-lLLVM",

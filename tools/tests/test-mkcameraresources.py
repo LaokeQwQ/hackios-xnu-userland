@@ -17,6 +17,11 @@ H18_ANE_KEYS = (
     "geometricDistortionCorrectionForSmartCropEnabled",
     "IntelligentDistortionCorrectionSupported",
     "cinematicAudioCaptureSupported",
+    "HEVCPreferred",
+    "UsesQuantizationScalingMatrix_H264_Steep_16_48",
+    "livePhotoVitalityScoringSupported",
+    "ZeroShutterLagSupported",
+    "IrisVideoStabilizationSupported",
 )
 V57_DIR = ROOT / "ios26/rootfs/System/Library/PrivateFrameworks/CMCapture.framework/V57"
 
@@ -39,7 +44,29 @@ class MkCameraResourcesTest(unittest.TestCase):
                 "smartCameraSupported": True,
                 "LensSmudgeDetectionSupported": True,
                 "cinematicAudioCaptureSupported": True,
+                "HEVCPreferred": True,
+                "livePhotoVitalityScoringSupported": True,
                 "keepMe": 42,
+            },
+            "AVH264Settings": {
+                "UsesQuantizationScalingMatrix_H264_Steep_16_48": True,
+            },
+            "AVCaptureDeviceFormats": {
+                "12MP": {
+                    "Width": 4032,
+                    "Height": 3024,
+                    "IrisSupported": True,
+                    "ZeroShutterLagSupported": True,
+                    "IrisVideoStabilizationSupported": True,
+                },
+                "1080p30": {
+                    "Width": 1920,
+                    "Height": 1080,
+                    "Variants": {
+                        "1080p30-10Bit": {"PixelFormatType": "x420"},
+                    },
+                },
+                "7MP-10Bit": {"PixelFormatType": "x420"},
             },
             "nested": [
                 {
@@ -55,6 +82,10 @@ class MkCameraResourcesTest(unittest.TestCase):
         self.assertEqual(out["AVCaptureDeviceCommonSettings"]["keepMe"], 42)
         self.assertEqual(out["nested"][0]["unchanged"], "ok")
         self.assertNotIn("stillImageDepthDataType", out["nested"][0])
+        self.assertNotIn("Variants", out["AVCaptureDeviceFormats"]["1080p30"])
+        self.assertNotIn("7MP-10Bit", out["AVCaptureDeviceFormats"])
+        self.assertEqual(out["AVCaptureDeviceFormats"]["1080p30"]["Width"], 1920)
+        self.assertIs(out["AVCaptureDeviceFormats"]["12MP"]["IrisSupported"], True)
         found = {}
         collect_key_values(out, H18_ANE_KEYS, found)
         self.assertEqual(set(found.keys()), set(H18_ANE_KEYS))
@@ -75,6 +106,8 @@ class MkCameraResourcesTest(unittest.TestCase):
             self.assertEqual(out_files, src_files)
 
             found = {}
+            iris_found = {}
+            pixel_formats = {}
             for name in out_files:
                 b1 = (out1 / name).read_bytes()
                 b2 = (out2 / name).read_bytes()
@@ -82,6 +115,8 @@ class MkCameraResourcesTest(unittest.TestCase):
                 if name.endswith(".plist"):
                     parsed = plistlib.loads(b1)
                     collect_key_values(parsed, H18_ANE_KEYS, found)
+                    collect_key_values(parsed, ("IrisSupported",), iris_found)
+                    collect_key_values(parsed, ("PixelFormatType",), pixel_formats)
                     omitted = {}
                     collect_key_values(parsed, mkcameraresources.OMITTED_KEYS, omitted)
                     self.assertEqual(omitted, {}, f"omitted keys leaked in {name}: {omitted}")
@@ -91,6 +126,12 @@ class MkCameraResourcesTest(unittest.TestCase):
             self.assertEqual(set(found.keys()), set(H18_ANE_KEYS))
             for k, vals in found.items():
                 self.assertTrue(vals and all(v is False for v in vals), f"{k} had non-False values: {vals}")
+            self.assertTrue(
+                iris_found.get("IrisSupported") and all(v is True for v in iris_found["IrisSupported"]),
+                f"IrisSupported must remain True in staged V57: {iris_found}",
+            )
+            for pf in pixel_formats.get("PixelFormatType", []):
+                self.assertNotIn(pf, ("x420", "x422"), f"10-bit HDR format leaked: {pf}")
 
 
 if __name__ == "__main__":

@@ -22,6 +22,9 @@ USERLAND_DIR = Path(__file__).resolve().parent
 DEFAULT_DRV = Path("../../hackios-xnu-kernel/tools/userland-driver")
 if not (USERLAND_DIR / DEFAULT_DRV).is_dir():
     DEFAULT_DRV = Path("../tools/userland-driver")
+IRIS_SYS_DIR = Path("../../hackios-xnu-kernel/xnu/files/bsd/sys")
+if not (USERLAND_DIR / IRIS_SYS_DIR).is_dir():
+    IRIS_SYS_DIR = Path("../xnu/files/bsd/sys")
 
 if sys.platform == "darwin":
     CLANG_CMD = ["/usr/bin/xcrun", "-sdk", "iphoneos", "clang"]
@@ -43,7 +46,7 @@ TARGETS = [
         "name": "input26-service",
         "type": "exe",
         "sources": ["src/services/input26_service.c", "src/services/input26_mag.c",
-                    "src/services/input26_motion_fusion.c"],
+                    "src/services/input26_motion_fusion.c", "src/services/input26_ext_hid.c"],
         "flags": ["-Os", "-Wall", "-Wextra", "-Werror", "-framework", "CoreFoundation", "-framework", "IOKit"],
         "entitlements": "src/services/input26_service.entitlements",
         "check_hid": True,
@@ -68,7 +71,8 @@ TARGETS = [
         "install_name": "/annibale/lib/libannibale-sb26.dylib",
         "sources": [
             "src/inject/inject_sb26.c", "src/inject/inject_sb26_layers.c",
-            "src/inject/inject_sb26_rate.c", "src/inject/inject_posterboard.c",
+            "src/inject/inject_sb26_rate.c", "src/inject/inject_sb26_fod.c",
+            "src/inject/inject_posterboard.c",
         ],
         "flags": ["-Os", "-Wall", "-Wextra", "-Werror", "-framework", "CoreFoundation", "-framework", "Metal", "-lobjc", "-lMobileGestalt"],
     },
@@ -82,7 +86,12 @@ TARGETS = [
 
     # 2. General dynamic executables & diagnostics
     {"name": "hello_dyn", "type": "exe", "sources": ["src/tests/hello_dyn.c"], "flags": ["-O1"]},
-    {"name": "bbfw_extract", "type": "exe", "sources": ["src/boot/bbfw_extract.c"], "flags": ["-Os", "-Wall", "-Wextra", "-Werror", "-lz"]},
+    {
+        "name": "bbfw_extract",
+        "type": "exe",
+        "sources": ["src/boot/bbfw_extract.c"],
+        "flags": ["-Os", "-Wall", "-Wextra", "-Werror", "-DBBFW_HAS_IOKIT", "-lz", "-framework", "CoreFoundation", "-framework", "IOKit"],
+    },
     {"name": "svc_test", "type": "exe", "sources": ["src/tests/svc_test.c"], "flags": ["-O1", "-framework", "CoreFoundation"]},
     {"name": "surf_test", "type": "exe", "sources": ["src/tests/surf_test.c"], "flags": ["-O1", "-Wno-four-char-constants", "-framework", "CoreFoundation", "-framework", "IOSurface"]},
     {
@@ -101,10 +110,65 @@ TARGETS = [
         "flags": ["-O1", "-fobjc-arc", "-framework", "UIKit", "-framework", "CoreLocation"],
         "entitlements": "src/apps/gps_app.entitlements",
     },
+    {"name": "irtool", "type": "exe", "sources": ["src/apps/irtool.c"], "flags": ["-O1", "-Wall", "-Wextra", "-Werror"]},
+    {"name": "nfctool", "type": "exe", "sources": ["src/apps/nfctool.c"], "flags": ["-O1", "-Wall", "-Wextra", "-Werror"]},
+    {"name": "fptool", "type": "exe", "sources": ["src/apps/fptool.c"], "flags": ["-O1", "-Wall", "-Wextra", "-Werror"]},
+    {
+        "name": "exthidtool",
+        "type": "exe",
+        "sources": ["src/apps/exthidtool.c"],
+        "flags": ["-O1", "-Wall", "-Wextra", "-Werror", "-framework", "CoreFoundation"],
+        "entitlements": "src/apps/exthidtool.entitlements",
+        "info_plist": "src/apps/exthidtool.plist",
+    },
+    {
+        "name": "annibale_remote",
+        "type": "exe",
+        "sources": ["src/apps/ir_app.m", "src/apps/ir_remote_vc.m"],
+        "flags": ["-O1", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-framework", "UIKit", "-framework", "CoreGraphics"],
+        "entitlements": "src/apps/ir_app.entitlements",
+    },
     {"name": "annsig", "type": "exe", "sources": ["src/apps/annsig.m"], "flags": ["-O1"]},
     {"name": "framewatch", "type": "exe", "sources": ["src/apps/framewatch.m"], "flags": ["-O1"]},
     {"name": "lsprobe", "type": "exe", "sources": ["src/apps/lsprobe.m"], "flags": ["-O1", "-framework", "Foundation"]},
     {"name": "orientd", "type": "exe", "sources": ["src/apps/orientd.c"], "flags": ["-O1", "-Wall", "-Wextra", "-Werror"]},
+    {
+        "name": "annibale-jpegd",
+        "type": "exe",
+        "sources": ["src/services/annibale_jpegd.c"],
+        "flags": ["-O2", "-Wall", "-Wextra", "-Werror", "-Wno-four-char-constants", "-framework", "CoreFoundation", "-framework", "IOSurface"],
+    },
+    {
+        "name": "annibale-settingsd",
+        "type": "exe",
+        "sources": [
+            "src/apps/annibale_settings_core.c",
+            "src/apps/annibale_diag_export.c",
+            "src/apps/annibale_builtin_app.c",
+            "src/apps/annibale_safemode.c",
+            "src/apps/annibale_jb_daemons.c",
+            "src/apps/annibale_settingsd.c",
+        ],
+        "flags": ["-O1", "-Wall", "-Wextra", "-Werror", "-framework", "CoreFoundation", "-framework", "IOKit"],
+    },
+    {
+        "name": "annibale_control",
+        "type": "exe",
+        "sources": [
+            "src/apps/annibale_settings_core.c",
+            "src/apps/control_app_client.m",
+            "src/apps/control_app_fod_vc.m",
+            "src/apps/control_app_island_vc.m",
+            "src/apps/control_app_diag_vc.m",
+            "src/apps/control_app_system_vc.m",
+            "src/apps/control_app_jb_vc.m",
+            "src/apps/control_app_usb_vc.m",
+            "src/apps/control_app_ipa_vc.m",
+            "src/apps/control_app_main.m",
+        ],
+        "flags": ["-O1", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-lz", "-framework", "UIKit", "-framework", "CoreGraphics", "-framework", "QuartzCore", "-framework", "UniformTypeIdentifiers"],
+        "entitlements": "src/apps/control_app.entitlements",
+    },
     {
         "name": "photoimport",
         "type": "exe",
@@ -193,6 +257,18 @@ TARGETS = [
         "flags": ["-O1", "-framework", "CoreFoundation", "-framework", "IOKit", "-lsqlite3"],
         "entitlements": "src/tests/battery_test.entitlements",
     },
+    {
+        "name": "aks-migrate",
+        "type": "exe",
+        "sources": ["src/tools/aks_migrate.c"],
+        "flags": ["-O1", "-Wall", "-Wextra", "-Werror", "-framework", "CoreFoundation", "-framework", "IOKit", "-lsqlite3"],
+    },
+    {
+        "name": "annibale-remoted",
+        "type": "exe",
+        "sources": ["src/apps/annibale_remoted.c"],
+        "flags": ["-O1", "-Wall", "-Wextra", "-Werror", "-framework", "CoreFoundation", "-framework", "IOKit", "-lz"],
+    },
     {"name": "svcprobe", "type": "exe", "sources": ["src/tests/svcprobe.c"], "flags": ["-O1"]},
     {
         "name": "keychain_test",
@@ -235,8 +311,8 @@ TARGETS = [
         "name": "libannibale-tweaks.dylib",
         "type": "dylib",
         "install_name": "/annibale/lib/libannibale-tweaks.dylib",
-        "sources": ["src/inject/inject_tweaks.c"],
-        "flags": ["-O1", "-framework", "CoreFoundation", "-lobjc"],
+        "sources": ["src/inject/inject_tweaks.c", "src/apps/annibale_safemode.c"],
+        "flags": ["-O1", "-DANN_SAFEMODE_MINIMAL=1", "-Wall", "-Wextra", "-Werror", "-framework", "CoreFoundation", "-lobjc"],
     },
     {
         "name": "libannibale-app.dylib",
@@ -258,6 +334,18 @@ TARGETS = [
         "install_name": "/annibale/lib/libannibale-vt.dylib",
         "sources": ["src/inject/videotoolbox_iris.c"],
         "flags": ["-Os", "-Wno-four-char-constants", "-framework", "CoreFoundation", "-framework", "CoreMedia", "-framework", "CoreVideo", "-framework", "VideoToolbox", "-framework", "IOSurface"],
+    },
+    {
+        "name": "H264H7.videoencoder",
+        "type": "dylib",
+        "install_name": "/System/Library/VideoEncoders/H264H7.videoencoder",
+        "sources": ["src/inject/h264h7_plugin.c", "src/inject/videotoolbox_avc.mm"],
+        "flags": [
+            "-Os", "-Wall", "-Wextra", "-Werror", "-Wno-four-char-constants", "-DANNIBALE_AVC",
+            "-Wl,-not_for_dyld_shared_cache", f"-iquote{IRIS_SYS_DIR}",
+            "-framework", "CoreFoundation", "-framework", "CoreMedia", "-framework", "CoreVideo",
+            "-framework", "VideoToolbox", "-framework", "Accelerate", "-framework", "Foundation",
+        ],
     },
     {
         "name": "video_decode_test",
@@ -298,6 +386,18 @@ TARGETS = [
         "flags": ["-O2", "-framework", "CoreFoundation", "-framework", "IOKit", "-framework", "Security", "-lMobileGestalt"],
     },
     {
+        "name": "libBKDM1.dylib",
+        "type": "dylib",
+        "install_name": "/usr/lib/libBKDM1.dylib",
+        "sources": ["src/services/bkdm1_mesa.m"],
+        "flags": [
+            "-Os", "-fobjc-arc", "-Wall", "-Wextra", "-Werror",
+            "-Fsrc/services/stubs",
+            "-framework", "Foundation", "-framework", "IOKit",
+            "-framework", "BiometricSupport", "-framework", "BiometricKit",
+        ],
+    },
+    {
         "name": "AnnibaleAudio",
         "type": "bundle",
         "sources": ["src/services/audio_plugin.c"],
@@ -332,13 +432,12 @@ def parse_depfile(dep_path: Path) -> list[Path]:
         content = dep_path.read_text(errors="replace").replace("\\\n", " ")
         deps = []
         for line in content.splitlines():
-            line = line.strip()
-            if not line:
+            prerequisites = line.partition(":")[2].strip()
+            if not prerequisites:
                 continue
-            parts = line.split(":", 1)
-            tokens = parts[1].split() if len(parts) >= 2 else line.split()
-            for token in tokens:
-                p = Path(token)
+            # Clang's Make syntax escapes blanks and '#' with a backslash and doubles '$'.
+            for token in re.split(r"(?<!\\)[ \t]+", prerequisites):
+                p = Path(re.sub(r"\\([ \t#])", r"\1", token).replace("$$", "$"))
                 if not p.is_absolute():
                     p = USERLAND_DIR / p
                 p = p.resolve()
@@ -517,6 +616,16 @@ def build_target(target: dict, obj_dir: Path, drv_dir: Path, cache: dict, force:
         sign_ent_path = dep_dir / f"{name}.entitlements"
         sign_ent_path.write_text(clean_text)
 
+    # Embedded Info.plist (__TEXT,__info_plist) if any
+    info_plist_path = None
+    if target.get("info_plist"):
+        ip_p = Path(target["info_plist"])
+        if not ip_p.is_absolute():
+            ip_p = USERLAND_DIR / ip_p
+        info_plist_path = ip_p.resolve()
+        if not info_plist_path.is_file():
+            raise FileNotFoundError(f"Info.plist file not found for {name}: {info_plist_path}")
+
     # Build command line(s) and dependency file list
     dep_files = []
     if len(sources) == 1:
@@ -532,9 +641,9 @@ def build_target(target: dict, obj_dir: Path, drv_dir: Path, cache: dict, force:
             cmd.append("-bundle")
 
         cmd += target["flags"]
+        if info_plist_path:
+            cmd.append(f"-Wl,-sectcreate,__TEXT,__info_plist,{info_plist_path}")
         cmd += ["-MMD", "-MF", str(dep_file), str(sources[0]), "-o", str(out_path)]
-        cmd_repr = " ".join(cmd)
-        cmd_hash = hashlib.sha256(cmd_repr.encode()).hexdigest()
         compile_cmds = [cmd]
         link_cmd = None
     else:
@@ -562,12 +671,15 @@ def build_target(target: dict, obj_dir: Path, drv_dir: Path, cache: dict, force:
         elif target_type == "bundle":
             link_cmd.append("-bundle")
         link_cmd += target["flags"]
+        if info_plist_path:
+            link_cmd.append(f"-Wl,-sectcreate,__TEXT,__info_plist,{info_plist_path}")
         for obj_i in obj_files:
             link_cmd.append(str(obj_i))
         link_cmd += ["-o", str(out_path)]
 
-        cmd_repr = "; ".join([" ".join(c) for c in compile_cmds + [link_cmd]])
-        cmd_hash = hashlib.sha256(cmd_repr.encode()).hexdigest()
+    # Preserve argument boundaries. Entries keyed by space-joined commands can
+    # have incomplete dependency lists and must be rebuilt on their next use.
+    cmd_hash = hashlib.sha256(json.dumps([compile_cmds, link_cmd]).encode()).hexdigest()
 
     # Check cache: genuine recompilation if cache missing or deps altered
     if not force and out_path.is_file():
@@ -615,6 +727,8 @@ def build_target(target: dict, obj_dir: Path, drv_dir: Path, cache: dict, force:
     all_dep_paths = set(sources) | set(header_deps)
     if ent_path:
         all_dep_paths.add(ent_path)
+    if info_plist_path:
+        all_dep_paths.add(info_plist_path)
 
     dep_hashes = {str(p): sha256_file(p) for p in sorted(all_dep_paths) if p.is_file()}
 

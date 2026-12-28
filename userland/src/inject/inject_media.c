@@ -316,7 +316,7 @@ shared_vendor(id self, SEL selector)
 	return NULL;
 }
 
-static void
+static bool
 flashlight_set(uint32_t level)
 {
 	ssize_t written = write(torch, &level, sizeof(level));
@@ -326,6 +326,7 @@ flashlight_set(uint32_t level)
 		say("annibale: mediaserverd: the flashlight at %u of 1000%s\n", level, written == (ssize_t)sizeof(level) ? "" :
 		    " (NOT TAKEN by /dev/annibale-torch)");
 	}
+	return written == (ssize_t)sizeof(level);
 }
 
 /* the vendor's: one client, one device, always available to it */
@@ -386,7 +387,9 @@ flashlight_stream_set(__unused id self, __unused SEL selector, id key, id value)
 			CFNumberGetValue((CFNumberRef)value, kCFNumberFloatType, &level);
 		}
 		level = level < 0 ? 0 : level > 1 ? 1 : level;
-		flashlight_set((uint32_t)(level * 1000 + 0.5f));
+		if (!flashlight_set((uint32_t)(level * 1000 + 0.5f))) {
+			return -12783;  /* kFigBaseObjectError_PropertyNotFound / unavailable */
+		}
 	}
 	return 0;
 }
@@ -824,6 +827,8 @@ flashlight_classes(void)
 	stream_class = make_class("AnnibaleFlashlightStream", stream, sizeof(stream) / sizeof(stream[0]));
 }
 
+#include "media_video_caps.inc"
+
 /*
  * The class methods replaced, each as soon as its class exists. `expected` is the unslid address
  * of the code in iOS 16.5 (20F66); on iOS 26 (arm64e), methods are matched by selector via the
@@ -859,6 +864,11 @@ static struct replacement {
 	  &original_ms_allocate_pools, true, false },
 	{ "BWMultiStreamCameraSourceNode", "prepareForCurrentConfigurationToBecomeLive", 0UL, (IMP)ms_prepare, &original_ms_prepare, true, false },
 	{ "BWMultiStreamCameraSourceNode", "start:", 0UL, (IMP)ms_start, &original_ms_start, true, false },
+	{ "FigCaptureSourceBacking",
+	  "initWithMediaType:attributes:cachedProperties:formats:missingFormatNames:synchronizedStreamUniqueIDs:unsynchronizedStreamUniqueIDs:",
+	  0UL, (IMP)source_backing_init, &original_source_backing_init, true, false },
+	{ "BWImageQueueSinkNode", "renderSampleBuffer:forInput:",
+	  0UL, (IMP)preview_sink_render_sample, &original_preview_sink_render, true, false },
 };
 
 /* ---- the Metal device leaves this process on iOS 16.5 when cvadepth-iOS.metallib is absent -------- */

@@ -15,6 +15,7 @@
  */
 #include "mini.h"
 #include "../annibale_boot_args.h"
+#include "boot_failure.h"
 
 #define PATTERN_SIZE    300000
 #define RB_HALT         0x08
@@ -674,9 +675,11 @@ test_writable(void)
 	(void)rmdir("/tmp/t");
 }
 
-/* Run one line of /etc/rc: words separated by blanks, no quoting; a last word "&" = do not wait. */
-static void
-run_command(char *line)
+/* Words are separated by blanks without quoting. A final "&" skips the wait.
+ * Return 1 for a command, 0 for a blank line. Keep the last failed exec
+ * for a single PID 1 report if the script ends without handing over. */
+static int
+run_command(char *line, int *exec_error)
 {
 	char *argv[64];
 	/* /var/jb/... first: a package manager's own programs call one another by name (dpkg, dpkg-query) */
@@ -701,7 +704,7 @@ run_command(char *line)
 	}
 	argv[argc] = NULL;
 	if (argc == 0) {
-		return;
+		return 0;
 	}
 
 	printf("\n$");
@@ -730,7 +733,7 @@ run_command(char *line)
 		for (int left = seconds * 5; left > 0; left--) {
 			usleep(200000);
 		}
-		return;
+		return 1;
 	}
 
 	/* "exec program args": become that program, keeping process number 1 */
@@ -755,8 +758,9 @@ run_command(char *line)
 			argv[1] = "/sbin/launchd";      /* the root is iOS's own volume: its launchd is that */
 		}
 		execve(argv[1], argv + 1, envp);
+		*exec_error = errno;
 		printf("%s: %s\n", argv[1], strerror(errno));
-		return;
+		return 1;
 	}
 
 	pid = fork();
@@ -775,7 +779,7 @@ run_command(char *line)
 		_exit(127);
 	}
 	if (background && pid > 0) {
-		return;
+		return 1;
 	}
 	if (pid < 0 || wait4(pid, &status, 0, NULL) != pid) {
 		printf("[could not run: %s]\n", strerror(errno));
@@ -784,6 +788,7 @@ run_command(char *line)
 	} else if (WEXITSTATUS(status) != 0) {
 		printf("[exit status %d]\n", WEXITSTATUS(status));
 	}
+	return 1;
 }
 
 static void
@@ -796,8 +801,14 @@ run_rc(const char *path)
 	 * that did not run, which looks exactly like a test that found nothing.
 	 */
 	static char script[65536];
+	int read_error = 0, exec_error = 0, ran = 0;
 
-	if (read_whole(path, script, sizeof(script)) < 0) {
+	if (read_config(path, script, sizeof(script), &read_error) < 0) {
+		int error = errno;
+
+		if (getpid() == 1) {
+			BOOT_ERRNO("init.rc.open", error);
+		}
 		return;
 	}
 
@@ -809,12 +820,22 @@ run_rc(const char *path)
 			*end = 0;
 		}
 		if (*line != '#') {
-			run_command(line);
+			ran |= run_command(line, &exec_error);
 		}
 		if (!end) {
 			break;
 		}
 		line = end + 1;
+	}
+	/* Test lists may return normally. The launchd job runner also uses this parser. */
+	if (getpid() == 1) {
+		if (exec_error) {
+			BOOT_ERRNO("init.rc.exec", exec_error);
+		} else if (read_error) {
+			BOOT_ERRNO("init.rc.read", read_error);
+		} else if (!ran) {
+			BOOT_FAILURES("init.rc.empty", 1);
+		}
 	}
 }
 
@@ -981,6 +1002,31 @@ configure_vnodes(void)
 	}
 }
 
+/*
+ * CaptiveNetworkSupport checks BYSetupAssistantNeedsToRun() when probing a captive Wi-Fi network;
+ * if en0 joins and finishes DHCP before SpringBoard creates "purplebuddy.sentinel", CNS treats an
+ * unactivated device as still in Setup Assistant and refuses WebSheet. Seed the same read-only
+ * POSIX sentinel (_BYSetLaunchSentinel: mode 0444, value 1) whenever com.apple.purplebuddy.plist
+ * is staged, before launchd starts configd and wifid.
+ */
+static void
+configure_setup_sentinel(void)
+{
+	struct stat st;
+	sem_t *sem;
+
+	if (stat("/private/var/mobile/Library/Preferences/com.apple.purplebuddy.plist", &st) != 0) {
+		return;
+	}
+	sem = sem_open("purplebuddy.sentinel", O_CREAT, 0444, 1);
+	if (sem == SEM_FAILED) {
+		printf("init: purplebuddy.sentinel: error %d\n", errno);
+		return;
+	}
+	sem_close(sem);
+	printf("init: purplebuddy.sentinel ready\n");
+}
+
 int
 main(int argc, char **argv, char **envp)
 {
@@ -1019,6 +1065,7 @@ main(int argc, char **argv, char **envp)
 	 */
 	if (mount("bindfs", "/System/Library/PrivateFrameworks/CMCapture.framework/V57", MNT_RDONLY,
 	    (void *)in_image("/lib/CMCaptureResources/V57")) != 0) {
+		BOOT_ERRNO("init.camera", errno);
 		printf("init: camera resource mount failed: %s\n", strerror(errno));
 		reboot(RB_HALT);
 		return 1;
@@ -1050,6 +1097,7 @@ main(int argc, char **argv, char **envp)
 	chmod("/dev/console", 0666);
 	configure_inject();
 	configure_vnodes();
+	configure_setup_sentinel();
 	run_rc(in_image("/etc/rc"));
 	printf("\n=== init: done ===\n");
 	reboot(RB_HALT);

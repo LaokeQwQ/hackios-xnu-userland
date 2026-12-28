@@ -22,8 +22,9 @@ With --rest, the other jobs of iOS follow (their standard error on the console a
 only when named in OSLOG), and with them the "launch angels" (System/Library/LaunchAngels: the
 applications without an icon that draw parts of the system's own interface in a process of their
 own -- the wallpaper, the keyboard, the now playing controls -- and are reached through a Mach
-service like a daemon). These jobs retain their Mach services and XPC activities. The two Photos
-services also retain their native fast-pass tasks and scheduling criteria. RunAtLoad, KeepAlive
+service like a daemon). These jobs retain their Mach services and XPC activities. The Photos
+services also retain their native fast-pass tasks and scheduling criteria, and calaccessd retains
+its notifyd wake triggers for Calendar alerts. RunAtLoad, KeepAlive
 and the remaining startup triggers are removed. Left out: jobs without Mach services (nothing could
 ever start them), jobs whose program will not be there at run time, and those in DENY, which
 drive hardware that is not there or do things nobody wants here.
@@ -175,10 +176,32 @@ DENY = ('watchdog', 'wifi', 'WiFi', 'bluetooth', 'BTServer', 'softwareupdate',
         # waits for; it now runs through a session.)
         'homed', 'routined', 'duetexpertd', 'com.apple.dmd', 'syncdefaultsd', 'photoanalysisd',
         'nearbyd',
-        # fairplayd.H2 requires FairPlayIOKit (absent here) and exits(0) immediately while launchd keeps
-        # com.apple.fairplayd.versioned / HostSpecialPort 17 receive rights alive, hanging locationd SAPInit
-        # MIG 5395 -> passd -> Passbook; fairplaydeviceidentityd remains allowed below.
-        'fairplayd.H2')
+        # fairplayd.* (H2 on iPhone, A2 on iPad, T2 on Apple TV) requires FairPlayIOKit (absent here)
+        # and exits immediately while launchd keeps com.apple.fairplayd.versioned / HostSpecialPort 17
+        # receive rights alive, hanging locationd SAPInit MIG 5395 -> passd -> Passbook;
+        # fairplaydeviceidentityd remains allowed below.
+        'fairplayd.H2', 'fairplayd.A2', 'fairplayd.T2',
+        # lskdd and lskdP7d (FairPlay Live Streaming Key Delivery Daemon, paired on device-supports-gf2)
+        # both register MachServices com.apple.lskdd with ThrottleInterval=0 and require absent
+        # FairPlayIOKitUserClient / SEP. Without SEP they exit immediately while launchd holds the
+        # receive right open, stalling mediaplaybackd HLS setup until CoreMedia's 100 s XPC watchdog.
+        'com.apple.lskdd', 'com.apple.lskdP7d',
+        # fileindexerd probes unsupported APFS/HFS volume fsctls and EndpointSecurity and aborts with
+        # ENODEV. 23G90 currently disables it via FileIndexer/IndexerDaemon, so denying it explicitly
+        # prevents future feature-flag flips from re-enabling boot-time crash loops.
+        'com.apple.fileindexerd',
+        # com.apple.seld manages Apple Stockholm eSE hardware and depends on com.apple.nfcd (denied above).
+        # Without nfcd, NearField keeps hwSupport=0 (neither Supported=2 nor None=4), so seld still listens
+        # on com.apple.seld.tsmmanager and queues deleteAllWalletAppletsAndCleanupWithTSMWithCompletion: in
+        # _delayedXPCRequests forever, hanging Mode 3 Reset All Settings (DDRTaskEraseWalletPasses -> passd).
+        'com.apple.seld',
+        # com.apple.seserviced (9 MachServices) and com.apple.softposreaderd (1 MachService) are the only
+        # remaining shipped daemons tied to Apple Stockholm eSE (com.apple.seld.xpc.events,
+        # com.apple.nfcd.xpc.sesd.events, com.apple.stockholm.se.mfd, AppleSSE, libFDR). With nfcd and seld
+        # denied, seserviced parks callers in waitingForSE / SEBAA timeouts; PrivacyAndSecuritySettings and
+        # PrivacySettingsUI link SEService.framework (synchronousRemoteObjectProxy), so denying both avoids
+        # dangling Stockholm Mach receive rights while keeping passd/tccd/locationd/coreauthd active.
+        'com.apple.seserviced', 'com.apple.softposreaderd')
 
 # cameracaptured and fontservicesd must not be blocked:
 # - cameracaptured allows on-demand camera capture service for Control Center and Camera.
@@ -195,6 +218,20 @@ assert not any(word in 'com.apple.nsurlsessiond' for word in DENY), "nsurlsessio
 assert not any(word in 'com.apple.akd' for word in DENY), "akd must not be in DENY"
 assert not any(word in 'com.apple.avconferenced' for word in DENY), "avconferenced must not be in DENY"
 assert not any(word in 'com.apple.mobileassetd' for word in DENY), "mobileassetd must not be in DENY"
+assert not any(word in 'com.apple.devicedataresetd' for word in DENY), "devicedataresetd must not be in DENY"
+assert not any(word in 'com.apple.passd' for word in DENY), "passd must not be in DENY"
+assert not any(word in 'com.apple.accessibility.heard' for word in DENY), "heard must not be in DENY"
+assert not any(word in 'com.apple.cloudpaird' for word in DENY), "cloudpaird must not be in DENY"
+assert not any(word in 'com.apple.CommCenter' for word in DENY), "CommCenter must not be in DENY"
+assert not any(word in 'com.apple.sysdiagnose' for word in DENY), "sysdiagnose must not be in DENY"
+assert not any(word in 'com.apple.systemstatusd' for word in DENY), "systemstatusd must not be in DENY"
+assert not any(word in 'com.apple.calaccessd' for word in DENY), "calaccessd must not be in DENY"
+assert not any(word in 'com.apple.usernotificationsd' for word in DENY), "usernotificationsd must not be in DENY"
+assert not any(word in 'com.apple.assetsd' for word in DENY), "assetsd must not be in DENY"
+
+# Variant-only plists that never load on standard UI iOS and would sort before and shadow the real
+# iOS plist of the same Label (e.g. com.apple.sysdiagnose.darwinos.plist before com.apple.sysdiagnose.plist).
+NON_IOS_VARIANTS = frozenset(('IsDarwinOS', 'HasFactoryContent'))
 
 # ALLOW="word ..." in the environment lets jobs through that DENY would stop: for trying one out
 DENY = tuple(word for word in DENY if word not in os.environ.get('ALLOW', '').split())
@@ -272,6 +309,16 @@ def resolve_feature_flags(node, flags):
                 out.append(rv)
         return out
     return node
+
+
+def is_non_ios_variant(job):
+    """Return True when _LimitLoadToVariant restricts a job to non-UI/DarwinOS variants."""
+    variant = job.get('_LimitLoadToVariant')
+    if isinstance(variant, str):
+        return variant in NON_IOS_VARIANTS
+    if isinstance(variant, list):
+        return bool(variant) and any(v in NON_IOS_VARIANTS for v in variant)
+    return False
 
 
 def normalize_job_plist(job, flags):
@@ -423,7 +470,8 @@ for label in labels:
     # it. The boot of 22 October showed what declining costs: SpringBoard's icons stopped being
     # drawn, because its layers ask for one of those formats and a refused texture is a layer
     # that never appears.
-    for env_name in ('RWA_PACKED16', 'WEBKIT_FONT_SANDBOX_UNBLOCK', 'FONT_SERVICES_UNBLOCKED'):
+    for env_name in ('RWA_PACKED16', 'WEBKIT_FONT_SANDBOX_UNBLOCK', 'FONT_SERVICES_UNBLOCKED',
+                     'CA_VIBRANT_CLAMP_LIMIT'):
         if os.environ.get(env_name):
             job.setdefault('EnvironmentVariables', {})[env_name] = os.environ[env_name]
     if 'fontservices' in label or 'WebContent' in label:
@@ -434,6 +482,11 @@ for label in labels:
     if 'all' in oslog or label in oslog:
         job.setdefault('EnvironmentVariables', {})['OS_ACTIVITY_DT_MODE'] = 'YES'
     if label == 'com.apple.timed':
+        job['RunAtLoad'] = True
+        job['KeepAlive'] = {'SuccessfulExit': False}
+    if label == 'com.apple.imagent':
+        # imagent registers with CoreTelephony on startup to receive incoming SMS and post local
+        # MobileSMS banners; stock iOS 26 runs it with RunAtLoad=True and KeepAlive on crash.
         job['RunAtLoad'] = True
         job['KeepAlive'] = {'SuccessfulExit': False}
     if label == 'com.apple.mobile.lockdown':
@@ -468,7 +521,7 @@ if rest:
         with open(f'{directory}/{name}', 'rb') as f:
             job = normalize_job_plist(plistlib.load(f), FEATURE_FLAGS)
         program = job.get('Program') or (job.get('ProgramArguments') or [''])[0]
-        if job.get('Disabled') is True or not job.get('MachServices') or not present(program):
+        if job.get('Disabled') is True or is_non_ios_variant(job) or not job.get('MachServices') or not present(program):
             continue
         # The XPC activities a job declares under LaunchEvents stay: a job that checks in with
         # XPC_ACTIVITY_CHECK_IN reads its criteria from them. With them taken out, osanalyticshelper's
@@ -500,11 +553,17 @@ if rest:
             if (label == 'com.apple.carkitd' and job.get('Label') == label
                     and isinstance(criteria, dict) and criteria.get('Notification') == changed):
                 retained.setdefault('com.apple.notifyd.matching', {})[changed] = criteria
+        # calaccessd runs with EnablePressuredExit and no RunAtLoad; -[CADServer _registerForNotifications]
+        # consumes com.apple.notifyd.matching (finishedstartup, first_unlock, SignificantTimeChangeNotification,
+        # timezone/DB/preference changes) so _EKAlarmEngine arms and delivers Calendar alerts across reboots.
+        if label == 'com.apple.calaccessd' and events.get('com.apple.notifyd.matching'):
+            retained['com.apple.notifyd.matching'] = events['com.apple.notifyd.matching']
         # nsurlsessiond uses this event to wake weatherd for its background sessions.
         if label == 'com.apple.weatherd' and events.get('com.apple.nsurlsessiond-events'):
             retained['com.apple.nsurlsessiond-events'] = events['com.apple.nsurlsessiond-events']
-        # dasd resolves the Photos fast-pass completion chain across these two jobs.
-        if label in ('com.apple.cloudphotod', 'com.apple.mediaanalysisd'):
+        # dasd resolves the Photos fast-pass completion chain across these three jobs
+        # (cloudphotod initialdownload -> mediaanalysisd maintenance/scene/face and assetsd search indexing).
+        if label in ('com.apple.assetsd', 'com.apple.cloudphotod', 'com.apple.mediaanalysisd'):
             fastpass = {name: task for name, task in events.get('com.apple.bg.system.task', {}).items()
                         if 'FastPassTask' in task.get('NonRepeatingTask', {})}
             if fastpass:
@@ -528,6 +587,11 @@ if rest:
         if label == 'com.apple.timed':
             job['RunAtLoad'] = True
             job['KeepAlive'] = {'SuccessfulExit': False}
+        if label == 'com.apple.imagent':
+            # imagent registers with CoreTelephony on startup to receive incoming SMS and post local
+            # MobileSMS banners; stock iOS 26 runs it with RunAtLoad=True and KeepAlive on crash.
+            job['RunAtLoad'] = True
+            job['KeepAlive'] = {'SuccessfulExit': False}
         job['StandardErrorPath'] = '/dev/console'
         job['StandardOutPath'] = '/dev/console'
         # One experiment at a time, carried to every job because the thing being measured is what
@@ -537,7 +601,8 @@ if rest:
         # it. The boot of 22 October showed what declining costs: SpringBoard's icons stopped being
         # drawn, because its layers ask for one of those formats and a refused texture is a layer
         # that never appears.
-        for env_name in ('RWA_PACKED16', 'WEBKIT_FONT_SANDBOX_UNBLOCK', 'FONT_SERVICES_UNBLOCKED'):
+        for env_name in ('RWA_PACKED16', 'WEBKIT_FONT_SANDBOX_UNBLOCK', 'FONT_SERVICES_UNBLOCKED',
+                         'CA_VIBRANT_CLAMP_LIMIT'):
             if os.environ.get(env_name):
                 job.setdefault('EnvironmentVariables', {})[env_name] = os.environ[env_name]
         if 'fontservices' in label or 'WebContent' in label:

@@ -20,6 +20,7 @@ PREAMBLE = r"""
 #include <stdint.h>
 #include <stdatomic.h>
 #include <string.h>
+#include <sys/types.h>
 #include <stdio.h>
 #include <stdlib.h>
 #ifndef O_NONBLOCK
@@ -36,6 +37,7 @@ typedef void *IOHIDServiceClientRef, *IOHIDEventSystemClientRef;
 typedef void *dispatch_queue_t;
 typedef struct event {uint64_t ts; uint32_t a, b, c;} *IOHIDEventRef, *CFDataRef;
 typedef long CFIndex;
+typedef const void *CFTypeRef;
 static struct event evt, child;
 static struct input26_spu_motion_report report;
 static unsigned orientation_sends, fusion_sends, posts;
@@ -46,6 +48,9 @@ static uint8_t serial[52];
 static int lock_depth;
 #define pthread_mutex_t int
 #define PTHREAD_MUTEX_INITIALIZER 0
+#define pthread_once_t int
+#define PTHREAD_ONCE_INIT 0
+#define pthread_once(p, callback) do { if (!*(p)) { *(p) = 1; callback(); } } while (0)
 #define pthread_mutex_lock(p) do { (void)(p); assert(!lock_depth++); } while (0)
 #define pthread_mutex_unlock(p) do { (void)(p); assert(!--lock_depth); } while (0)
 struct service { uint32_t sensor_event_type; };
@@ -59,6 +64,9 @@ FIXTURE = r"""
 #define ANNIBALE_SENSORS_GET_MAG_V2 _IOR('S', 8, struct annibale_motion_snapshot_v2)
 static struct annibale_motion_snapshot_v2 wire[3];
 static struct annibale_environment_snapshot_v1 light;
+static struct annibale_environment_snapshot_v3 color;
+static int env_level = 3, env_error;
+static uint32_t captured_cct;
 static int errors[3], reads[3], opens, closes, allocations, sends, als_sends;
 static bool fail_alloc, fail_delivery;
 static int fd_open(const char *name, int flags) {
@@ -66,6 +74,16 @@ static int fd_open(const char *name, int flags) {
     return ++opens;
 }
 static int fd_ioctl(int fd, unsigned long op, void *data) {
+    if (op == ANNIBALE_SENSORS_GET_ENVIRONMENT_V3 || op == ANNIBALE_SENSORS_GET_ENVIRONMENT_V2 ||
+        op == ANNIBALE_SENSORS_GET_ENVIRONMENT_V1) {
+        assert(fd == opens && !lock_depth);
+        int level = op == ANNIBALE_SENSORS_GET_ENVIRONMENT_V3 ? 3 :
+            op == ANNIBALE_SENSORS_GET_ENVIRONMENT_V2 ? 2 : 1;
+        if (env_error || env_level < level) { errno = env_error ? env_error : ENOTTY; return -1; }
+        color.v2.front = light;
+        memcpy(data, &color, level == 3 ? sizeof(color) : level == 2 ? sizeof(color.v2) : sizeof(light));
+        return 0;
+    }
     if (op == ANNIBALE_SENSORS_SPU_EVENT) {
         assert(fd == opens && !lock_depth);
         struct annibale_spu_event *packet = data;
@@ -135,7 +153,9 @@ static CFDataRef IOHIDEventCreateData(void *p, IOHIDEventRef event) {
 #define CFDataGetLength(ev) ((CFIndex)sizeof(serial))
 #define CFDataGetBytePtr(ev) serial
 #define IOHIDEventCreateCompassEvent(p, t, x, y, z, o) motion_event(t)
-static IOHIDEventRef create_als_event(uint64_t ts, uint32_t lux, uint32_t clear, uint32_t ir) {
+static IOHIDEventRef create_als_color_event(uint64_t ts, uint32_t lux, uint32_t clear, uint32_t ir,
+        uint32_t cct) {
+    captured_cct = cct;
     assert(!lock_depth);
     evt = (struct event){ts, lux, clear, ir};
     return &evt;
@@ -154,11 +174,9 @@ static bool IOHIDVirtualServiceClientDispatchEvent(IOHIDServiceClientRef s, IOHI
 #define create_prox_event(...) NULL
 #define dispatch_prox_event(...) false
 #define make_service_ext(...) (&light)
-static bool read_environment(struct annibale_environment_snapshot_v1 *e,
-    struct annibale_environment_snapshot_v2 *v, bool registered) {
-    *e = v->front = light;
-    return true;
-}
+static IOHIDEventRef thermal_copy_event(IOHIDServiceClientRef s, uint32_t t) { return NULL; }
+#define sysctlbyname(...) (-1)
+#define pread(...) (-1)
 """
 
 TESTS = r"""
@@ -370,6 +388,32 @@ int main(int argc, char **argv) {
         light.als_received_at = 15;
         poll_environment(NULL, NULL);
         assert(als_sends == 4);
+        color.v2.valid = ANNIBALE_ENV_VALID_FRONT_CCT;
+        color.cct_received_at = 16;
+        color.cct_kelvin = 4000;
+        poll_environment(NULL, NULL);
+        assert(als_sends == 5 && copy(HID_EVENT_TYPE_ALS)->ts == 16);
+        /* Both environment versions must validate the edge count before
+         * indexing, without losing the last good copyEvent sample. */
+        color.v2.edge_count = 5;
+        light.als_received_at = 17;
+        light.sample.clear_raw = 6;
+        poll_environment(NULL, NULL);
+        assert(als_sends == 5 && copy(HID_EVENT_TYPE_ALS)->ts == 16);
+        env_level = 2;
+        poll_environment(NULL, NULL);
+        assert(als_sends == 5 && copy(HID_EVENT_TYPE_ALS)->ts == 16);
+        assert(captured_cct == 4000);
+        color.v2.edge_count = 0;
+        poll_environment(NULL, NULL);
+        assert(als_sends == 6 && copy(HID_EVENT_TYPE_ALS)->ts == 17 && !captured_cct);
+        env_error = ENODEV;
+        poll_environment(NULL, NULL);
+        assert(!copy(HID_EVENT_TYPE_ALS) && closes == 1);
+        env_error = 0;
+        env_level = 1;
+        poll_environment(NULL, NULL);
+        assert(als_sends == 7 && opens == 2 && copy(HID_EVENT_TYPE_ALS)->ts == 17);
     }
     return 0;
 }
@@ -381,6 +425,8 @@ source = SOURCE.read_text(encoding="utf-8").replace(
 
 
 mag = SOURCE.with_name("input26_mag.c").read_text(encoding="utf-8")
+light = SOURCE.with_name("input26_als_color.h").read_text(encoding="utf-8").replace("#include <sys/ioctl.h>", "")
+environment = SOURCE.with_name("input26_environment.inc").read_text(encoding="utf-8")
 
 
 def block(start, end, unit=source):
@@ -390,15 +436,17 @@ def block(start, end, unit=source):
 
 code = "\n".join((
     PREAMBLE,
+    light,
     block("#define HID_EVENT_TYPE_ALS", "#define MAX_FINGERS"),
     block("static _Atomic int64_t motion_report_interval_us", "static CFTypeRef\nservice_copy_property"),
     block("static _Atomic int prox_detection_mode", "/* The kernel lets"),
-    block("static pthread_mutex_t environment_lock", "static IOHIDEventRef\ncreate_als_event"),
+    block("static pthread_mutex_t environment_lock", "static IOHIDEventRef\ncreate_als_color_event"),
     FIXTURE,
+    block("#define MAG_FIT_MAX_SAMPLES", "extern IOHIDServiceClientRef make_service_ext", mag),
     block("static IOHIDServiceClientRef mag_service", "static void\nsay", mag),
-    block("static IOHIDEventRef\ncreate_mag_event", "void\ninput26_mag_start", mag),
+    block("static void\nmag_hard_iron_reset", "void\ninput26_mag_start", mag),
     block("static IOHIDEventRef\nservice_copy_event", "static Boolean\nservice_set_property"),
-    block("static bool\nsequence_after", "static IOHIDServiceClientRef motion_accel_service"),
+    environment,
     block("static IOHIDServiceClientRef motion_accel_service", "static void\nspu_registry_id"),
     block("static IOHIDEventRef\ncreate_motion_event(", "static void\nstart_motion_services"),
     TESTS,

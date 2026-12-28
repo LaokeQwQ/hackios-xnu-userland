@@ -298,6 +298,27 @@ _Static_assert(sizeof(struct rwa_stitch_node) == sizeof(struct air_stitch_node) 
  * nir_lower_io bakes the locations into intrinsics, so the cache stores the canonical
  * translation and every pipeline links its own way.
  */
+static uint8_t
+varying_link_interp_key(const struct air_varying *v, const nir_shader *fs,
+                        unsigned orig_slot, unsigned orig_comp)
+{
+   uint8_t key = (v->flat ? 1u : 0u) |
+                 (v->no_perspective ? 2u : 0u) |
+                 (v->centroid ? 4u : 0u) |
+                 (v->sample ? 8u : 0u);
+   nir_foreach_shader_in_variable(var, fs) {
+      if (var->data.location == orig_slot && var->data.location_frac == orig_comp) {
+         enum glsl_base_type bt = glsl_get_base_type(var->type);
+         if (!glsl_base_type_is_float(bt))
+            key |= 16u;
+         if (glsl_base_type_is_16bit(bt))
+            key |= 32u;
+         break;
+      }
+   }
+   return key;
+}
+
 static void
 link_fragment_inputs_by_name(nir_shader *fs, struct air_shader_info *finfo,
                              const struct air_shader_info *vinfo)
@@ -305,64 +326,89 @@ link_fragment_inputs_by_name(nir_shader *fs, struct air_shader_info *finfo,
    if (!fs || !finfo || !vinfo || !finfo->num_varyings || !vinfo->num_varyings)
       return;
 
-   /* final[k] is the slot offset from VARYING_SLOT_VAR0 that the fragment input
-    * numbered k in the table moves to, or -1 for "kept". */
-   int final[32];
-   for (unsigned i = 0; i < ARRAY_SIZE(final); i++)
-      final[i] = -1;
-   uint32_t used = 0;
+   unsigned count = finfo->num_varyings;
+   if (count > 128)
+      return;
 
-   for (unsigned j = 0; j < finfo->num_varyings; j++) {
+   unsigned orig_slot[128], orig_comp[128], new_slot[128], new_comp[128];
+   uint8_t var_key[128];
+   uint8_t used_mask[32] = { 0 };
+   int8_t slot_interp[32];
+   for (unsigned s = 0; s < 32; s++)
+      slot_interp[s] = -1;
+
+   for (unsigned j = 0; j < count; j++) {
       struct air_varying *fv = &finfo->varyings[j];
-      if (!fv->name || fv->slot < VARYING_SLOT_VAR0 || fv->slot >= VARYING_SLOT_VAR0 + 32)
+      orig_slot[j] = fv->slot;
+      orig_comp[j] = fv->component;
+      new_slot[j] = ~0u;
+      new_comp[j] = 0;
+      var_key[j] = varying_link_interp_key(fv, fs, fv->slot, fv->component);
+      if (!fv->name || fv->slot < VARYING_SLOT_VAR0 || fv->slot >= VARYING_SLOT_VAR0 + 32 ||
+          fv->components < 1 || fv->components > 4)
          continue;
-      unsigned vs_slot = 0;
-      bool found = false;
       for (unsigned i = 0; i < vinfo->num_varyings; i++) {
          const struct air_varying *vv = &vinfo->varyings[i];
-         if (!vv->name || vv->slot < VARYING_SLOT_VAR0 || vv->slot >= VARYING_SLOT_VAR0 + 32)
+         if (!vv->name || vv->slot < VARYING_SLOT_VAR0 || vv->slot >= VARYING_SLOT_VAR0 + 32 ||
+             vv->component + fv->components > 4)
             continue;
          if (!strcmp(vv->name, fv->name)) {
-            vs_slot = vv->slot;
-            found = true;
+            unsigned s = vv->slot - VARYING_SLOT_VAR0;
+            uint8_t mask = (uint8_t)(((1u << fv->components) - 1u) << vv->component);
+            new_slot[j] = vv->slot;
+            new_comp[j] = vv->component;
+            used_mask[s] |= mask;
+            if (slot_interp[s] < 0)
+               slot_interp[s] = (int8_t)var_key[j];
             break;
          }
       }
-      unsigned off = fv->slot - VARYING_SLOT_VAR0;
-      if (found) {
-         final[off] = vs_slot - VARYING_SLOT_VAR0;
-         used |= 1u << (vs_slot - VARYING_SLOT_VAR0);
-      }
    }
 
-   /* Inputs no output produces: a free slot each, lowest first, so that none of them
-    * reads another varying's value. Past 32 there is none to give, and the input keeps
-    * a slot it may share -- it read undefined memory either way.
+   /* Inputs no output produces: prefer completely empty slots first so unmatched inputs
+    * never collide with a matched slot when free slots exist; only fall back to partial
+    * slots with an exact interpolation + float/int + 16/32-bit key match when all 32
+    * slots are occupied.
     */
-   for (unsigned j = 0; j < finfo->num_varyings; j++) {
+   for (unsigned j = 0; j < count; j++) {
       struct air_varying *fv = &finfo->varyings[j];
-      if (!fv->name || fv->slot < VARYING_SLOT_VAR0 || fv->slot >= VARYING_SLOT_VAR0 + 32)
+      if (!fv->name || fv->slot < VARYING_SLOT_VAR0 || fv->slot >= VARYING_SLOT_VAR0 + 32 ||
+          fv->components < 1 || fv->components > 4 || new_slot[j] != ~0u)
          continue;
-      unsigned off = fv->slot - VARYING_SLOT_VAR0;
-      if (final[off] >= 0)
-         continue;
-      for (unsigned k = 0; k < 32; k++) {
-         if (!(used & (1u << k))) {
-            final[off] = k;
-            used |= 1u << k;
-            break;
+      int8_t ik = (int8_t)var_key[j];
+      bool placed = false;
+      for (unsigned s = 0; s < 32 && !placed; s++) {
+         if (used_mask[s] == 0) {
+            new_slot[j] = VARYING_SLOT_VAR0 + s;
+            new_comp[j] = 0;
+            used_mask[s] = (uint8_t)((1u << fv->components) - 1u);
+            slot_interp[s] = ik;
+            placed = true;
+         }
+      }
+      for (unsigned s = 0; s < 32 && !placed; s++) {
+         if (slot_interp[s] != ik)
+            continue;
+         for (unsigned c = 0; c + fv->components <= 4; c++) {
+            uint8_t mask = (uint8_t)(((1u << fv->components) - 1u) << c);
+            if (!(used_mask[s] & mask)) {
+               new_slot[j] = VARYING_SLOT_VAR0 + s;
+               new_comp[j] = c;
+               used_mask[s] |= mask;
+               placed = true;
+               break;
+            }
          }
       }
    }
 
    bool any = false;
-   for (unsigned j = 0; j < finfo->num_varyings; j++) {
+   for (unsigned j = 0; j < count; j++) {
       struct air_varying *fv = &finfo->varyings[j];
-      if (!fv->name || fv->slot < VARYING_SLOT_VAR0 || fv->slot >= VARYING_SLOT_VAR0 + 32)
-         continue;
-      unsigned off = fv->slot - VARYING_SLOT_VAR0;
-      if (final[off] >= 0 && final[off] != (int)off) {
-         fv->slot = VARYING_SLOT_VAR0 + final[off];
+      if (new_slot[j] != ~0u &&
+          (new_slot[j] != orig_slot[j] || new_comp[j] != orig_comp[j])) {
+         fv->slot = new_slot[j];
+         fv->component = new_comp[j];
          any = true;
       }
    }
@@ -371,11 +417,36 @@ link_fragment_inputs_by_name(nir_shader *fs, struct air_shader_info *finfo,
 
    nir_foreach_shader_in_variable(var, fs) {
       if (var->data.location >= VARYING_SLOT_VAR0 && var->data.location < VARYING_SLOT_VAR0 + 32) {
-         unsigned off = var->data.location - VARYING_SLOT_VAR0;
-         if (final[off] >= 0)
-            var->data.location = VARYING_SLOT_VAR0 + final[off];
+         for (unsigned j = 0; j < count; j++) {
+            if (new_slot[j] != ~0u &&
+                var->data.location == orig_slot[j] &&
+                var->data.location_frac == orig_comp[j]) {
+               var->data.location = new_slot[j];
+               var->data.location_frac = new_comp[j];
+               break;
+            }
+         }
       }
    }
+
+   /* Reassign dense driver_locations per unique varying slot so multiple packed
+    * inputs sharing one VARYING_SLOT_VARk share one ir3 input slot. */
+   int loc_to_drv[NUM_TOTAL_VARYING_SLOTS];
+   for (unsigned k = 0; k < ARRAY_SIZE(loc_to_drv); k++)
+      loc_to_drv[k] = -1;
+   unsigned next_drv = 0;
+   nir_foreach_shader_in_variable(var, fs) {
+      unsigned loc = var->data.location;
+      if (loc < ARRAY_SIZE(loc_to_drv)) {
+         if (loc_to_drv[loc] < 0)
+            loc_to_drv[loc] = (int)next_drv++;
+         var->data.driver_location = (unsigned)loc_to_drv[loc];
+      } else {
+         var->data.driver_location = next_drv++;
+      }
+   }
+   fs->num_inputs = next_drv;
+
    /* inputs_read carries the same locations for the passes that ask it instead of the
     * variables; rebuild the varying bits from the variables as they now stand. */
    for (unsigned k = 0; k < 32; k++)
@@ -469,6 +540,35 @@ render_create_gallium_states(struct rwa_device *device, struct rwa_render *rende
       return false;
    }
    return true;
+}
+
+/* Match air_metal_allocation.inc: Adreno 830 has no standalone PIPE_FORMAT_S8_UINT
+ * depth/stencil storage and backs both Stencil8 and Depth32Float with
+ * PIPE_FORMAT_Z32_FLOAT_S8X24_UINT. Pipeline validation must query that storage
+ * format rather than raw fmt->pipe.
+ */
+static enum pipe_format
+depth_stencil_storage_format(enum pipe_format fmt)
+{
+   return (fmt == PIPE_FORMAT_S8_UINT || fmt == PIPE_FORMAT_Z32_FLOAT)
+             ? PIPE_FORMAT_Z32_FLOAT_S8X24_UINT
+             : fmt;
+}
+
+static bool
+depth_stencil_attachment_supported(struct rwa_device *device, enum pipe_format fmt,
+                                   unsigned q)
+{
+   enum pipe_format storage_format = depth_stencil_storage_format(fmt);
+   if (device->software) {
+      RWA_LOCKED;
+      return device->screen->is_format_supported(device->screen, storage_format,
+                                                 PIPE_TEXTURE_2D, q, q,
+                                                 PIPE_BIND_DEPTH_STENCIL);
+   }
+   return device->screen->is_format_supported(device->screen, storage_format,
+                                              PIPE_TEXTURE_2D, q, q,
+                                              PIPE_BIND_DEPTH_STENCIL);
 }
 
 struct rwa_render *
@@ -588,14 +688,7 @@ rwa_render_create_linked(struct rwa_device *device,
          return NULL;
       }
       unsigned q = samples > 1 ? samples : 0;
-      bool supported;
-      if (device->software) {
-         RWA_LOCKED;
-         supported = device->screen->is_format_supported(device->screen, fmt->pipe, PIPE_TEXTURE_2D, q, q, PIPE_BIND_DEPTH_STENCIL);
-      } else {
-         supported = device->screen->is_format_supported(device->screen, fmt->pipe, PIPE_TEXTURE_2D, q, q, PIPE_BIND_DEPTH_STENCIL);
-      }
-      if (!supported) {
+      if (!depth_stencil_attachment_supported(device, fmt->pipe, q)) {
          char ms[48] = "";
          if (q)
             snprintf(ms, sizeof(ms), " of %u samples per pixel", q);
@@ -942,6 +1035,12 @@ rwa_render_create_linked(struct rwa_device *device,
 fail:
    rwa_render_destroy(render);
    return NULL;
+}
+
+unsigned
+rwa_render_fbfetch_targets(const struct rwa_render *render)
+{
+   return render ? render->finfo.fbfetch_targets : 0u;
 }
 
 void

@@ -180,7 +180,8 @@ def main():
     source += block("#define ANNIBALE_AUDIO_ROUTE_SPEAKER", "#define ANNIBALE_AUDIO_SET_ROUTE", ABI)
     source += DEFS
     source += re.search(r"^#define VOLUME_RANGE_DB.*$", SOURCE, re.M)[0] + "\n"
-    source += block("static Float32\nscalar_to_db", "static Float32\ndb_to_scalar")
+    controls = (SERVICES / "audio_plugin_controls.inc").read_text(encoding="utf-8")
+    source += block("static Float32\nscalar_to_db", "static Float32\ndb_to_scalar", controls)
     assert '#include "audio_plugin_output.inc"' in SOURCE
     source += (SERVICES / "audio_plugin_output.inc").read_text(encoding="utf-8") + MAIN
     assert "if (d->running++ == 0)" in block("\nstart_io(", "\nstop_io(")

@@ -510,4 +510,11 @@ annibale_app_init(void)
 	n = snprintf(line, sizeof(line), "annibale: %s: started as uid %d (effective %d), watching for what kills it\n",
 	    name, (int)getuid(), (int)geteuid());
 	say(line, (size_t)(n > 0 ? n : 0));
+
+	/* Opt-in tweak loader fast-path (never runs in AnnibaleControl or when disabled). */
+	if (strcmp(name, "AnnibaleControl") != 0 &&
+	    access("/private/var/annibale-settings/tweaks.enabled", F_OK) == 0 &&
+	    access("/private/var/annibale-settings/jb.enabled", F_OK) == 0) {
+		(void)dlopen("/annibale/lib/libannibale-tweaks.dylib", RTLD_NOW | RTLD_GLOBAL);
+	}
 }

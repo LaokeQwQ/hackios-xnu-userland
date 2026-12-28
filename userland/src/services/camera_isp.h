@@ -1,8 +1,8 @@
 /*
  * What the phone's ISP would do with the cameras' RAW10 frames, done by the processor instead
  * (src/camera_isp.c): the levels of a frame, the exposure for the next ones (AE), the white balance
- * (AWB), and a picture: each 2x2 Bayer cell one pixel of colour, scaled to the size asked for, or
- * every pixel (bilinear demosaic) at the sensor's own size; lens shading (a grid of gains per
+ * (AWB), and a picture: demosaic at native pitch for video and stills, complete Bayer cells for
+ * outputs no larger than the cell grid; lens shading (a grid of gains per
  * colour), the white balance's and AE's gains, a colour matrix, a gamma; as 8-bit YCbCr 4:2:0 (NV12,
  * full range: CoreVideo's 420f, or video range: 420v) or BGRA.
  */
@@ -74,6 +74,7 @@ struct isp {
 	float           wb[3];          /* the white balance's gains, green 1 */
 	float           digital;        /* more gain, for what AE cannot reach with the sensor's */
 	float           bias;           /* AE's target times this: the exposure bias asked for (2^EV) */
+	uint32_t        mains_hz;       /* the lamps' mains, 50 or 60 (isp_mains_hz()) */
 	float           zoom;           /* the picture is the middle 1/zoom of the sensor each way (1: the whole of it) */
 	bool            turned;         /* the picture turned half round: the test rigging's fallback (camera_device_orient.inc); normally
 	                                 * false -- the frames go out in the sensor's own orientation, righting them is the
@@ -107,6 +108,7 @@ isp_ae_pending(const struct isp *isp, const struct annibale_camera_frame *f)
 	return isp->ae_wait > 0 && (f->exposure_lines != isp->asked_lines || f->gain != isp->asked_gain);
 }
 
+uint32_t isp_mains_hz(const char *region);
 /* Exposure adjustment requires known timing/gain and valid frame limits; true fills the next command. */
 bool isp_ae(struct isp *isp, const struct annibale_camera_frame *f, const struct isp_stats *s, struct annibale_camera_command *c);
 /*
@@ -124,6 +126,9 @@ void isp_expand_10bit_plane(uint8_t *plane, size_t stride, uint32_t width, uint3
  */
 void isp_render_nv12(const struct isp *isp, const struct annibale_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
     uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row, bool video_range);
+void isp_render_nv12_color(const struct isp *isp, const struct annibale_camera_frame *f, const uint8_t *raw, uint8_t *y,
+    size_t y_stride, uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row,
+    bool video_range, bool bt709);
 void isp_render_bgra(const struct isp *isp, const struct annibale_camera_frame *f, const uint8_t *raw, uint8_t *out, size_t stride,
     uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row);
 /*
@@ -138,6 +143,9 @@ void isp_render_bgra(const struct isp *isp, const struct annibale_camera_frame *
 void isp_render_still_nv12(const struct isp *isp, const struct annibale_camera_frame *f, const uint8_t *raw, uint8_t *y,
     size_t y_stride, uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row,
     bool video_range);
+void isp_render_still_nv12_color(const struct isp *isp, const struct annibale_camera_frame *f, const uint8_t *raw, uint8_t *y,
+    size_t y_stride, uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row,
+    bool video_range, bool bt709);
 void isp_render_full_nv12(const struct isp *isp, const struct annibale_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
     uint8_t *uv, size_t uv_stride, uint32_t first_row, uint32_t end_row, bool video_range);
 /*

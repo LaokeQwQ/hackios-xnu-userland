@@ -288,7 +288,7 @@ static void destroy_device(CMBaseObjectRef device) {
         stream_finalize((CMBaseObjectRef)CFArrayGetValueAtIndex(d->streams, i));
     device_finalize(device);
     CFRelease(device);
-    for (int i = 0; i < MAX_STREAMS; i++) assert(all_streams[i] == NULL);
+    assert(capture_owner == NULL);
 }
 
 static void flashlight_consumer(CMBaseObjectRef device, CMBaseObjectRef back, CMBaseObjectRef front) {
@@ -389,10 +389,10 @@ static void native_boundaries(CMBaseObjectRef front) {
     assert(buffer != NULL);
     unsigned installs = install_calls;
     short_install = 1;
-    assert(camera_native_open(2, &profile) < 0 && errno == EIO);
+    assert(camera_native_open(2, &profile, NULL) < 0 && errno == EIO);
     assert(install_calls == installs + 1 && !device_open);
     short_install = 0;
-    int fd = camera_native_open(2, &profile);
+    int fd = camera_native_open(2, &profile, NULL);
     assert(fd == CAMERA_FD && install_calls == installs + 2);
     complete_capture();
     assert(camera_native_frame(fd, &profile, buffer, bytes, &status) == (ssize_t)bytes);
@@ -706,30 +706,6 @@ static CFIndex resolve_v57_spec(CFArrayRef formats, const struct ios26_stream_fo
     return -1;
 }
 
-/* M15: BWMultiStreamCameraSourceNode reads PrimaryScaler/SecondaryScaler/IntermediateTap unconditionally */
-static void check_required_outputs(CFArrayRef formats) {
-    CFStringRef names[5] = { CFSTR("PrimaryScaler"), CFSTR("SecondaryScaler"),
-        CFSTR("IntermediateTap"), CFSTR("StillImage"), CFSTR("StillImageRaw") };
-    for (CFIndex i = 0; i < CFArrayGetCount(formats); i++) {
-        CFDictionaryRef format = CFArrayGetValueAtIndex(formats, i);
-        CMFormatDescriptionRef desc = CFDictionaryGetValue(format, CFSTR("FormatDescription"));
-        assert(desc != NULL);
-        CFStringRef keys[] = { kCMFormatDescriptionExtension_ColorPrimaries,
-            kCMFormatDescriptionExtension_YCbCrMatrix, kCMFormatDescriptionExtension_TransferFunction };
-        for (size_t c = 0; c < sizeof(keys) / sizeof(keys[0]); ++c) {
-            CFTypeRef expected = CFDictionaryGetValue(colour_attachments(), keys[c]);
-            CFTypeRef actual = CMFormatDescriptionGetExtension(desc, keys[c]);
-            assert(expected != NULL && actual != NULL && CFEqual(expected, actual));
-        }
-        CFDictionaryRef outs = CFDictionaryGetValue(format, CFSTR("SupportedOutputs"));
-        assert(outs != NULL);
-        for (int k = 0; k < 5; k++) {
-            CFDictionaryRef o = CFDictionaryGetValue(outs, names[k]);
-            assert(o != NULL && CFArrayGetCount(CFDictionaryGetValue(o, CFSTR("SupportedPixelFormats"))) == 6);
-        }
-    }
-}
-
 int main(void) {
     init_fixture();
     CMBaseObjectRef dev = NULL;
@@ -815,11 +791,46 @@ int main(void) {
     CFDictionaryRef colour = NULL;
     assert(stream_copy_property(front, CFSTR("VideoOutputsColorInfo"), kCFAllocatorDefault, &colour) == 0);
     CFDictionaryRef still_colour = CFDictionaryGetValue(colour, CFSTR("StillImage"));
-    assert(still_colour != NULL && CFEqual(still_colour, colour_attachments()));
+    assert(still_colour != NULL && CFEqual(still_colour, colour_attachments_for(0, PF_420F, 0, 0)));
     assert(CFEqual(CFDictionaryGetValue(still_colour, kCVImageBufferColorPrimariesKey), kCVImageBufferColorPrimaries_ITU_R_709_2));
     assert(CFEqual(CFDictionaryGetValue(still_colour, kCVImageBufferYCbCrMatrixKey), kCVImageBufferYCbCrMatrix_ITU_R_601_4));
     assert(CFDictionaryGetValue(colour, CFSTR("StillImageRaw")) == NULL);
     CFRelease(colour);
+
+    /* HD 1920x1080 420v PrimaryScaler reports BT.709 while SecondaryScaler 420f stays BT.601. */
+    CFMutableDictionaryRef vid_cfgs = CFDictionaryCreateMutable(NULL, 0,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFMutableDictionaryRef prim_cfg = CFDictionaryCreateMutable(NULL, 0,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFMutableDictionaryRef sec_cfg = CFDictionaryCreateMutable(NULL, 0,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    put(prim_cfg, "PixelFormat", number_i(PF_420V));
+    put(prim_cfg, "Width", number_i(1920));
+    put(prim_cfg, "Height", number_i(1080));
+    put(sec_cfg, "PixelFormat", number_i(PF_420F));
+    put(sec_cfg, "Width", number_i(1608));
+    put(sec_cfg, "Height", number_i(1206));
+    CFDictionarySetValue(vid_cfgs, CFSTR("PrimaryScaler"), prim_cfg);
+    CFDictionarySetValue(vid_cfgs, CFSTR("SecondaryScaler"), sec_cfg);
+    assert(stream_set_property(front, CFSTR("VideoOutputConfigurations"), vid_cfgs) == 0);
+    assert(stream_copy_property(front, CFSTR("VideoOutputsColorInfo"), kCFAllocatorDefault, &colour) == 0);
+    CFDictionaryRef prim_col = CFDictionaryGetValue(colour, CFSTR("PrimaryScaler"));
+    CFDictionaryRef sec_col = CFDictionaryGetValue(colour, CFSTR("SecondaryScaler"));
+    assert(prim_col != NULL && CFEqual(CFDictionaryGetValue(prim_col, kCVImageBufferYCbCrMatrixKey), kCVImageBufferYCbCrMatrix_ITU_R_709_2));
+    assert(sec_col != NULL && CFEqual(CFDictionaryGetValue(sec_col, kCVImageBufferYCbCrMatrixKey), kCVImageBufferYCbCrMatrix_ITU_R_601_4));
+    CFRelease(colour);
+    CFNumberRef cs_p3 = number_i(1);
+    assert(stream_set_property(front, CFSTR("ColorSpace"), cs_p3) == 0);
+    CFRelease(cs_p3);
+    assert(stream_copy_property(front, CFSTR("VideoOutputsColorInfo"), kCFAllocatorDefault, &colour) == 0);
+    prim_col = CFDictionaryGetValue(colour, CFSTR("PrimaryScaler"));
+    assert(CFEqual(CFDictionaryGetValue(prim_col, kCVImageBufferColorPrimariesKey), kCVImageBufferColorPrimaries_P3_D65));
+    assert(CFEqual(CFDictionaryGetValue(prim_col, kCVImageBufferYCbCrMatrixKey), kCVImageBufferYCbCrMatrix_ITU_R_709_2));
+    CFRelease(colour);
+    CFNumberRef cs_srgb = number_i(0);
+    assert(stream_set_property(front, CFSTR("ColorSpace"), cs_srgb) == 0);
+    CFRelease(cs_srgb);
+    CFRelease(prim_cfg); CFRelease(sec_cfg); CFRelease(vid_cfgs);
 
     struct annibale_camera_profile back_profile = fixture;
     back_profile.sensor = 1;
