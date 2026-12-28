@@ -1,5 +1,5 @@
 #!/bin/sh
-# Compile an on-demand package importer. Only the pinned manifest is embedded.
+# Embed the pinned release manifests and repository signing keys.
 set -eu
 export GOTOOLCHAIN="${GOTOOLCHAIN:-go1.25.5}"
 if [ "$#" != 1 ]; then echo 'usage: build.sh OUTPUT' >&2; exit 2; fi

@@ -130,6 +130,8 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 @end
 
 @implementation AnnibaleJBState
+- (BOOL)usesIrisin { return _layout == 2 || _layout == 3; }
+- (BOOL)active { return _jbPresent && _jbEnabled && !_prefixInUse && (_jbLinked || _layout == 3); }
 @end
 
 @implementation AnnibaleDeviceInfo
@@ -253,6 +255,8 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 	__block AnnibaleJBState *copy;
 	dispatch_sync(_ioQueue, ^{
 		AnnibaleJBState *j = [[AnnibaleJBState alloc] init];
+		j.layout = self->_jbState.layout;
+		j.irisinInstaller = self->_jbState.irisinInstaller;
 		j.jbEnabled = self->_jbState.jbEnabled;
 		j.jbPresent = self->_jbState.jbPresent;
 		j.jbLinked = self->_jbState.jbLinked;
@@ -790,6 +794,8 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 		else if ([k isEqualToString:@"jb_conflict"]) jb.prefixInUse = (v.intValue != 0);
 		else if ([k isEqualToString:@"jb_directory"] && v.length == 1 && v.intValue >= 1 && v.intValue <= 3)
 			jb.directory = (AnnibaleJBDirectory)v.intValue;
+		else if ([k isEqualToString:@"jb_layout"]) jb.layout = v.integerValue;
+		else if ([k isEqualToString:@"irisin_installer"]) jb.irisinInstaller = [v isEqualToString:@"1"];
 		else if ([k isEqualToString:@"jb_installer"]) jb.installerAvailable = (v.intValue != 0);
 		else if ([k isEqualToString:@"injector_installed"]) jb.injectorInstalled = (v.intValue != 0);
 		else if ([k isEqualToString:@"tweaks_enabled"]) jb.tweaksEnabled = (v.intValue != 0);
@@ -919,10 +925,10 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 
 - (void)managePackages:(NSString *)command completion:(AnnibaleActionCompletion)completion
 {
-	// Keep the settings queue free while the service validates and expands the two archives.
+	// Keep the settings queue free while the service validates and expands the selected packages.
 	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
 		NSString *err = nil;
-		NSString *resp = [AnnibaleSettingsClient request:command timeout:300 errorOut:&err];
+		NSString *resp = [AnnibaleSettingsClient request:command timeout:([command isEqual:@"INSTALL_OWNGOAL"] ? 960 : 300) errorOut:&err];
 		BOOL ok = [resp hasPrefix:@"OK "];
 		NSString *msg = nil;
 		if (!ok) {
@@ -936,9 +942,10 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 			else if ([resp containsString:@"stage=11"] || [resp containsString:@"jb_conflict"]) msg = @"目标目录已被占用，原有内容已保留。";
 			else if ([resp containsString:@"stage=12"]) msg = @"下载文件未通过校验，请重新下载。";
 			else if ([resp containsString:@"stage=13"]) msg = @"软件包的用户数据库初始化失败。";
-			else if ([resp containsString:@"stage=14"]) msg = @"Sileo 安装失败，请检查应用安装服务。";
+			else if ([resp containsString:@"stage=14"]) msg = @"软件包管理器注册失败，请检查应用安装服务。";
 			else if ([resp containsString:@"unknown_command"]) msg = @"请更新固件后再使用此功能。";
-			else if ([command isEqualToString:@"INSTALL_JB"]) msg = err ?: @"安装未完成，请检查可用空间和固件版本。";
+			else if ([command isEqual:@"INSTALL_OWNGOAL"]) msg = err ?: @"基础包安装未完成，请检查软件源和可用空间。";
+			else if ([command hasPrefix:@"INSTALL_"]) msg = err ?: @"安装未完成，请检查可用空间和固件版本。";
 			else if ([command isEqualToString:@"WIPE_JB"]) msg = err ?: @"清除未完成，请检查应用和目录状态。";
 			else msg = err ?: @"未能确认目录操作结果，请刷新后查看。";
 		}
@@ -946,6 +953,16 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 			if (completion != nil) completion(ok, ok, NO, msg);
 		}];
 	});
+}
+
+- (void)installIrisinRootless:(BOOL)rootless completion:(AnnibaleActionCompletion)completion
+{
+	[self managePackages:rootless ? @"INSTALL_IRISIN_ROOTLESS" : @"INSTALL_IRISIN_ROOTHIDE" completion:completion];
+}
+
+- (void)installOwnGoalWithCompletion:(AnnibaleActionCompletion)completion
+{
+	[self managePackages:@"INSTALL_OWNGOAL" completion:completion];
 }
 
 - (void)installJBWithCompletion:(AnnibaleActionCompletion)completion

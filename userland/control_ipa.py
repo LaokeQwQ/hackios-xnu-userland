@@ -107,7 +107,7 @@ def assemble_app_and_ipa(
     shutil.copy2(binary, exe_dst)
     exe_dst.chmod(0o755)
     shutil.copy2(info_plist, app_dir / "Info.plist")
-    for name in ("packages.json", "NOTICE.txt"):
+    for name in ("packages.json", "irisin.json", "NOTICE.txt"):
         shutil.copy2(info_plist.parent.parent / "bootstrap" / name, app_dir / name)
     (app_dir / "PkgInfo").write_bytes(b"APPL????")
     write_app_icons(app_dir)

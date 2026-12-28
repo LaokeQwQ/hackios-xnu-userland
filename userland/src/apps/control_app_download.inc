@@ -1,4 +1,4 @@
-/* Only the two release artifacts in the app's bundled manifest may enter the staging directory. */
+/* Only release artifacts in the app's bundled manifests may enter the staging directory. */
 #import <CommonCrypto/CommonDigest.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -40,6 +40,32 @@ static NSArray<NSDictionary *> *AnnPackageManifest(void)
 	return ordered.count == 2 ? ordered : nil;
 }
 
+static NSDictionary *AnnIrisinPackage(BOOL rootless)
+{
+	static NSDictionary *manifest;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		NSURL *url = [[NSBundle mainBundle] URLForResource:@"irisin" withExtension:@"json"];
+		NSData *data = url ? [NSData dataWithContentsOfURL:url] : nil;
+		id value = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+		if ([value isKindOfClass:NSDictionary.class]) manifest = value;
+	});
+	NSString *version = manifest[@"version"];
+	NSDictionary *row = manifest[rootless ? @"Rootless" : @"RootHide"];
+	NSString *arch = rootless ? @"iphoneos-arm64" : @"iphoneos-arm64e";
+	if (![row isKindOfClass:NSDictionary.class] || ![arch isEqual:row[@"architecture"]] ||
+	    ![version isKindOfClass:NSString.class] || !version.length || version.length > 32 ||
+	    [version rangeOfString:@"^[0-9]+[.][0-9]+[.][0-9]+$" options:NSRegularExpressionSearch].length != version.length) return nil;
+	NSNumber *size = row[@"size"];
+	NSString *hash = row[@"sha256"];
+	if (![size isKindOfClass:NSNumber.class] || size.longLongValue <= 0 || size.longLongValue > 64 * 1024 * 1024 ||
+	    ![hash isKindOfClass:NSString.class] || hash.length != 64 ||
+	    [hash rangeOfString:@"^[0-9a-f]{64}$" options:NSRegularExpressionSearch].length != 64) return nil;
+	NSString *name = [NSString stringWithFormat:@"wiki.qaq.irisin_%@_%@.deb", version, arch];
+	NSString *url = [NSString stringWithFormat:@"https://github.com/Lakr233/Irisin/releases/download/v%@/%@", version, name];
+	return @{@"version": version, @"name": name, @"url": url, @"size": size, @"sha256": hash};
+}
+
 static int AnnOpenStage(BOOL create)
 {
 	if (create && mkdir(AnnStagePath, 0700) != 0 && errno != EEXIST) return -1;
@@ -74,6 +100,10 @@ static BOOL AnnClearDownloads(void)
 	for (NSString *source in @[AnnPackageSources[0], AnnPackageSources[1]]) {
 		if (!AnnRemoveStageFile(dir, source.lastPathComponent.fileSystemRepresentation)) ok = NO;
 	}
+	for (int rootless = 0; rootless <= 1; ++rootless) {
+		NSString *name = AnnIrisinPackage(rootless)[@"name"];
+		if (name && !AnnRemoveStageFile(dir, name.fileSystemRepresentation)) ok = NO;
+	}
 	close(dir);
 	return ok;
 }
@@ -104,6 +134,7 @@ static BOOL AnnVerifyPackage(int fd, NSDictionary *package)
 
 @interface AnnibalePackageDownload : NSObject <NSURLSessionDataDelegate>
 @property (atomic, assign) BOOL cancelled;
+- (instancetype)initForIrisinRootless:(BOOL)rootless;
 - (void)startWithProgress:(void (^)(NSString *, NSUInteger))progress
                completion:(void (^)(BOOL, NSString *))completion;
 - (void)cancel;
@@ -117,9 +148,19 @@ static BOOL AnnVerifyPackage(int fd, NSDictionary *package)
 	int _dir, _fd;
 	int64_t _received, _size, _verified, _total;
 	NSInteger _lastPercent;
-	BOOL _redirected, _usingMirror;
+	BOOL _redirected, _usingMirror, _irisin, _rootless;
 	void (^_progress)(NSString *, NSUInteger);
 	void (^_completion)(BOOL, NSString *);
+}
+
+- (instancetype)initForIrisinRootless:(BOOL)rootless
+{
+	self = [super init];
+	if (self) {
+		_irisin = YES;
+		_rootless = rootless;
+	}
+	return self;
 }
 
 - (void)finish:(NSString *)failure
@@ -151,7 +192,7 @@ static BOOL AnnVerifyPackage(int fd, NSDictionary *package)
 	NSInteger percent = (NSInteger)((_verified + _received) * 100 / _total);
 	if (_lastPercent == percent) return;
 	_lastPercent = percent;
-	NSString *name = _index == 0 ? @"Procursus" : @"Sileo";
+	NSString *name = _irisin ? @"Irisin" : _index == 0 ? @"Procursus" : @"Sileo";
 	void (^update)(NSString *, NSUInteger) = _progress;
 	dispatch_async(dispatch_get_main_queue(), ^{
 		if (!self.cancelled) update(name, (NSUInteger)percent);
@@ -215,7 +256,12 @@ static BOOL AnnVerifyPackage(int fd, NSDictionary *package)
 	_queue = [[NSOperationQueue alloc] init];
 	_queue.maxConcurrentOperationCount = 1;
 	[_queue addOperationWithBlock:^{
-		self->_packages = AnnPackageManifest();
+		if (self->_irisin) {
+			NSDictionary *item = AnnIrisinPackage(self->_rootless);
+			if (item) self->_packages = @[item];
+		} else {
+			self->_packages = AnnPackageManifest();
+		}
 		if (!self->_packages) {
 			[self finish:@"组件清单缺失或无效。请检查控制应用版本。"];
 			return;
@@ -243,8 +289,8 @@ static BOOL AnnVerifyPackage(int fd, NSDictionary *package)
     completionHandler:(void (^)(NSURLRequest *))completion
 {
 	NSURL *url = request.URL;
-	if (!_completion || self.cancelled || _index != 1 || _redirected || _usingMirror || response.statusCode != 302 ||
-	    ![response.URL.absoluteString isEqualToString:AnnPackageSources[1]] ||
+	if (!_completion || self.cancelled || (!_irisin && _index != 1) || _redirected || _usingMirror || response.statusCode != 302 ||
+	    ![response.URL.absoluteString isEqualToString:_packages[_index][@"url"]] ||
 	    ![url.scheme isEqualToString:@"https"] || ![url.host isEqualToString:@"release-assets.githubusercontent.com"] ||
 	    url.user || url.password || url.port || ![request.HTTPMethod isEqualToString:@"GET"]) {
 		completion(nil);
@@ -306,7 +352,7 @@ static BOOL AnnVerifyPackage(int fd, NSDictionary *package)
 	if (!_completion) return;
 	/* Retry the identical distribution file only for connection failures before
 	 * receiving bytes. A TLS, redirect or integrity failure is final. */
-	if (!self.cancelled && _index == 1 && !_usingMirror && !_received && [error.domain isEqual:NSURLErrorDomain] &&
+	if (!self.cancelled && !_irisin && _index == 1 && !_usingMirror && !_received && [error.domain isEqual:NSURLErrorDomain] &&
 	    (error.code == NSURLErrorTimedOut || error.code == NSURLErrorCannotFindHost ||
 	     error.code == NSURLErrorCannotConnectToHost || error.code == NSURLErrorDNSLookupFailed)) {
 		_usingMirror = YES;

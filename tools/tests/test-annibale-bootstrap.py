@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate the on-device importer. Set ANNIBALE_BOOTSTRAP_INPUTS to exercise pinned upstream archives."""
+"""Validate the on-device importer. Use ANNIBALE_BOOTSTRAP_INPUTS for Sileo and ANNIBALE_IRISIN_INPUTS for Irisin."""
 import os
 from pathlib import Path
 import shutil
@@ -17,8 +17,9 @@ def main():
         return 77
     env = dict(os.environ)
     env.setdefault('GOTOOLCHAIN', 'go1.25.5')
-    if env.get('ANNIBALE_BOOTSTRAP_INPUTS'):
-        env['ANNIBALE_BOOTSTRAP_INPUTS'] = str(Path(env['ANNIBALE_BOOTSTRAP_INPUTS']).resolve(strict=True))
+    for name in ('ANNIBALE_BOOTSTRAP_INPUTS', 'ANNIBALE_IRISIN_INPUTS'):
+        if env.get(name):
+            env[name] = str(Path(env[name]).resolve(strict=True))
     subprocess.run(['go', 'test', '-mod=readonly', '-count=1', '-v', './...'], cwd=SOURCE, env=env, check=True)
     if sys.platform == 'darwin':
         with tempfile.TemporaryDirectory(prefix='control-import-') as tmp:

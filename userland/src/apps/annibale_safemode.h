@@ -60,7 +60,10 @@ enum ann_jb_directory {
 	ANN_JB_DIR_NONE, ANN_JB_DIR_EMPTY, ANN_JB_DIR_ARCHIVABLE, ANN_JB_DIR_SAVED
 };
 
+enum ann_jb_layout { ANN_JB_NONE, ANN_JB_SILEO, ANN_JB_ROOTLESS, ANN_JB_ROOTHIDE };
+
 struct ann_jb_state {
+	enum ann_jb_layout layout;
 	bool jb_enabled;
 	bool jb_present;
 	bool jb_linked;

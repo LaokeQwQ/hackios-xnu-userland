@@ -67,7 +67,10 @@ route_package_request(struct ann_daemon_ctx *ctx, int fd, const char *req)
 	memcpy(line, req, strlen(req) + 1);
 	int argc = split_tokens(line, args, 3);
 	if (!argc) return false;
-	static const char *const actions[] = { "INSTALL_JB", "WIPE_JB", "ARCHIVE_JB", "RESTORE_JB" };
+	static const char *const actions[] = {
+	    "INSTALL_JB", "WIPE_JB", "ARCHIVE_JB", "RESTORE_JB",
+	    "INSTALL_IRISIN_ROOTLESS", "INSTALL_IRISIN_ROOTHIDE", "INSTALL_OWNGOAL"
+	};
 	const char *action = NULL;
 	for (size_t i = 0; i < sizeof(actions) / sizeof(actions[0]); ++i) {
 		if (!strcmp(args[0], actions[i])) action = actions[i];

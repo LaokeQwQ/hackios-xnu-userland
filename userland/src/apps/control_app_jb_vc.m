@@ -1,6 +1,7 @@
 /* User-initiated installation, recovery and removal of the optional environment. */
 #import "control_app_client.h"
 #include "control_app_download.inc"
+#include "control_app_irisin.inc"
 
 @implementation AnnibaleRootlessViewController {
 	AnnibaleSafeModeState *_sm;
@@ -88,14 +89,56 @@
 	}
 }
 
-- (void)openSileo
+- (void)openManager
 {
-	[[UIApplication sharedApplication] openURL:[NSURL URLWithString:@"sileo://"] options:@{}
-	    completionHandler:^(BOOL opened) {
+	NSString *name = _jb.usesIrisin ? @"Irisin" : @"Sileo";
+	NSURL *url = [NSURL URLWithString:_jb.usesIrisin ? @"irisin://" : @"sileo://"];
+	[[UIApplication sharedApplication] openURL:url options:@{} completionHandler:^(BOOL opened) {
 		if (!opened && self.view.window) {
-			[self showAlertTitle:@"无法打开 Sileo" message:@"请确认 Sileo 仍然安装在本机。"];
+			[self showAlertTitle:[@"无法打开 " stringByAppendingString:name] message:@"请确认应用仍然安装在本机。"];
 		}
 	}];
+}
+
+- (void)installOwnGoal
+{
+	[self.navigationItem setHidesBackButton:YES animated:YES];
+	[self setActivity:@"正在安装 OwnGoal 基础包…"];
+	[[AnnibaleSettingsClient sharedClient] installOwnGoalWithCompletion:^(BOOL ok, __unused BOOL ap, __unused BOOL rb, NSString *msg) {
+		[self finishInstallation:ok message:ok ? @"已安装 OwnGoal 基础包。" : nil];
+		if (!ok && self.view.window) {
+			UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Irisin 已保留" message:msg preferredStyle:UIAlertControllerStyleAlert];
+			[alert addAction:[UIAlertAction actionWithTitle:@"稍后处理" style:UIAlertActionStyleCancel handler:nil]];
+			[alert addAction:[UIAlertAction actionWithTitle:@"重试安装基础包" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+				[self installOwnGoal];
+			}]];
+			[self presentViewController:alert animated:YES completion:nil];
+		}
+	}];
+}
+
+- (void)chooseIrisinLayout
+{
+	AnnibaleInstallOptions *options = [AnnibaleInstallOptions new];
+	__weak typeof(self) weakSelf = self;
+	options.onVerified = ^(BOOL rootless, BOOL ownGoal) {
+		typeof(self) owner = weakSelf;
+		if (!owner) return;
+		[owner setActivity:@"正在安装 Irisin…"];
+		[owner.navigationController popToViewController:owner animated:NO];
+		[owner.navigationItem setHidesBackButton:YES animated:NO];
+		AnnibaleSettingsClient *client = [AnnibaleSettingsClient sharedClient];
+		[client installIrisinRootless:rootless completion:^(BOOL ok, __unused BOOL ap, __unused BOOL rb, NSString *msg) {
+			if (!ok) {
+				[owner finishInstallation:NO message:msg ?: @"安装未完成，请检查设备状态。"];
+				return;
+			}
+			BOOL cleared = AnnClearDownloads();
+			if (ownGoal) [owner installOwnGoal];
+			else [owner finishInstallation:YES message:cleared ? @"已安装 Irisin。插件注入保持关闭。" : @"已安装 Irisin，部分下载文件未能清理。"];
+		}];
+	};
+	[self.navigationController pushViewController:options animated:YES];
 }
 
 - (void)installDownloadedPackages
@@ -157,6 +200,10 @@
 	BOOL install = target && !_jb.jbPresent;
 	if (install && !_jb.installerAvailable) {
 		[self showAlertTitle:@"需要更新固件" message:@"当前固件没有提供安装服务。更新固件后再开启无根环境。"];
+		return;
+	}
+	if (install && _jb.irisinInstaller) {
+		[self chooseIrisinLayout];
 		return;
 	}
 	NSString *title = target ? @"启用无根环境？" : @"停用无根环境？";
@@ -344,7 +391,7 @@
 - (void)confirmWipeJB
 {
 	UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"彻底清除无根环境？"
-	    message:@"将关闭两个开关，永久删除无根环境中的软件包、插件、配置和下载文件，并移除由本应用安装的 Sileo。单独安装的应用和旧目录备份会保留。"
+	    message:@"将关闭两个开关，永久删除无根环境中的软件包、插件、配置和下载文件，并移除由本应用安装的软件包管理器。单独安装的应用和旧目录备份会保留。"
 	    preferredStyle:UIAlertControllerStyleActionSheet];
 	[ac addAction:[UIAlertAction actionWithTitle:@"彻底清除无根环境" style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *a) {
 		[self setActivity:@"正在清除…"];
@@ -416,7 +463,7 @@
 - (NSInteger)tableView:(__unused UITableView *)tableView numberOfRowsInSection:(NSInteger)section
 {
 	if (section == 0) return 4;
-	if (section == 1) return (_download || _jb.jbLinked) ? 3 : 2;
+	if (section == 1) return (_download || _jb.active) ? 3 : 2;
 	if ([self showsDaemonsSection] && section == 2) return (NSInteger)_daemons.count;
 	return (_sm.crashSafeMode ? 1 : 0) + ([self offersRespring] ? 1 : 0) +
 	    ([self offersDirectoryMaintenance] ? 1 : 0) + ([self offersWipe] ? 1 : 0);
@@ -432,7 +479,7 @@
 			cfg.text = @"无根环境";
 			if (_jb.prefixInUse) cfg.secondaryText = @"目录已占用";
 			else if (!_jb.jbPresent) cfg.secondaryText = @"未安装";
-			else if (_jb.jbLinked) cfg.secondaryText = @"已启用";
+			else if (_jb.active) cfg.secondaryText = @"已启用";
 			else cfg.secondaryText = @"已安装，未启用";
 		} else if (indexPath.row == 1) {
 			cfg.text = @"ElleKit";
@@ -456,9 +503,9 @@
 		UIListContentConfiguration *cfg = [cell defaultContentConfiguration];
 		cfg.secondaryTextProperties.color = UIColor.secondaryLabelColor;
 		if (indexPath.row == 2) {
-			cfg.text = _download ? @"取消下载" : @"打开 Sileo";
+			cfg.text = _download ? @"取消下载" : (_jb.usesIrisin ? @"打开 Irisin" : @"打开 Sileo");
 			cfg.textProperties.color = _download ? UIColor.systemRedColor : UIColor.systemBlueColor;
-			cell.userInteractionEnabled = _download || (_ready && !_activity);
+			cell.userInteractionEnabled = _download || (_ready && !_activity && !_sm.active);
 			cell.contentConfiguration = cfg;
 			return cell;
 		}
@@ -466,7 +513,8 @@
 		if (indexPath.row == 0) {
 			cfg.text = @"无根环境";
 			cfg.secondaryText = _activity ?: (_jb.prefixInUse ? @"原有目录会保留，暂时无法启用" :
-			    (_jb.jbPresent ? @"停用后保留软件包和配置" : @"首次开启将下载 Procursus 和 Sileo"));
+			    (_jb.jbPresent ? (_jb.usesIrisin ? (_jb.layout == 3 ? @"Irisin · RootHide" : @"Irisin · Rootless") : @"Sileo · Rootless") :
+			    (_jb.irisinInstaller ? @"首次开启时选择 Irisin 环境布局" : @"首次开启将下载 Procursus 和 Sileo")));
 			sw.enabled = _ready && !_activity && (_jb.jbEnabled || (!_sm.active && !_jb.prefixInUse));
 			sw.on = _jb.jbEnabled;
 			[sw addTarget:self action:@selector(jbSwitchChanged:) forControlEvents:UIControlEventValueChanged];
@@ -531,7 +579,7 @@
 	[tableView deselectRowAtIndexPath:indexPath animated:YES];
 	if (indexPath.section == 1 && indexPath.row == 2) {
 		if (_download) [_download cancel];
-		else if (_jb.jbLinked && _ready && !_activity) [self openSileo];
+		else if (_jb.active && _ready && !_activity && !_sm.active) [self openManager];
 		return;
 	}
 	if (indexPath.section != [self maintenanceSectionIndex] || !_ready || _activity) return;

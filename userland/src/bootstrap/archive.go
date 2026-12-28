@@ -39,45 +39,53 @@ func verifiedInputs(inbox string, owner uint32) (bootstrap, deb []byte, err erro
 	if err := json.Unmarshal(manifest, &items); err != nil || len(items) != 2 {
 		return nil, nil, errors.New("invalid package manifest")
 	}
+	files, err := verifySources(inbox, owner, items)
+	if err != nil {
+		return nil, nil, err
+	}
+	return files[0], files[1], nil
+}
+
+func verifySources(inbox string, owner uint32, items []source) ([][]byte, error) {
 	dir, err := os.Lstat(inbox)
 	if err != nil || !dir.IsDir() || dir.Mode().Perm() != 0700 || dir.Sys().(*syscall.Stat_t).Uid != owner {
-		return nil, nil, errors.New("untrusted download directory")
+		return nil, errors.New("untrusted download directory")
 	}
 	root, err := os.OpenRoot(inbox)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	defer root.Close()
 	opened, err := root.Stat(".")
 	if err != nil || !os.SameFile(dir, opened) || opened.Mode().Perm() != 0700 || opened.Sys().(*syscall.Stat_t).Uid != owner {
-		return nil, nil, errors.New("download directory changed")
+		return nil, errors.New("download directory changed")
 	}
-	var files [2][]byte
+	files := make([][]byte, len(items))
 	for i, s := range items {
 		entry, err := root.Lstat(s.Name)
 		if err != nil || !entry.Mode().IsRegular() || entry.Size() != s.Size {
-			return nil, nil, fmt.Errorf("invalid file size or type for %s", s.Name)
+			return nil, fmt.Errorf("invalid file size or type for %s", s.Name)
 		}
 		f, err := root.OpenFile(s.Name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		st, err := f.Stat()
 		if err != nil || !os.SameFile(entry, st) || !st.Mode().IsRegular() || st.Size() != s.Size ||
 			st.Mode().Perm()&0022 != 0 || st.Sys().(*syscall.Stat_t).Uid != owner || st.Sys().(*syscall.Stat_t).Nlink != 1 {
 			f.Close()
-			return nil, nil, fmt.Errorf("untrusted package file %s", s.Name)
+			return nil, fmt.Errorf("untrusted package file %s", s.Name)
 		}
 		b := make([]byte, s.Size)
 		_, err = io.ReadFull(f, b)
 		f.Close()
 		sum := sha256.Sum256(b)
 		if err != nil || hex.EncodeToString(sum[:]) != s.SHA256 {
-			return nil, nil, fmt.Errorf("checksum mismatch for %s", s.Name)
+			return nil, fmt.Errorf("checksum mismatch for %s", s.Name)
 		}
 		files[i] = b
 	}
-	return files[0], files[1], nil
+	return files, nil
 }
 
 // The pinned Debian package uses the standard short-name ar format.
@@ -144,8 +152,8 @@ func readControl(archive []byte) (string, error) {
 		}
 		control = strings.TrimSpace(string(text))
 	}
-	if !strings.HasPrefix(control, "Package: org.coolstar.sileo\n") || !strings.Contains(control, "\nArchitecture: iphoneos-arm64\n") || strings.Contains(control, "\n\n") {
-		return "", errors.New("unexpected Sileo metadata")
+	if control == "" || strings.Contains(control, "\n\n") {
+		return "", errors.New("unexpected control stanza")
 	}
 	return control, nil
 }
@@ -185,10 +193,11 @@ func linkTarget(name, target string) (string, error) {
 }
 
 type archiveTree struct {
-	root  *os.Root
-	dirs  map[string]bool
-	bytes int64
-	count int
+	root         *os.Root
+	dirs         map[string]bool
+	bytes        int64
+	count        int
+	irisinLayout string
 }
 
 func (t *archiveTree) extract(stream io.Reader, app bool) ([]string, error) {
@@ -203,6 +212,14 @@ func (t *archiveTree) extract(stream io.Reader, app bool) ([]string, error) {
 		}
 		if err != nil {
 			return nil, err
+		}
+		if t.irisinLayout != "" {
+			if h.Typeflag != tar.TypeDir && h.Typeflag != tar.TypeReg && h.Typeflag != tar.TypeRegA {
+				return nil, errors.New("unexpected Irisin entry type")
+			}
+			if t.irisinLayout == "RootHide" && h.Name != "." && h.Name != "./" {
+				h.Name = "var/jb/" + strings.TrimPrefix(h.Name, "./")
+			}
 		}
 		name, err := entryName(h)
 		if err != nil {
@@ -259,8 +276,12 @@ func (t *archiveTree) extract(stream io.Reader, app bool) ([]string, error) {
 		default:
 			return nil, fmt.Errorf("unsupported tar entry %q", name)
 		}
-		if app {
-			paths = append(paths, "/var/jb/"+name)
+		if app || t.irisinLayout != "" {
+			prefix := "/var/jb/"
+			if t.irisinLayout == "RootHide" {
+				prefix = "/"
+			}
+			paths = append(paths, prefix+name)
 		}
 	}
 	// The compression stream can fail after tar's end markers.
@@ -280,6 +301,9 @@ func unpack(root *os.Root, bootstrap, deb []byte) (string, []string, error) {
 	stanza, err := readControl(ctrl)
 	if err != nil {
 		return "", nil, err
+	}
+	if !strings.HasPrefix(stanza, "Package: org.coolstar.sileo\n") || !strings.Contains(stanza, "\nArchitecture: iphoneos-arm64\n") {
+		return "", nil, errors.New("unexpected Sileo metadata")
 	}
 	tree := &archiveTree{root: root, dirs: make(map[string]bool)}
 	z, err := zstd.NewReader(bytes.NewReader(bootstrap), zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(64<<20))

@@ -67,6 +67,14 @@ stage_sapd() {
 	chmod 0755 "$dest_dir/sapd"
 }
 
+SILEO_BIN="chmod cp ln mkdir mv rm"
+install_sileo_commands() {
+	mkdir -p "$1"
+	for c in $SILEO_BIN; do
+		ln -sf "$2/$c" "$1/$c"
+	done
+}
+
 if [ -n "$FLASHBOOT_ONLY" ]; then
 	[ -n "$FLASHBOOT" ] || { echo "build.sh: FLASHBOOT_ONLY=1 requires FLASHBOOT=1" >&2; exit 1; }
 	[ "$CRYPTEXES" = flash ] || { echo "build.sh: FLASHBOOT_ONLY=1 requires CRYPTEXES=flash" >&2; exit 1; }
@@ -77,6 +85,7 @@ if [ -n "$FLASHBOOT_ONLY" ]; then
 	mkdir -p "$boot_tree/root"/{sbin,bin,annibale,dev,flash,Cryptexes/OS,Cryptexes/App}
 	$CC -Ilibmini $LD -o "$boot_tree/root/sbin/launchd" src/boot/stage0.c "$boot_tree/mini.o" "$boot_tree/start.o"
 	sign_adhoc "$boot_tree/root/sbin/launchd"
+	install_sileo_commands "$boot_tree/root/jb-bin" /private/var/annibale-jb/sileo-bin
 	[ "${SAPD-1}" = 0 ] || stage_sapd "$boot_tree/root/bin"
 	python3 mkbbfw.py $IOS/rootfs "$boot_tree/root"   # the baseband firmware directory ABM looks for under /private/preboot
 	python3 ../tools/apfs/mkapfs.py -z -o flashboot.apfs "Boot=$boot_tree/root"
@@ -118,7 +127,6 @@ esac
 legacy_sileo_image() {
 	[ -n "${rc_jobs_src:-}" ] && [ "$rc_jobs_src" -ef jobs/rc.jobs.sileo ] && [ -d ../jb/root/var/jb ]
 }
-SILEO_BIN="chmod cp mkdir mv rm"
 INJECT=${INJECT-"/annibale/lib/libannibale-sb26.dylib SpringBoard PosterBoard MercuryPosterExtension WidgetRenderer_Default SharingUIService Preferences lsd wifid
 /annibale/lib/libannibale-vt.dylib videocodecd mediaserverd cameracaptured Camera com.apple.WebKit.GPU video_decode_test video_player_test mediaplaybackd replayd"}
 
@@ -488,7 +496,7 @@ PY
 	rm -f root/etc/quiet
 	[ -n "$QUIET" ] && : > root/etc/quiet
 
-	cp com.annibale.demo.plist com.annibale.wifi.plist com.annibale.trollstore.plist com.annibale.orientd.plist com.annibale.settingsd.plist com.annibale.jpegd.plist com.annibale.remoted.plist root/LaunchDaemons/
+	cp com.annibale.demo.plist com.annibale.wifi.plist com.annibale.trollstore.plist com.annibale.orientd.plist com.annibale.settingsd.plist wiki.qaq.irisind.plist com.annibale.jpegd.plist com.annibale.remoted.plist root/LaunchDaemons/
 	VOLUME=""
 	[ -n "$FLASHBOOT" ] && [ -f $IOS/rootfs.slt ] && VOLUME="--root-volume $IOS/rootfs.slt"
 	[ "${THERMALMONITORD:-0}" = "1" ] && IOS_JOBS="${IOS_JOBS:+$IOS_JOBS }com.apple.thermalmonitord"
@@ -655,11 +663,10 @@ if [ -n "$FLASHBOOT" ] && [ -f "$CACHE/$DSC" ]; then
 	if legacy_sileo_image; then
 		cp -a ../jb/root/var/jb flashboot/jb
 		mkdir -p flashboot/jb-rw
-		mkdir -p flashboot/jb-bin
-		for c in $SILEO_BIN; do
-			ln -sf /var/jb/usr/bin/$c flashboot/jb-bin/$c
-		done
+		install_sileo_commands flashboot/jb-bin /var/jb/usr/bin
 		echo "  the package manager's prefix: $(du -sh flashboot/jb | cut -f1) as /jb of the boot volume"
+	else
+		install_sileo_commands flashboot/jb-bin /private/var/annibale-jb/sileo-bin
 	fi
 	python3 ../tools/apfs/mkapfs.py -z --plain fw -o flashboot.boot.apfs Boot=flashboot | tail -1
 	[ -z "$CHECK" ] || ../tools/apfs/check-image.sh flashboot.boot.apfs Boot=flashboot
@@ -717,10 +724,10 @@ if [ -f $IOS/system.manifest ] && [ -f $CACHE/$DSC ] &&
 		for app in sysroot/jb/Applications/*.app; do
 			[ -d "$app" ] && cp -a "$app" sysroot/Applications/
 		done
-		for c in $SILEO_BIN; do
-			ln -sf /var/jb/usr/bin/$c sysroot/bin/$c
-		done
+		install_sileo_commands sysroot/bin /var/jb/usr/bin
 		echo "  the package manager's prefix: $(du -sh sysroot/jb | cut -f1) as /jb (init puts it at /var/jb)"
+	else
+		install_sileo_commands sysroot/bin /private/var/annibale-jb/sileo-bin
 	fi
 
 	if [ -d obj/AnnibaleTriangle.app ]; then

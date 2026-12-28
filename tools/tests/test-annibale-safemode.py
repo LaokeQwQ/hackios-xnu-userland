@@ -133,9 +133,9 @@ static int m_read_serial(void *op, char *buf, size_t cap) {
 	return 0;
 }
 
-static int m_packages(void *op, bool install) {
+static int m_packages(void *op, const char *action) {
 	struct mock_env *m = op;
-	if (install) m->installs++;
+	if (strcmp(action, "remove")) m->installs++;
 	else m->removals++;
 	return m->package_rc;
 }
@@ -304,6 +304,24 @@ static void test_safemode_boot_and_rpc(const char *tmp) {
 	close(sockets[0]); close(sockets[1]);
 	assert(ann_jb_set_enabled(&ctx.jb_paths, false, false) == 0);
 
+	/* Layout selection controls both the prefix and Sileo's system command links. */
+	char command_dir[640], target_dir[640];
+	snprintf(command_dir, sizeof(command_dir), "%s/annibale-jb/sileo-bin", tmp);
+	struct stat link_stat;
+	assert(lstat(command_dir, &link_stat) < 0 && errno == ENOENT);
+	for (int version = 2; version <= 3; ++version) {
+		write_file(fpath, version == 2 ? "2\n" : "3\n");
+		assert(ann_jb_set_enabled(&ctx.jb_paths, true, false) == 0);
+		assert(ann_jb_reconcile_boot(&ctx.jb_paths, false) == 0);
+		ann_settingsd_handle_request(&ctx, "GET_STATE", resp, sizeof(resp));
+		assert(strstr(resp, version == 2 ? "jb_layout=2" : "jb_layout=3"));
+		assert(strstr(resp, version == 2 ? "jb_linked=1" : "jb_linked=0"));
+		assert(strstr(resp, "jb_conflict=0") && strstr(resp, "jb_enabled=1"));
+		assert(lstat(command_dir, &link_stat) < 0 && errno == ENOENT);
+		assert(ann_jb_set_enabled(&ctx.jb_paths, false, false) == 0);
+	}
+	write_file(fpath, "1\n");
+
 	/* 1. Normal boot: zero NVRAM clear, replays custom sysctl, jb defaults OFF. */
 	snprintf(env.bootargs, sizeof(env.bootargs), "pcie=10 wifi_awdl=1");
 	assert(ann_settingsd_load_and_apply_boot(&ctx) == 0);
@@ -317,6 +335,9 @@ static void test_safemode_boot_and_rpc(const char *tmp) {
 
 	ann_settingsd_handle_request(&ctx, "SET_JB 1", resp, sizeof(resp));
 	assert(strstr(resp, "OK jb_enabled=1 jb_present=1 jb_linked=1") != NULL);
+	ssize_t link_bytes = readlink(command_dir, target_dir, sizeof(target_dir));
+	assert(link_bytes == (ssize_t)strlen("procursus/usr/bin"));
+	assert(!memcmp(target_dir, "procursus/usr/bin", (size_t)link_bytes));
 
 	ann_settingsd_handle_request(&ctx, "SET_TWEAKS 1", resp, sizeof(resp));
 	assert(strstr(resp, "injector_missing") != NULL);
@@ -492,6 +513,7 @@ static void test_safemode_boot_and_rpc(const char *tmp) {
 	/* Disable /var/jb preserves user packages, disables tweaks, and strips dynamic targets. */
 	ann_settingsd_handle_request(&ctx, "SET_JB 0", resp, sizeof(resp));
 	assert(strstr(resp, "OK jb_enabled=0 jb_present=1 jb_linked=0 tweaks_enabled=0") != NULL);
+	assert(lstat(command_dir, &link_stat) < 0 && errno == ENOENT);
 	assert(strstr(env.exec_inject, "libannibale-tweaks.dylib") == NULL);
 	snprintf(fpath, sizeof(fpath), "%s/user-pkg.txt", ctx.jb_paths.store_dir);
 	assert(access(fpath, F_OK) == 0);

@@ -5,6 +5,7 @@ import (
 	"archive/tar"
 	"archive/zip"
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -326,8 +327,31 @@ func TestInstallMetadataLayout(t *testing.T) {
 		t.Fatal(err)
 	}
 	src, err := root.ReadFile("etc/apt/sources.list.d/ellekit.sources")
-	if err != nil || !strings.Contains(string(src), "https://ellekit.space/") {
+	if err != nil || string(src) != "Types: deb\nURIs: https://ellekit.space/\nSuites: ./\nComponents:\nSigned-By: /var/jb/etc/apt/keyrings/ellekit.gpg\n" {
 		t.Fatalf("ellekit.sources: %q %v", string(src), err)
+	}
+	// The key in Procursus's signed package verifies ElleKit's InRelease (015D4A9B1D4A2370).
+	key, err := root.ReadFile("etc/apt/keyrings/ellekit.gpg")
+	if err != nil || fmt.Sprintf("%x", sha256.Sum256(key)) != "a834891bda614cc3bf663f099ee39d420c18bac616dea90cf702c59383b20b60" {
+		t.Fatalf("missing or unexpected ElleKit signing key: %v", err)
+	}
+	for _, repo := range []struct{ name, host, digest string }{
+		{"havoc", "havoc.app", "c302d84e55eb1a1354ad741261220b131b944a5b503896798341c5c071e4fc52"},
+		{"chariz", "repo.chariz.com", "bba53eaf8b6dedaf50e45910aac4adbb289bb3edeee82d417b424dc9f9819f47"},
+	} {
+		keyPath := "etc/apt/keyrings/" + repo.name + ".gpg"
+		key, err := root.ReadFile(keyPath)
+		if err != nil || fmt.Sprintf("%x", sha256.Sum256(key)) != repo.digest {
+			t.Fatal(repo.name, err)
+		}
+		source, err := root.ReadFile("etc/apt/sources.list.d/" + repo.name + ".sources")
+		if err != nil || string(source) != "Types: deb\nURIs: https://"+repo.host+"/\nSuites: ./\nComponents:\nSigned-By: /var/jb/"+keyPath+"\n" {
+			t.Fatal(repo.name, string(source), err)
+		}
+	}
+	proc, err := root.ReadFile("etc/apt/sources.list.d/procursus.sources")
+	if err != nil || !strings.Contains(string(proc), "Suites: 1900\nComponents: main\n") {
+		t.Fatal(string(proc), err)
 	}
 	target, err := os.Readlink(filepath.Join(root.Name(), "Library/MobileSubstrate/DynamicLibraries"))
 	if err != nil || target != "../../usr/lib/TweakInject" {

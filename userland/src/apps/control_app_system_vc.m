@@ -544,6 +544,8 @@ static void AnnCheckHEAD(NSURLSession *session, NSURL *url, BOOL release, void (
 		NSArray *packages = [json isKindOfClass:NSArray.class] ? json : @[];
 		NSURL *targets[] = {
 			[NSURL URLWithString:AnnProjectURL],
+			[NSURL URLWithString:@"https://github.com/Lakr233/Irisin"],
+			[NSURL URLWithString:@"https://apt.owngoal.dev/Release"],
 			AnnSourceURL(packages, @"url", @"apt.procurs.us", @"/bootstraps/"),
 			AnnSourceURL(packages, @"url", @"github.com", @"/Sileo/Sileo/releases/download/"),
 			AnnSourceURL(packages, @"mirror", @"apt.procurs.us", @"/pool/main/iphoneos-arm64-rootless/1800/sileo/"),
@@ -624,10 +626,10 @@ static void AnnCheckHEAD(NSURLSession *session, NSURL *url, BOOL release, void (
 		return @"轻点序列号可显示或隐藏完整内容。";
 	}
 	if (section == 2) {
-		return @"首次启用无根环境时，控制应用会从上游下载 Procursus 和 Sileo。";
+		return @"首次启用时从 GitHub 下载 Irisin。已有的 Sileo 环境会保留。";
 	}
 	if (section == 3) {
-		return @"点按后才联网。网络自检会检查本机连接、解析 github.com，并读取 GitHub 和 Procursus 的响应头。版本检查仅查看 HackiOS 的发布标签。";
+		return @"点按后才联网。网络自检会检查本机连接、解析 github.com，并读取 GitHub、OwnGoal 和 Procursus 的响应头。版本检查仅查看 HackiOS 的发布标签。";
 	}
 	return nil;
 }
@@ -669,7 +671,7 @@ static void AnnCheckHEAD(NSURLSession *session, NSURL *url, BOOL release, void (
 			}
 			if (_checkSession) cell.selectionStyle = UITableViewCellSelectionStyleNone;
 		} else {
-			NSArray *titles = @[@"Wi-Fi", @"蜂窝数据", @"DNS · github.com", @"GitHub 项目", @"Procursus", @"Sileo · GitHub", @"Sileo · Procursus"];
+			NSArray *titles = @[@"Wi-Fi", @"蜂窝数据", @"DNS · github.com", @"GitHub 项目", @"Irisin · GitHub", @"OwnGoal", @"Procursus", @"Sileo · GitHub", @"Sileo · Procursus"];
 			NSUInteger i = (NSUInteger)indexPath.row - 2;
 			cfg = [UIListContentConfiguration valueCellConfiguration];
 			cfg.text = titles[i];
@@ -745,7 +747,7 @@ static void AnnCheckHEAD(NSURLSession *session, NSURL *url, BOOL release, void (
 	} else {
 		cfg = [cell defaultContentConfiguration];
 		cfg.text = @"可选外部组件上游";
-		cfg.secondaryText = @"Procursus (apt.procurs.us) · Sileo (github.com/Sileo) · ElleKit (ellekit.space)";
+		cfg.secondaryText = @"Irisin (github.com/Lakr233/Irisin) · Procursus (apt.procurs.us) · Sileo (github.com/Sileo) · ElleKit (ellekit.space) · Havoc (havoc.app) · Chariz (repo.chariz.com)";
 		cfg.secondaryTextProperties.color = UIColor.secondaryLabelColor;
 		cfg.secondaryTextProperties.numberOfLines = 2;
 	}

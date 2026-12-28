@@ -901,7 +901,7 @@ SearchValue(const struct ann_setting_desc *d, int32_t value)
 	} else if (ls == 1 && indexPath.row == 2) {
 		AnnibaleJBState *jb = client.jbState;
 		cfg.text = @"无根环境与插件管理";
-		cfg.secondaryText = jb.tweaksEffective ? @"插件已启用" : (jb.jbLinked ? @"已开启" : @"已关闭");
+		cfg.secondaryText = jb.tweaksEffective ? @"插件已启用" : (jb.active ? @"已开启" : @"已关闭");
 		cfg.image = [UIImage systemImageNamed:@"puzzlepiece.extension.fill"];
 		cfg.imageProperties.tintColor = UIColor.systemPurpleColor;
 	} else if (ls == 1 && indexPath.row == 3) {

@@ -55,7 +55,7 @@ struct ann_backend_ops {
 	int (*nvram_set_str)(void *opaque, const char *key, const char *val);
 	int (*mescal_set_enabled)(void *opaque, const char *flag_path, bool enabled);
 	int (*read_serial)(void *opaque, char *buf, size_t cap);
-	int (*manage_packages)(void *opaque, bool install);
+	int (*manage_packages)(void *opaque, const char *action);
 	int (*respring)(void *opaque);
 	int64_t (*now_epoch_sec)(void *opaque);
 	void *opaque;
@@ -270,7 +270,7 @@ darwin_nvram_set_str(void *opaque, const char *key, const char *val)
 }
 
 static int darwin_read_serial(void *opaque, char *buf, size_t cap);
-static int darwin_manage_packages(void *opaque, bool install);
+static int darwin_manage_packages(void *opaque, const char *action);
 static int darwin_respring(void *opaque);
 
 #endif /* !ANN_SETTINGSD_NO_DARWIN_IO */

@@ -3,6 +3,7 @@ package main
 
 import (
 	"archive/zip"
+	"embed"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -12,6 +13,12 @@ import (
 	"strings"
 	"syscall"
 )
+
+// ElleKit uses the Procursus dhinakg-keyring key. The other public keys
+// come from the pinned 1900 bootstrap. Each source names its own key.
+//
+//go:embed ellekit.gpg havoc.gpg chariz.gpg memo.gpg
+var repositoryKeys embed.FS
 
 const (
 	appDir     = "Applications/Sileo.app"
@@ -153,10 +160,8 @@ func installMetadata(root *os.Root, version, control string, paths []string) err
 			return err
 		}
 	}
-	if _, err = root.Lstat("etc/apt/sources.list.d/ellekit.sources"); errors.Is(err, fs.ErrNotExist) {
-		if err = writeNew(root, "etc/apt/sources.list.d/ellekit.sources", "Types: deb\nURIs: https://ellekit.space/\nSuites: ./\nComponents:\n"); err != nil {
-			return err
-		}
+	if err = installRootlessSources(root); err != nil {
+		return err
 	}
 	for _, dir := range []string{"var/mobile", "var/mobile/Library", "var/mobile/Library/Preferences", "var/mobile/Library/Caches", "var/mobile/Documents", "var/lib/apt/sileolists", "var/lib/apt/sileolists/partial"} {
 		if err = root.MkdirAll(dir, 0755); err != nil {
@@ -186,11 +191,11 @@ func installMetadata(root *os.Root, version, control string, paths []string) err
 	return nil
 }
 
-// Build only from a newly verified, unmodified Sileo data archive. No package
+// Build only from a newly verified, unmodified app archive. No package
 // maintenance scripts or caller-provided paths are passed to the app installer.
-func writeIPA(root *os.Root, out io.Writer) error {
+func writeIPA(root *os.Root, out io.Writer, bundleDir string) error {
 	zw := zip.NewWriter(out)
-	err := fs.WalkDir(root.FS(), appDir, func(n string, de fs.DirEntry, walkErr error) error {
+	err := fs.WalkDir(root.FS(), bundleDir, func(n string, de fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -222,4 +227,39 @@ func writeIPA(root *os.Root, out io.Writer) error {
 		return errors.Join(err, f.Close())
 	})
 	return errors.Join(err, zw.Close())
+}
+
+const procursusSuite = "1900"
+
+func installRootlessSources(root *os.Root) error {
+	const lists = "etc/apt/sources.list.d/"
+	if err := root.MkdirAll("etc/apt/keyrings", 0755); err != nil {
+		return err
+	}
+	for _, repo := range []struct{ name, host, key, suite, components string }{
+		{"procursus", "apt.procurs.us", "memo", procursusSuite, " main"},
+		{"ellekit", "ellekit.space", "ellekit", "./", ""},
+		{"havoc", "havoc.app", "havoc", "./", ""},
+		{"chariz", "repo.chariz.com", "chariz", "./", ""},
+	} {
+		file := lists + repo.name + ".sources"
+		if _, err := root.Lstat(file); err == nil {
+			continue
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		key, err := repositoryKeys.ReadFile(repo.key + ".gpg")
+		if err != nil {
+			return err
+		}
+		path := "etc/apt/keyrings/" + repo.key + ".gpg"
+		if err = writeNew(root, path, string(key)); err != nil {
+			return err
+		}
+		body := fmt.Sprintf("Types: deb\nURIs: https://%s/\nSuites: %s\nComponents:%s\nSigned-By: /var/jb/%s\n", repo.host, repo.suite, repo.components, path)
+		if err = writeNew(root, file, body); err != nil {
+			return err
+		}
+	}
+	return nil
 }

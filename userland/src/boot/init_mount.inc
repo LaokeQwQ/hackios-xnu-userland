@@ -748,12 +748,8 @@ flash_root(const char *dev)
 		BOOT_FAILURES("init.flash.firmware", failures - checked);
 	}
 	if (stat("/jb-bin", &fw_st) == 0) {
-		/*
-		 * The package manager's prefix is in the boot volume (/jb), and Sileo runs mv, cp, rm, mkdir
-		 * and chmod from /bin, where iOS has df and ps alone (userland/build.sh, SILEO_BIN): the boot
-		 * volume's jb-bin -- those five, links into the prefix -- over the volume's /bin as a union
-		 * mount, through which what it does not have is found in the /bin below.
-		 */
+		/* Sileo uses /bin for file operations on systems it does not recognize.
+		 * The read-only upper layer keeps the system's other commands visible. */
 		ok = mount("bindfs", "/flash/bin", MNT_RDONLY | MNT_UNION, (void *)"/jb-bin") == 0;
 		if (!ok) {
 			BOOT_ERRNO("init.flash.bin", errno);
