@@ -118,6 +118,8 @@ TARGETS = [
         "type": "exe",
         "sources": ["src/apps/exthidtool.c"],
         "flags": ["-O1", "-Wall", "-Wextra", "-Werror", "-framework", "CoreFoundation"],
+        "entitlements": "src/apps/exthidtool.entitlements",
+        "info_plist": "src/apps/exthidtool.plist",
     },
     {
         "name": "annibale_remote",
@@ -602,6 +604,16 @@ def build_target(target: dict, obj_dir: Path, drv_dir: Path, cache: dict, force:
         sign_ent_path = dep_dir / f"{name}.entitlements"
         sign_ent_path.write_text(clean_text)
 
+    # Embedded Info.plist (__TEXT,__info_plist) if any
+    info_plist_path = None
+    if target.get("info_plist"):
+        ip_p = Path(target["info_plist"])
+        if not ip_p.is_absolute():
+            ip_p = USERLAND_DIR / ip_p
+        info_plist_path = ip_p.resolve()
+        if not info_plist_path.is_file():
+            raise FileNotFoundError(f"Info.plist file not found for {name}: {info_plist_path}")
+
     # Build command line(s) and dependency file list
     dep_files = []
     if len(sources) == 1:
@@ -617,6 +629,8 @@ def build_target(target: dict, obj_dir: Path, drv_dir: Path, cache: dict, force:
             cmd.append("-bundle")
 
         cmd += target["flags"]
+        if info_plist_path:
+            cmd.append(f"-Wl,-sectcreate,__TEXT,__info_plist,{info_plist_path}")
         cmd += ["-MMD", "-MF", str(dep_file), str(sources[0]), "-o", str(out_path)]
         compile_cmds = [cmd]
         link_cmd = None
@@ -645,6 +659,8 @@ def build_target(target: dict, obj_dir: Path, drv_dir: Path, cache: dict, force:
         elif target_type == "bundle":
             link_cmd.append("-bundle")
         link_cmd += target["flags"]
+        if info_plist_path:
+            link_cmd.append(f"-Wl,-sectcreate,__TEXT,__info_plist,{info_plist_path}")
         for obj_i in obj_files:
             link_cmd.append(str(obj_i))
         link_cmd += ["-o", str(out_path)]
@@ -699,6 +715,8 @@ def build_target(target: dict, obj_dir: Path, drv_dir: Path, cache: dict, force:
     all_dep_paths = set(sources) | set(header_deps)
     if ent_path:
         all_dep_paths.add(ent_path)
+    if info_plist_path:
+        all_dep_paths.add(info_plist_path)
 
     dep_hashes = {str(p): sha256_file(p) for p in sorted(all_dep_paths) if p.is_file()}
 
