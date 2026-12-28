@@ -263,6 +263,12 @@ TARGETS = [
         "sources": ["src/tools/aks_migrate.c"],
         "flags": ["-O1", "-Wall", "-Wextra", "-Werror", "-framework", "CoreFoundation", "-framework", "IOKit", "-lsqlite3"],
     },
+    {
+        "name": "annibale-remoted",
+        "type": "exe",
+        "sources": ["src/apps/annibale_remoted.c"],
+        "flags": ["-O1", "-Wall", "-Wextra", "-Werror", "-framework", "CoreFoundation", "-framework", "IOKit", "-lz"],
+    },
     {"name": "svcprobe", "type": "exe", "sources": ["src/tests/svcprobe.c"], "flags": ["-O1"]},
     {
         "name": "keychain_test",
