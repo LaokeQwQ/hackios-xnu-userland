@@ -181,6 +181,7 @@ mock_get_int(void *opaque, const char *name, int32_t *out_val)
 {
 	(void)opaque;
 	if (strcmp(name, "kern.annibale.battery_soc") == 0) { *out_val = 84; return 0; }
+	if (strcmp(name, "kern.annibale.modem_state") == 0) { *out_val = 0; return 0; }
 	if (strcmp(name, "kern.annibale.fb_overlay") == 0) { *out_val = 2; return 0; }
 	if (strcmp(name, "kern.annibale.fb_island") == 0) { *out_val = 1; return 0; }
 	return ENOENT;
@@ -208,6 +209,14 @@ mock_get_str(void *opaque, const char *name, char *buf, size_t cap)
 	}
 	if (strcmp(name, "kern.annibale.sys_sleep") == 0) {
 		snprintf(buf, cap, "enabled=1 cycles=3");
+		return 0;
+	}
+	if (strcmp(name, "kern.annibale.bb_sahara") == 0) {
+		snprintf(buf, cap, "nas_reg=-1 mpss_stops=1 dms_ack=-1 dms_seen=-1 dms_prev=0");
+		return 0;
+	}
+	if (strcmp(name, "kern.annibale.ipa_status") == 0) {
+		snprintf(buf, cap, "req=1 ready=0 pwr=1 gsi=0 dpm=0 qmi=0");
 		return 0;
 	}
 	if (strcmp(name, "kern.annibale.gpu_fault") == 0) {
@@ -431,6 +440,9 @@ test_export_file_and_rpc(const char *tmp_dir, const char *sock_dir)
 	assert(strstr(report, "kern.bootargs=debug=0x8 serial=[REDACTED] wifi_mac=[REDACTED]") != NULL);
 	assert(strstr(report, "kern.apfs_wstats=commits=12 blocks=240 failures=0") != NULL);
 	assert(strstr(report, "kern.annibale.sys_sleep=enabled=1 cycles=3") != NULL);
+	assert(strstr(report, "kern.annibale.modem_state=0\n") != NULL);
+	assert(strstr(report, "kern.annibale.bb_sahara=nas_reg=-1 mpss_stops=1 dms_ack=-1 dms_seen=-1 dms_prev=0\n") != NULL);
+	assert(strstr(report, "kern.annibale.ipa_status=req=1 ready=0 pwr=1 gsi=0 dpm=0 qmi=0\n") != NULL);
 	assert(strstr(report, "kern.annibale.battery_soc=84") != NULL);
 	assert(strstr(report, "[panic_log]\n=== HACKIOS KERNEL CRASH LOG ===\nReason: panic_trap, Time: 41 sec") != NULL);
 	assert(strstr(report, "panic: lock timeout serial=[REDACTED]") != NULL);
