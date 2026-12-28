@@ -118,6 +118,8 @@ static ssize_t read_whole(const char *path, char *buf, size_t size) {
     return (ssize_t)pos;
 }
 
+#define BOOT_ERRNO(tag, err) ((void)(err))
+#define BOOT_FAILURES(tag, count) ((void)(count))
 #define mount fake_mount
 #define lstat fake_lstat
 #define stat(p, s) fake_stat(p, s)

@@ -121,7 +121,8 @@ static void *record_dlopen(const char *path, int flags) { (void)path; (void)flag
 static const char *test_getprogname(void) { return program; }
 #define getprogname test_getprogname
 static void sb26_log_self_uuid(const char *p) { (void)p; uuid_calls++; }
-static void sb26_ensure_chinese_preferences(void) { prefs_calls++; }
+static void sb26_schedule_safemode_notice_if_active(void) {}
+static void sb26_seed_language_preferences(void) { prefs_calls++; }
 static void sb26_ensure_watchdog_preferences(void) {}
 static void sb26_clear_wifi_join_failures(void) { wifi_calls++; }
 static void sb26_sync_initial_brightness(int value) { (void)value; brightness_calls++; }

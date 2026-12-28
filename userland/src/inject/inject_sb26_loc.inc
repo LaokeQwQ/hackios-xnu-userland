@@ -7,55 +7,60 @@
 static CFMutableDictionaryRef sb26_loctable_name_cache;
 static os_unfair_lock sb26_loctable_lock = OS_UNFAIR_LOCK_INIT;
 
-static int
-sb26_system_prefers_zh(void)
+static CFPropertyListRef
+sb26_copy_global_pref(CFStringRef key)
 {
-    static int cached = -1;
-    if (cached != -1) return cached;
+    return CFPreferencesCopyValue(key, kCFPreferencesAnyApplication,
+        kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+}
 
-    int is_zh = 1;
-    const char *pref_path = "/private/var/mobile/Library/Preferences/.GlobalPreferences.plist";
-    int fd = open(pref_path, O_RDONLY);
-    if (fd >= 0) {
-        struct stat st;
-        if (fstat(fd, &st) == 0 && st.st_size > 0 && st.st_size < 256 * 1024) {
-            void *buf = malloc((size_t)st.st_size);
-            if (buf) {
-                if (read(fd, buf, (size_t)st.st_size) == st.st_size) {
-                    CFDataRef data = CFDataCreateWithBytesNoCopy(kCFAllocatorDefault,
-                        (const UInt8 *)buf, st.st_size, kCFAllocatorMalloc);
-                    if (data) {
-                        CFPropertyListRef plist = CFPropertyListCreateWithData(kCFAllocatorDefault,
-                            data, kCFPropertyListImmutable, NULL, NULL);
-                        CFRelease(data);
-                        if (plist && CFGetTypeID(plist) == CFDictionaryGetTypeID()) {
-                            CFArrayRef langs = (CFArrayRef)CFDictionaryGetValue((CFDictionaryRef)plist, CFSTR("AppleLanguages"));
-                            if (langs && CFGetTypeID(langs) == CFArrayGetTypeID() && CFArrayGetCount(langs) > 0) {
-                                CFTypeRef first = CFArrayGetValueAtIndex(langs, 0);
-                                if (first && CFGetTypeID(first) == CFStringGetTypeID()) {
-                                    is_zh = CFStringHasPrefix((CFStringRef)first, CFSTR("zh")) ? 1 : 0;
-                                }
-                            }
-                        }
-                        if (plist) CFRelease(plist);
-                    } else {
-                        free(buf);
-                    }
-                } else {
-                    free(buf);
-                }
-            }
-        }
-        close(fd);
+/* Seed a new user only. Settings owns language order and region after setup. */
+static void
+sb26_seed_language_preferences(void)
+{
+    CFPropertyListRef languages = sb26_copy_global_pref(CFSTR("AppleLanguages"));
+    if (languages) {
+        CFRelease(languages);
+        return;
     }
-    cached = is_zh;
-    return is_zh;
+    CFPropertyListRef locale = sb26_copy_global_pref(CFSTR("AppleLocale"));
+    if (locale) {
+        CFRelease(locale);
+        return;
+    }
+    const void *defaults[] = { CFSTR("zh-Hans-CN"), CFSTR("zh-Hans"), CFSTR("en-CN"), CFSTR("en") };
+    CFArrayRef initial = CFArrayCreate(NULL, defaults, 4, &kCFTypeArrayCallBacks);
+    if (!initial) return;
+    CFPreferencesSetValue(CFSTR("AppleLanguages"), initial, kCFPreferencesAnyApplication,
+        kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    CFPreferencesSetValue(CFSTR("AppleLocale"), CFSTR("zh_CN"), kCFPreferencesAnyApplication,
+        kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    CFRelease(initial);
+    CFPreferencesSynchronize(kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+}
+
+/* lsd can outlive a SpringBoard language change. Only the Chinese names are cached. */
+static int
+sb26_prefers_simplified_chinese(void)
+{
+    CFArrayRef languages = sb26_copy_global_pref(CFSTR("AppleLanguages"));
+    if (!languages) return 0;
+    int use_zh = 0;
+    if (CFGetTypeID(languages) == CFArrayGetTypeID() && CFArrayGetCount(languages)) {
+        CFStringRef first = CFArrayGetValueAtIndex(languages, 0);
+        if (CFGetTypeID(first) == CFStringGetTypeID()) {
+            use_zh = CFEqual(first, CFSTR("zh-Hans")) || CFStringHasPrefix(first, CFSTR("zh-Hans-")) ||
+                CFEqual(first, CFSTR("zh-CN"));
+        }
+    }
+    CFRelease(languages);
+    return use_zh;
 }
 
 static CFStringRef
 sb26_loctable_display_name_for_path(const char *bundle_path)
 {
-    if (!bundle_path || !bundle_path[0] || !sb26_system_prefers_zh()) return NULL;
+    if (!bundle_path || !bundle_path[0]) return NULL;
 
     CFStringRef path_key = CFStringCreateWithCString(kCFAllocatorDefault, bundle_path, kCFStringEncodingUTF8);
     if (!path_key) return NULL;
@@ -139,7 +144,7 @@ sb26_loctable_display_name_for_path(const char *bundle_path)
 static CFStringRef
 sb26_resolve_bundle_obj_zh_name(id obj)
 {
-    if (!obj || !sb26_system_prefers_zh()) return NULL;
+    if (!obj || !sb26_prefers_simplified_chinese()) return NULL;
     SEL url_sel = sel_registerName("bundleURL");
     SEL info_sel = sel_registerName("info");
     SEL app_sel = sel_registerName("application");
