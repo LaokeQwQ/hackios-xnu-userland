@@ -13,6 +13,20 @@
 #include "mini.h"
 #include "boot_failure.h"
 
+#ifndef ENOENT
+#define ENOENT 2
+#endif
+
+/* The small Boot volume has /flash instead of the system tree. init binds xpc after mounting iOS. */
+static int
+defer_xpc_to_init(void)
+{
+	struct stat st;
+
+	return lstat("/System/Library/xpc", &st) != 0 && errno == ENOENT &&
+	    lstat("/flash", &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR;
+}
+
 int
 main(int argc, char **argv, char **envp)
 {
@@ -38,7 +52,7 @@ main(int argc, char **argv, char **envp)
 			BOOT_ERRNO("stage0.jobs", errno);
 			printf("stage0: cannot bind /annibale/LaunchDaemons: %s\n", strerror(errno));
 		}
-		if (lstat("/annibale/xpc/launchd.plist", &st) == 0 &&
+		if (lstat("/annibale/xpc/launchd.plist", &st) == 0 && !defer_xpc_to_init() &&
 		    mount("bindfs", "/System/Library/xpc", MNT_RDONLY, (void *)"/annibale/xpc") != 0) {
 			BOOT_ERRNO("stage0.xpc", errno);
 			printf("stage0: cannot bind /annibale/xpc: %s\n", strerror(errno));
