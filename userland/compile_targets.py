@@ -257,6 +257,12 @@ TARGETS = [
         "flags": ["-O1", "-framework", "CoreFoundation", "-framework", "IOKit", "-lsqlite3"],
         "entitlements": "src/tests/battery_test.entitlements",
     },
+    {
+        "name": "aks-migrate",
+        "type": "exe",
+        "sources": ["src/tools/aks_migrate.c"],
+        "flags": ["-O1", "-Wall", "-Wextra", "-Werror", "-framework", "CoreFoundation", "-framework", "IOKit", "-lsqlite3"],
+    },
     {"name": "svcprobe", "type": "exe", "sources": ["src/tests/svcprobe.c"], "flags": ["-O1"]},
     {
         "name": "keychain_test",
