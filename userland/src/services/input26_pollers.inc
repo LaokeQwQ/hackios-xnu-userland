@@ -105,6 +105,53 @@ orientation_from_accel(const struct annibale_motion_snapshot_v2 *sample)
 	}
 	return y >= 0 ? 1 : 2;             /* portrait / portrait upside down */
 }
+
+/*
+ * Stabilize the discrete orientation only. Keep the raw accelerometer, gyro
+ * and fusion channels unfiltered. A one-second HID delivery throttle alone
+ * aliases axis noise into rotations and doesn't protect copyEvent at all.
+ * Zero means no new confirmed pose; it cannot revalidate a stale cache.
+ */
+static int
+orientation_update(const struct annibale_motion_snapshot_v2 *sample, int previous, int *opposite)
+{
+	int pending = *opposite;
+	*opposite = 0;
+	int64_t axis[3], norm2 = 0;
+	for (unsigned i = 0; i < 3; i++) {
+		int64_t v = sample->sample.xyz_milli[i];
+		axis[i] = v < 0 ? -v : v;
+		/* Reject clipped values before squaring them. */
+		if (axis[i] > 13000) {
+			return 0;
+		}
+		norm2 += v * v;
+	}
+	/* Acceleration far from gravity doesn't establish a new orientation. */
+	if (norm2 < 7000 * 7000 || norm2 > 13000 * 13000) {
+		return 0;
+	}
+	int next = orientation_from_accel(sample);
+	if (!previous || next == previous) {
+		return next;
+	}
+	/* The six codes are pairs for Y, X and Z, respectively. Require the
+	 * winning axis to lead by 1 m/s^2 (~4 degrees past the diagonal). */
+	unsigned winner = next <= 2 ? 1 : next <= 4 ? 0 : 2;
+	for (unsigned i = 0; i < 3; i++) {
+		if (i != winner && axis[winner] < axis[i] + 1000) {
+			return 0;
+		}
+	}
+	/* A direct 180-degree change without passing through another axis
+	 * needs a second distinct sample. Quarter turns remain immediate. */
+	if ((next - 1) / 2 == (previous - 1) / 2 && pending != next) {
+		*opposite = next;
+		return 0;
+	}
+	return next;
+}
+
 static IOHIDEventRef create_motion_event_from_sample(uint32_t type, const struct annibale_motion_snapshot_v2 *sample)
 {
 	double x, y, z;
@@ -257,6 +304,8 @@ poll_motion(void)
 {
 	static int fd = -1;
 	static bool disabled[2], reported[2];
+	static int orientation_opposite;
+	bool accel_retry = false;
 	if (fd < 0) {
 		fd = open(ANNIBALE_SENSORS_DEVICE, O_RDONLY | O_NONBLOCK);
 		if (fd < 0) return true;
@@ -271,10 +320,12 @@ poll_motion(void)
 		if (error == EBADF || error == ENXIO || error == ENODEV) {
 			pthread_mutex_lock(&motion_lock);
 			cached_accel_valid = cached_gyro_valid = cached_orientation_valid = false;
+			cached_orientation = 0;
 			pthread_mutex_unlock(&motion_lock);
 			motion_last_dispatch_us[0] = motion_last_dispatch_us[1] = 0;
 			last_orientation_sent = 0;
 			last_orientation_dispatch_us = 0;
+			orientation_opposite = 0;
 			reset_motion_fusion();
 			close(fd);
 			fd = -1;
@@ -282,6 +333,7 @@ poll_motion(void)
 		}
 		sample[i].sample.received_at = 0;
 		interrupted[i] = error == EINTR;
+		if (i == 0 && error == EAGAIN) accel_retry = true;
 		if (error == ENOTTY) {
 			disabled[i] = true;
 			say("input26: motion %s unavailable\n", i ? "gyro" : "accel");
@@ -304,16 +356,27 @@ poll_motion(void)
 		*valid = fresh;
 	}
 	if (changed[0]) {
-		cached_orientation = orientation_from_accel(&sample[0]);
+		int confirmed = orientation_update(&sample[0], cached_orientation, &orientation_opposite);
+		if (confirmed) {
+			cached_orientation = confirmed;
+			cached_orientation_valid = true;
+		}
 		cached_orientation_time = sample[0].sample.received_at;
 	}
-	cached_orientation_valid = cached_accel_valid;
-	int orientation = cached_orientation;
+	if (!cached_accel_valid) {
+		/* On a transient gap retain only the last confirmed direction
+		 * for hysteresis. Neither copyEvent nor dispatch may use it
+		 * until fresh evidence confirms a pose. */
+		cached_orientation_valid = false;
+		orientation_opposite = 0;
+		if (!accel_retry && !interrupted[0]) cached_orientation = 0;
+	}
+	int orientation = cached_orientation_valid ? cached_orientation : 0;
 	pthread_mutex_unlock(&motion_lock);
 
 	/* Compare with the last *delivered* value on each tick. A change inside
 	 * the one-second throttle window must not vanish if the device stays still. */
-	if (sample[0].sample.received_at) {
+	if (orientation) {
 		dispatch_orientation(orientation, sample[0].sample.received_at);
 	} else {
 		last_orientation_sent = 0;

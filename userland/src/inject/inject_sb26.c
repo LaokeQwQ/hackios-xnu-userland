@@ -826,6 +826,77 @@ sb26_schedule_safemode_notice_if_active(void)
     });
 }
 
+static int
+sb26_env_disabled(const char *val)
+{
+    if (!val || !val[0]) return 0;
+    return !strcmp(val, "0") || !strcmp(val, "off") || !strcmp(val, "OFF") ||
+           !strcmp(val, "false") || !strcmp(val, "FALSE") ||
+           !strcmp(val, "no") || !strcmp(val, "NO");
+}
+
+static int
+sb26_hook_inst_method(Class cls, const char *sel_name, IMP repl, IMP *orig)
+{
+    Method m = cls ? class_getInstanceMethod(cls, sel_registerName(sel_name)) : NULL;
+    if (!m) return 0;
+    IMP cur = method_getImplementation(m);
+    if (cur != repl) {
+        if (orig && !*orig) __atomic_store_n(orig, cur, __ATOMIC_RELEASE);
+        method_setImplementation(m, repl);
+    }
+    return 1;
+}
+
+/*
+ * P20: let the native shutdown coordinator finish its asynchronous tasks,
+ * including Bluetooth. A cancelled/failed transition may return to the same
+ * SpringBoard process; a process-global fast-shutdown flag cannot model that.
+ */
+
+/*
+ * Suppress legacy CoreTelephony carrier OTA activation alerts in
+ * -[SBTelephonyManager _provisioningUpdateWithStatus:slot:] (status 0/1/2).
+ * Kill-switch: ANNIBALE_SB_PROV_GUARD=0 or RW_SB_PROV_GUARD=0.
+ */
+static int g_sb26_prov_guard_enabled = 1;
+static volatile int g_sb26_prov_hooked;
+static volatile int g_sb26_prov_log_cnt;
+static void (*orig_sb26_tel_prov_update)(id, SEL, int, long);
+
+static int
+sb26_prov_should_suppress(int guard_enabled, int status)
+{
+    return guard_enabled && (status == 0 || status == 1 || status == 2);
+}
+
+static void
+sb26_tel_prov_update(id self, SEL _cmd, int status, long slot)
+{
+    if (sb26_prov_should_suppress(g_sb26_prov_guard_enabled, status)) {
+        int n = __sync_add_and_fetch(&g_sb26_prov_log_cnt, 1);
+        if (n <= 4) {
+            fprintf(stderr, "sb26: telephony-prov: suppressed _provisioningUpdateWithStatus:(%d) slot=%ld (#%d)\n",
+                status, slot, n);
+        }
+        return;
+    }
+    void (*orig_fn)(id, SEL, int, long) = __atomic_load_n(&orig_sb26_tel_prov_update, __ATOMIC_ACQUIRE);
+    if (orig_fn) orig_fn(self, _cmd, status, slot);
+}
+
+static void
+sb26_prov_apply_hooks(void)
+{
+    if (!g_sb26_prov_guard_enabled || __atomic_load_n(&g_sb26_prov_hooked, __ATOMIC_ACQUIRE)) return;
+    Class tel = objc_getClass("SBTelephonyManager");
+    if (tel && __sync_bool_compare_and_swap(&g_sb26_prov_hooked, 0, 1)) {
+        int ok = sb26_hook_inst_method(tel, "_provisioningUpdateWithStatus:slot:",
+            (IMP)sb26_tel_prov_update, (IMP *)&orig_sb26_tel_prov_update);
+        fprintf(stderr, "sb26: hook SBTelephonyManager _provisioningUpdateWithStatus:slot: -> %d\n", ok);
+    }
+}
+
 __attribute__((constructor)) static void
 install_sb26(void)
 {
@@ -889,6 +960,14 @@ install_sb26(void)
         fprintf(stderr, "sb26: build=23G90 activation_installed=%d\n", installed);
     }
     install_unlock();
+    g_sb26_prov_guard_enabled =
+        !sb26_env_disabled(getenv("ANNIBALE_SB_PROV_GUARD")) &&
+        !sb26_env_disabled(getenv("RW_SB_PROV_GUARD"));
+    if (!g_sb26_prov_guard_enabled) {
+        fprintf(stderr, "sb26: telephony-prov: guard disabled via env\n");
+    } else {
+        sb26_prov_apply_hooks();
+    }
     sb26_install_layer_dump();
     sb26_install_rate(slide);
     sb26_install_fod_hud();

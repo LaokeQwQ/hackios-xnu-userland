@@ -908,11 +908,16 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		if (key_is(key, "AFWindowParams")) {
 			af_window(s, value);
 		} else if (key_is(key, "LockAFNow")) {
-			s->af_locked = true;
+			s->af_locked = value == NULL || CFGetTypeID(value) != CFBooleanGetTypeID() || CFBooleanGetValue(value);
+			if (s->af_locked) {
+				s->af_now = false;
+				s->focus_cmdid = 0;
+			}
 		} else if (key_is(key, "AutoFocusNow") || key_is(key, "ContinuousAutoFocusNow") || key_is(key, "FocusNow") ||
 		    key_is(key, "PeakTrackingFocusNow")) {
 			s->af_locked = false;
 			s->af_now = true;
+			s->focus_cmdid = 0;
 			if (value != NULL && CFGetTypeID(value) == CFDictionaryGetTypeID()) {
 				CFTypeRef id = CFDictionaryGetValue((CFDictionaryRef)value, CFSTR("CommandID"));
 				int64_t n = 0;

@@ -117,30 +117,27 @@
 	switch (indexPath.row) {
 	case 0:
 		cfg.text = @"供电状态与电量";
-		cfg.secondaryText = _telemetry.batteryPresent
+		cfg.secondaryText = (_telemetry.batteryPresent && _telemetry.socPct >= 0)
 		    ? [NSString stringWithFormat:@"%@ · %d%%", [_telemetry powerBadgeText], _telemetry.socPct]
 		    : @"暂无读数";
 		break;
 	case 1: {
 		cfg.text = @"电池净功率 / 电流";
 		double watts = [_telemetry netPowerWatts];
-		cfg.secondaryText = _telemetry.batteryPresent
+		cfg.secondaryText = (_telemetry.currentValid && _telemetry.voltageMv > 0)
 		    ? [NSString stringWithFormat:@"%+.2f W (%+d mA)", watts, _telemetry.currentMa]
 		    : @"--";
 		break;
 	}
 	case 2:
 		cfg.text = @"电池电压 / 温度";
-		cfg.secondaryText = (_telemetry.voltageMv > 0)
+		cfg.secondaryText = (_telemetry.voltageMv > 0 && _telemetry.tempC > -273)
 		    ? [NSString stringWithFormat:@"%.3f V · %d°C", (double)_telemetry.voltageMv / 1000.0, _telemetry.tempC]
 		    : @"--";
 		break;
 	case 3: {
-		cfg.text = @"循环次数与健康度";
-		NSInteger health = [_telemetry batteryHealthPercent];
-		cfg.secondaryText = (health > 0)
-		    ? [NSString stringWithFormat:@"%d 次 · %ld%%", _telemetry.cycles, (long)health]
-		    : [NSString stringWithFormat:@"%d 次", _telemetry.cycles];
+		cfg.text = @"电量计健康度";
+		cfg.secondaryText = [_telemetry batteryGaugeText];
 		break;
 	}
 	case 4:

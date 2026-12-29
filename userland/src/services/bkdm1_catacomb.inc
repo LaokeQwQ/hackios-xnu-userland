@@ -79,17 +79,44 @@
 	}
 }
 
+/* LIST is read-only. An interrupted device wait is not an empty index.
+ * Never replay a capture, enrollment, removal or save operation here. */
+static bool
+bkdm1_temporary_list_error(int rc)
+{
+	return rc == EINTR || rc == EAGAIN || rc == EBUSY;
+}
+
+static int
+bkdm1_read_index(int fd, struct annibale_fp_list *list)
+{
+	for (unsigned attempt = 0; ; attempt++) {
+		memset(list, 0, sizeof(*list));
+		if (ioctl(fd, ANNIBALE_FP_IOC_LIST, list) == 0) {
+			return 0;
+		}
+		int rc = errno ?: EIO;
+		if (attempt >= 2 || !bkdm1_temporary_list_error(rc)) {
+			return rc;
+		}
+		if (rc != EINTR) {
+			usleep(10000u * (attempt + 1));
+		}
+	}
+}
+
 /* The native synchronizer can delete unmatched identities in either store.
  * Reject incomplete or stale snapshots before it is allowed to reconcile them. */
 - (int)verifyMesaCatalogAfterLoadIntoEmptyList:(BOOL)wasEmpty
 {
-	if (_catalogStartupError) {
-		return _catalogStartupError;
+	int startup = atomic_load(&_catalogStartupError);
+	if (startup) {
+		return startup;
 	}
 	NSRecursiveLock *lock = [self catacombLock];
 	[lock lock];
 	struct annibale_fp_list list = { 0 };
-	int rc = ioctl(_devFd, ANNIBALE_FP_IOC_LIST, &list) == 0 ? 0 : (errno ?: EIO);
+	int rc = bkdm1_read_index(_devFd, &list);
 	uint64_t count = [super identitiesCount];
 	/* First unlock reloads the archive even after a successful boot load.
 	 * Only discard newly unarchived names when both the previous in-memory
@@ -136,6 +163,7 @@
 
 - (int)prepareMesaCatalog
 {
+	_pendingEmptyIndexRead = NO;
 	int rc = [self cacheAccessories];
 	BK_TRACE("catalog.accessories rc=%#x", rc);
 	if (rc) {
@@ -157,7 +185,8 @@
 		return userFile;
 	}
 	if (!rc) {
-		rc = [self verifyMesaCatalog];
+		rc = [self verifyMesaCatalogAfterLoadIntoEmptyList:(userFile == 0)];
+		_pendingEmptyIndexRead = userFile == ENOENT && bkdm1_temporary_list_error(rc);
 	}
 	if (!rc && [self identitiesCount]) {
 		rc = [self updatePropertiesOfIdentities];
@@ -165,6 +194,48 @@
 	if (!rc) {
 		[self setTemplatesAtBoot:[self identitiesCount] != 0];
 	}
+	return rc;
+}
+
+/* On a new installation an interrupted initial LIST used to disable the
+ * listener until restart. Retry only that read on a subsequent readiness
+ * query. Never reload an archive, write state or clear an unverified list. */
+- (int)enrollmentStartupStatus
+{
+	int rc = atomic_load(&_catalogStartupError);
+	if (!bkdm1_temporary_list_error(rc)) {
+		return rc;
+	}
+	NSRecursiveLock *lock = [self catacombLock];
+	if (lock == nil) {
+		return rc;
+	}
+	[lock lock];
+	rc = atomic_load(&_catalogStartupError);
+	if (_pendingEmptyIndexRead && bkdm1_temporary_list_error(rc) &&
+	    !_loadingUserCatalog && !_userCatalogFlags && [super identitiesCount] == 0) {
+		uint32_t uid = [self currentAccountUserID];
+		int user = [self catalogFileStatus:[CatacombComponent componentForUserID:uid]];
+		int master = [self catalogFileStatus:[CatacombComponent masterComponent]];
+		if (!user || !master) {
+			rc = ESTALE;
+		} else if (user != ENOENT || master != ENOENT) {
+			rc = user != ENOENT ? user : master;
+		} else {
+			struct annibale_fp_list list;
+			rc = bkdm1_read_index(_devFd, &list);
+			if (!rc && list.count != 0) {
+				rc = ESTALE;
+			}
+			if (!rc) {
+				[self setTemplatesAtBoot:NO];
+			}
+		}
+		_pendingEmptyIndexRead = bkdm1_temporary_list_error(rc);
+		atomic_store(&_catalogStartupError, rc);
+		BK_TRACE("catalog.startup.retry rc=%#x", rc);
+	}
+	[lock unlock];
 	return rc;
 }
 
@@ -272,9 +343,10 @@
 {
 	NSRecursiveLock *lock = [self catacombLock];
 	[lock lock];
-	if (_catalogStartupError || (_userCatalogFlags & kBKCatalogDirty)) {
+	int startup = atomic_load(&_catalogStartupError);
+	if (startup || (_userCatalogFlags & kBKCatalogDirty)) {
 		[lock unlock];
-		return _catalogStartupError ?: EBUSY;
+		return startup ?: EBUSY;
 	}
 	BOOL wasEmpty = [super identitiesCount] == 0;
 	if (!wasEmpty) {
@@ -342,8 +414,9 @@
  * state only after the whole native save has returned successfully. */
 - (int)saveCatacombForComponents:(NSArray<CatacombComponent *> *)components
 {
-	if (_catalogStartupError) {
-		return _catalogStartupError;
+	int startup = atomic_load(&_catalogStartupError);
+	if (startup) {
+		return startup;
 	}
 	NSRecursiveLock *lock = [self catacombLock];
 	[lock lock];
@@ -423,8 +496,9 @@
 
 - (int)rollbackCommittedEnrollmentUUID:(NSUUID *)uuid forUser:(uint32_t)uid
 {
-	if (_catalogStartupError) {
-		return _catalogStartupError;
+	int startup = atomic_load(&_catalogStartupError);
+	if (startup) {
+		return startup;
 	}
 	if (uuid == nil || uid != [self currentAccountUserID]) {
 		return EINVAL;

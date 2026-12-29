@@ -22,8 +22,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) BOOL charging;
 @property (nonatomic, assign) int32_t chargerAction;
 @property (nonatomic, assign) int32_t cycles;
-@property (nonatomic, assign) int32_t fullUah;
-@property (nonatomic, assign) int32_t designUah;
+@property (nonatomic, assign) int32_t gaugeSohPct;
+@property (nonatomic, assign) BOOL currentValid;
 @property (nonatomic, assign) BOOL batteryOnlyValid;
 @property (nonatomic, assign) BOOL batteryOnly;
 @property (nonatomic, assign) int32_t fbOverlay;
@@ -35,7 +35,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) struct ann_usbc_state usbcState;
 
 - (double)netPowerWatts;
-- (NSInteger)batteryHealthPercent;
+- (NSString *)batteryGaugeText;
 - (NSString *)powerBadgeText;
 @end
 

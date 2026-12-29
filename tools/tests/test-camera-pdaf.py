@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Host ASan+UBSan unit tests for rear wide OVX8000 PDAF EEPROM parser and disparity estimator."""
+"""Exercise OVX8000 phase matching and the worker lens controller with ASan and UBSan."""
+import os
+import shlex
+import sys
 from pathlib import Path
 import subprocess
 import tempfile
@@ -142,6 +145,8 @@ check_all_shifts(uint32_t width)
     free(left);
 }
 
+#include "camera-focus.fixture.c"
+
 int
 main(void)
 {
@@ -214,11 +219,23 @@ main(void)
     fill_pd_frame(pd_raw, 2.0, 1.0, 1.0, true);
     assert(!pdaf_measure(&cal, &f, pd_raw, win, 300, &res));
 
+    /* Boundary-edge monotonic gradient (no interior minimum) returns false */
+    {
+        uint16_t grad[2560];
+        for (uint32_t p = 0; p < 1280; p++) {
+            grad[2 * p + 0] = (uint16_t)(120 + (p * 500) / 1280);
+            grad[2 * p + 1] = (uint16_t)(120 + (p * 500) / 1280 + 20);
+        }
+        for (uint32_t y = 0; y < 480; y++) pack_raw10_row(pd_raw + (size_t)y * 3200, grad, 2560);
+        assert(!pdaf_measure(&cal, &f, pd_raw, win, 400, &res));
+    }
+
     /* Missing PD_VALID flag returns false */
     f.pd_flags = 0;
     fill_pd_frame(pd_raw, 3.0, 320.0 / 256.0, 1.0, false);
     assert(!pdaf_measure(&cal, &f, pd_raw, win, 300, &res));
 
+    check_focus(pd_raw);
     free(pd_raw);
     printf("PASS: test-camera-pdaf (all assertions passed)\n");
     return 0;
@@ -231,15 +248,23 @@ def main():
         d = Path(tmp)
         src = d / "harness.c"
         exe = d / "harness"
-        src.write_text(HARNESS)
+        src.write_text(HARNESS, encoding="utf-8")
+        # Build the production AF state machine without Darwin's capture graph.
+        camera = (SERVICES / "camera_device.c").read_text(encoding="utf-8")
+        worker = (SERVICES / "camera_device_worker.inc").read_text(encoding="utf-8")
+        af_types = camera[camera.index("#define AF_POSITIONS"):camera.index("#define STILL_POOL_SLOTS")]
+        af = worker[worker.index("enum { AF_WATCH"):worker.index("/* the sensor's colour tuning")]
+        (d / "focus.inc").write_text(af_types + af, encoding="utf-8")
+        if sys.platform != "darwin":
+            (d / "sys").mkdir()
+            (d / "sys/ioccom.h").write_text("", encoding="ascii")
         cmd = [
-            "clang", "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror",
+            *shlex.split(os.environ.get("CC", "clang")), "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror",
             "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
-            "-I", str(SERVICES), str(src), "-lm", "-o", str(exe),
+            "-I", str(d), "-I", str(Path(__file__).parent), "-I", str(SERVICES), str(src), "-lm", "-o", str(exe),
         ]
         subprocess.run(cmd, check=True)
-        res = subprocess.run([str(exe)], check=True, capture_output=True, text=True)
-        print(res.stdout.strip())
+        subprocess.run([str(exe)], check=True, timeout=30)
 
 
 if __name__ == "__main__":

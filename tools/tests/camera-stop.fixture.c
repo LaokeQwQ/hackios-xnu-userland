@@ -96,7 +96,7 @@ static int camera_native_frame(int fd, const struct annibale_camera_profile *p, 
     if (mode == CAPTURE_ERROR || captures % 6 == 0) return -1;
     *(struct annibale_camera_frame *)buf = (struct annibale_camera_frame){
         .sensor = p->sensor, .header_bytes = sizeof(struct annibale_camera_frame),
-        .width = 2560, .height = 1920, .sequence = captures, .time = mach_absolute_time()
+        .width = 2560, .height = 1920, .sequence = captures, .time = mach_absolute_time(), .focus = 400
     };
     return 0;
 }
@@ -107,7 +107,24 @@ static void mark_isp(struct isp_stats *st) {
     if (mode == STOP_ISP) stop_during_call();
 }
 
-static void *mock_metadata(void) {
+/* Capture a tap arriving after the frame's request snapshot. The command
+ * ID belongs to the following frame, and the new lens target to neither. */
+static void mock_focus(struct af *af) {
+    focused++;
+    if (mode == NORMAL && captures == 1) {
+        pthread_mutex_lock(&live->lock);
+        live->af_now = true;
+        live->focus_cmdid = 17;
+        pthread_mutex_unlock(&live->lock);
+        af->at = 600;
+    }
+}
+
+static void *mock_metadata(unsigned position, int64_t id) {
+    if (mode == NORMAL) {
+        assert(position == 400);
+        assert(id == (captures == 2 ? 17 : 0));
+    }
     metadata_refs++;
     if (mode == STOP_METADATA) stop_during_call();
     return &metadata_token;
@@ -224,9 +241,9 @@ static void camera_preview_pool_destroy(struct camera_preview_pool *p) {
 #define isp_tune(i,l,c) ((void)0)
 #define isp_ae(i,f,s,c) ((c)->x=11,true)
 #define pdaf_load_eeprom(...) ((void)0)
-#define af_frame(device,af,f,raw,pd,win,locked) ((void)(pd),(void)(win),focused++)
+#define af_frame(device,af,f,raw,pd,win,locked) ((void)(pd),(void)(win),mock_focus(af))
 #define focus_cmdid_echo_frame(e,cmd,searching) ((void)(e),(cmd))
-#define frame_metadata(i,f,p,a,b,c,at,id) ((void)(a),(void)(b),(void)(c),(void)(id),mock_metadata())
+#define frame_metadata(i,f,p,a,b,c,at,id) ((void)(a),(void)(b),(void)(c),mock_metadata(at,id))
 #define flash_wait_for_exposure(m,i,f) ((void)(m),false)
 #define still_prepare(...) ((struct still_job *)NULL)
 #define still_dispatch(s,j,b) ((void)(j))

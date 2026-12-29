@@ -572,13 +572,17 @@ SearchValue(const struct ann_setting_desc *d, int32_t value)
 		_badgeLabel.text = [_telemetry powerBadgeText];
 		_badgeLabel.textColor = _telemetry.batteryOnly ? UIColor.systemTealColor
 		    : (_telemetry.charging ? UIColor.systemGreenColor : UIColor.secondaryLabelColor);
-		double watts = [_telemetry netPowerWatts];
-		_metricsLabel.text = [NSString stringWithFormat:@"%.2f V · %+d mA (%+.2f W) · 电池 %d°C\n循环 %d 次",
-		    (double)_telemetry.voltageMv / 1000.0, _telemetry.currentMa, watts, _telemetry.tempC,
-		    _telemetry.cycles];
+		NSString *gauge = [_telemetry batteryGaugeText];
+		if (_telemetry.currentValid && _telemetry.voltageMv > 0 && _telemetry.tempC > -273) {
+			_metricsLabel.text = [NSString stringWithFormat:@"%.2f V · %+d mA (%+.2f W) · 电池 %d°C\n%@",
+			    (double)_telemetry.voltageMv / 1000.0, _telemetry.currentMa,
+			    [_telemetry netPowerWatts], _telemetry.tempC, gauge];
+		} else {
+			_metricsLabel.text = gauge;
+		}
 	} else {
 		_socLabel.text = @"K90";
-		_badgeLabel.text = @"实时遥测就绪";
+		_badgeLabel.text = @"等待电量读数";
 		_badgeLabel.textColor = UIColor.secondaryLabelColor;
 		_metricsLabel.text = @"性能悬浮窗、灵动岛、Touch ID 样式与系统参数均可实时管理";
 	}

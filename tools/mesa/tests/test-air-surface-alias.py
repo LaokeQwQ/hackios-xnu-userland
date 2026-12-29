@@ -68,10 +68,20 @@ static int vm_read_overwrite(int task, vm_address_t src, vm_size_t size,
 #define RWA_BTEX_LOCKED
 #define PIPE_MAP_READ 1u
 
-struct pipe_context { int dummy; };
+#define PIPE_MAP_WRITE 2u
+enum { PIPE_TEXTURE_2D, PIPE_TEXTURE_1D, PIPE_TEXTURE_1D_ARRAY, PIPE_TEXTURE_3D };
+struct pipe_box { int x, y, z, width, height, depth; };
+struct pipe_resource {
+    unsigned width0, height0, format, target, depth0, last_level, nr_samples;
+    uint8_t *pixels;
+};
+struct pipe_context {
+    void (*texture_subdata)(struct pipe_context *, struct pipe_resource *, unsigned, unsigned,
+                            const struct pipe_box *, const void *, size_t, size_t);
+};
 struct pipe_transfer { int dummy; };
-struct pipe_resource { unsigned width0, height0, format; };
-static size_t pixel_size(const struct pipe_resource *r) { return r->format == 8 ? 8u : 4u; }
+static unsigned pixel_size(const struct pipe_resource *r) { return r->format ? r->format : 4u; }
+static unsigned util_format_get_stride(unsigned format, unsigned width) { return width * (format ? format : 4u); }
 /* The formats here are in texels: a row of blocks is a row of texels. */
 static unsigned util_format_get_nblocksy(unsigned format, unsigned height) { (void)format; return height; }
 struct rwa_buffer_texture;
@@ -94,7 +104,10 @@ struct rwa_texture {
     unsigned references;
     struct rwa_device *device;
     struct pipe_resource *res;
-    struct rwa_texture *storage_owner;
+    struct rwa_texture *storage_owner, *chroma;
+    struct { unsigned pixel_format; } shape;
+    unsigned first_layer, layers, write_seq;
+    void *view;
     struct rwa_buffer_texture *backing;
     bool copy_retry, alias_pending;
     uint8_t *pixels;
@@ -148,15 +161,32 @@ static void pipe_buffer_unmap(struct pipe_context *p, struct pipe_transfer *t) {
     assert(t == &token && unmapped < mapped);
     ++unmapped;
 }
-static int rwa_texture_write(struct rwa_texture *t, unsigned a, unsigned b, const void *c, const void *d,
-                             const void *src, unsigned row, char *why, size_t n) {
-    (void)a; (void)b; (void)c; (void)d; (void)why; (void)n;
-    if (refuse_write) return -1;
-    g_uploads++;
-    for (unsigned y = 0; y < t->res->height0; y++)
-        memcpy(t->pixels + y * t->res->width0 * pixel_size(t->res), (const uint8_t *)src + y * row, t->res->width0 * pixel_size(t->res));
-    return 0;
+/* Use the real region validator, texture upload and owner bookkeeping. Only
+ * the Gallium storage and unsupported formats are stubbed for this 2D test. */
+#define resource_level(t, level, why, n) (*(level) == 0)
+#define u_minify(v, level) ((v) >> (level))
+#define write_zero_region(...) ((void)0)
+#define state_invalidate_view(...) abort()
+#define rgb2p_format(f) false
+#define pvrtc_format(f) false
+#define pvrtc_texture_write(...) (abort(), -1)
+#define format_is_depth_stencil(f) false
+#define texture_require_backing(...) (!refuse_write)
+#define rwa_write_record_entry(...) ((void)0)
+void rwa_texture_write_caller(const void *p, const void *ret, const void *self) {
+    (void)p; (void)ret; (void)self; abort();
 }
+void rwa_texture_write_guard(const void *p, const void *res) { (void)p; (void)res; abort(); }
+static void subdata(struct pipe_context *p, struct pipe_resource *r, unsigned level, unsigned flags,
+                    const struct pipe_box *box, const void *src, size_t row, size_t slice) {
+    assert(p && flags == PIPE_MAP_WRITE && !level && !box->z && box->depth == 1);
+    assert(row * box->height == slice);
+    ++g_uploads;
+    for (int y = 0; y < box->height; ++y)
+        memcpy(r->pixels + ((box->y + y) * r->width0 + box->x) * pixel_size(r),
+               (const uint8_t *)src + y * row, box->width * pixel_size(r));
+}
+static struct pipe_context cpu = { .texture_subdata = subdata };
 static int buffer_texture_sync_aliases(struct rwa_texture *, char *, size_t);
 static int rwa_texture_read(struct rwa_texture *t, unsigned a, unsigned b, const void *c, const void *d,
                             void *dst, unsigned row, char *why, size_t n) {
@@ -174,12 +204,8 @@ static inline void buffer_texture_clear_written(struct rwa_device *d, struct rwa
         __atomic_fetch_sub(&d->written_buffer_textures, 1u, __ATOMIC_RELEASE);
     }
 }
-static inline void mark_written(struct rwa_texture *t) {
-    if (t->backing && !t->backing->written) {
-        t->backing->written = true;
-        __atomic_fetch_add(&t->device->written_buffer_textures, 1u, __ATOMIC_RELEASE);
-    }
-}
+__WRITE_FUNCS__
+#define mark_written texture_written
 
 static size_t buffer_texture_span(const struct rwa_buffer_texture *b);
 __AIR_FUNCS__
@@ -197,8 +223,10 @@ static struct rwa_buffer_texture *make_wrapper(struct rwa_device *dev, struct rw
         memcpy(buf->map, mirror, buf_sz);
         rwa_buffer_set_mirror(buf, mirror);
     }
-    *res = (struct pipe_resource){ .width0 = w, .height0 = h };
-    *tex = (struct rwa_texture){ .references = 1, .device = dev, .res = res, .pixels = calloc(w * h, 4u), .format_name = "BGRA8" };
+    dev->pipe = &cpu;
+    *res = (struct pipe_resource){ .width0 = w, .height0 = h, .pixels = calloc(w * h, 4u) };
+    *tex = (struct rwa_texture){ .references = 1, .device = dev, .res = res, .layers = 1,
+                                 .pixels = res->pixels, .format_name = "BGRA8" };
     struct rwa_buffer_texture *bt = calloc(1, sizeof(*bt));
     *bt = (struct rwa_buffer_texture){
         .next = dev->buffer_textures, .texture = tex, .source = buf, .offset = off, .row_bytes = row, .refs = 1,
@@ -223,8 +251,10 @@ static struct rwa_buffer_texture *make_host_wrapper(struct rwa_device *dev, stru
         .references = 1, .device = dev, .xfer = NULL,
         .map = host_bytes, .mirror = NULL, .size = buf_sz,
     };
-    *res = (struct pipe_resource){ .width0 = w, .height0 = h };
-    *tex = (struct rwa_texture){ .references = 1, .device = dev, .res = res, .pixels = calloc(w * h, 4u), .format_name = "BGRA8" };
+    dev->pipe = &cpu;
+    *res = (struct pipe_resource){ .width0 = w, .height0 = h, .pixels = calloc(w * h, 4u) };
+    *tex = (struct rwa_texture){ .references = 1, .device = dev, .res = res, .layers = 1,
+                                 .pixels = res->pixels, .format_name = "BGRA8" };
     struct rwa_buffer_texture *bt = calloc(1, sizeof(*bt));
     *bt = (struct rwa_buffer_texture){
         .next = dev->buffer_textures, .texture = tex, .source = buf, .offset = off, .row_bytes = row, .refs = 1,
@@ -242,6 +272,8 @@ int main(void) {
     check_map_retry();
     check_three_wrappers();
     check_padded_rows();
+    check_coverage_update(224, false);
+    check_coverage_update(416, true);
 
     struct rwa_device dev = { 0 };
 #ifndef __linux__
@@ -283,9 +315,11 @@ int main(void) {
 
     /* 4. Same rwa_buffer (no mirror) overlapping slices sync; non-overlapping do not. */
     struct rwa_buffer shared_buf = { .references = 1, .device = &dev, .map = calloc(1, 512), .size = 512 };
-    struct rwa_texture s1 = { .references = 1, .device = &dev, .res = &r1, .pixels = calloc(64, 1), .format_name = "BGRA8" };
-    struct rwa_texture s2 = { .references = 1, .device = &dev, .res = &r2, .pixels = calloc(64, 1), .format_name = "BGRA8" };
-    struct rwa_texture s3 = { .references = 1, .device = &dev, .res = &r3, .pixels = calloc(64, 1), .format_name = "BGRA8" };
+    struct pipe_resource sr1 = r1, sr2 = r2, sr3 = r3;
+    sr1.pixels = calloc(64, 1); sr2.pixels = calloc(64, 1); sr3.pixels = calloc(64, 1);
+    struct rwa_texture s1 = { .references = 1, .device = &dev, .res = &sr1, .layers = 1, .pixels = sr1.pixels, .format_name = "BGRA8" };
+    struct rwa_texture s2 = { .references = 1, .device = &dev, .res = &sr2, .layers = 1, .pixels = sr2.pixels, .format_name = "BGRA8" };
+    struct rwa_texture s3 = { .references = 1, .device = &dev, .res = &sr3, .layers = 1, .pixels = sr3.pixels, .format_name = "BGRA8" };
     struct rwa_buffer_texture bs1 = { .next = dev.buffer_textures, .texture = &s1, .source = &shared_buf, .offset = 0, .row_bytes = 32, .refs = 1 };
     struct rwa_buffer_texture bs2 = { .next = &bs1, .texture = &s2, .source = &shared_buf, .offset = 64, .row_bytes = 32, .refs = 1 };
     struct rwa_buffer_texture bs3 = { .next = &bs2, .texture = &s3, .source = &shared_buf, .offset = 256, .row_bytes = 32, .refs = 1 };
@@ -310,7 +344,7 @@ int main(void) {
     assert(t2.pixels[0] == 0xab && t2.pixels[63] == 0xab && surface_a[0] == 0xab);
 
     struct rwa_texture sv2 = {
-        .references = 1, .device = &dev, .res = &r2, .storage_owner = &s2,
+        .references = 1, .device = &dev, .res = &sr2, .storage_owner = &s2,
         .backing = NULL, .pixels = s2.pixels, .format_name = "BGRA8_sRGB",
     };
     memset(s1.pixels, 0xcd, 64);
@@ -409,6 +443,7 @@ int main(void) {
     free(s1.pixels); free(s2.pixels); free(s3.pixels);
     free(bt1); free(bt2); free(bt3); free(bth1); free(bth2); free(btm1);
     puts("PASS: M13 IOSurface copy-wrapper same-CB alias sync & refresh order (ASan+UBSan)");
+    puts("PASS: A8/R8 partial updates preserve coverage at 224/416-byte pitch");
     return 0;
 }
 """
@@ -436,7 +471,16 @@ def main() -> None:
         "void\nrwa_buffer_textures_writeback(",
     ))
     rows = Path(__file__).with_name("air-surface-rows.inc").read_text()
-    code = HARNESS.replace("__AIR_FUNCS__", funcs).replace("__ROWS__", rows)
+    texels = TEX_INC.with_name("air_metal_texels.inc").read_text()
+    private = TEX_INC.with_name("air_metal_resource_private.h").read_text()
+    writes = "\n".join((
+        cut_func(private, "static void\ntexture_written("),
+        cut_func(texels, "static bool\ntexture_box("),
+        cut_func(texels, "static bool\ncaller_stride("),
+        cut_func(texels, "static void\ntexture_write_landed("),
+        cut_func(texels, "int\nrwa_texture_write("),
+    ))
+    code = HARNESS.replace("__AIR_FUNCS__", funcs).replace("__WRITE_FUNCS__", writes).replace("__ROWS__", rows)
     with tempfile.TemporaryDirectory(prefix="air-surface-alias-") as d:
         src = Path(d) / "test.c"
         exe = Path(d) / "test"

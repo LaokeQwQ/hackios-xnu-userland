@@ -254,6 +254,18 @@ rwa_texture_write(struct rwa_texture *texture, unsigned level, unsigned layer,
        !caller_stride(texture, &box, stride, &row, why, why_size))
       return -1;
 
+   /* Copy-backed 2D textures write back whole rows. Before replacing a
+    * subrectangle, preserve the latest texels outside it from overlapping
+    * writers. A full upload (including buffer_texture_upload itself) needs
+    * no old pixels. Never flush unrelated host writers for direct imports. */
+   if ((unsigned)box.width != texture->res->width0 || (unsigned)box.height != texture->res->height0) {
+      struct rwa_texture *owner = texture->storage_owner ? texture->storage_owner : texture;
+
+      if (__atomic_load_n(&owner->backing, __ATOMIC_ACQUIRE) &&
+          buffer_texture_sync_aliases(owner, why, why_size) != 0)
+         return -1;
+   }
+
    /* The slice stride is the region's own rows, because the contract has one stride: a
     * caller handing over a 3D region hands over a packed stack of its rows, which is
     * what -replaceRegion:...bytesPerRow:bytesPerImage: is given when bytesPerImage is

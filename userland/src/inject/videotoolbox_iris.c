@@ -116,6 +116,8 @@ iris_sys_ioctl(int fd, unsigned long cmd, void *arg)
 {
 	return ioctl(fd, cmd, arg);
 }
+#else
+#define kVTDecodeFrame_DoNotOutputFrame (1u << 1)
 #endif /* !IRIS_VT_HOST_TEST */
 
 #if defined(__has_feature) && __has_feature(ptrauth_calls)
@@ -176,6 +178,7 @@ struct iris_cm_vtable {
 
 struct iris_pending_frame {
 	bool in_use;
+	bool omit_image;
 	uint64_t tag;
 	VTDecodeFrameRef frame_ref;
 };
@@ -232,7 +235,8 @@ iris_append_annexb_nal(uint8_t *dst, size_t cap, size_t *io_len, const uint8_t *
 		dst[off + 1] = 0x00;
 		dst[off + 2] = 0x00;
 		dst[off + 3] = 0x01;
-		memcpy(dst + off + 4u, nal, nal_len);
+		/* Fragmented 4-byte NAL units were gathered in their final position. */
+		if (dst + off + 4u != nal) memcpy(dst + off + 4u, nal, nal_len);
 	}
 	*io_len = off + 4u + nal_len;
 	return true;
@@ -285,7 +289,7 @@ iris_convert_sample_to_annexb(const uint8_t *src, size_t src_len, uint8_t nal_le
 	return true;
 }
 
-static bool
+static struct iris_pending_frame *
 iris_pending_push(struct iris_vt_decoder *dec, uint64_t tag, VTDecodeFrameRef frame_ref)
 {
 	for (uint32_t i = 0; i < IRIS_VT_PENDING_MAX; i++) {
@@ -293,24 +297,31 @@ iris_pending_push(struct iris_vt_decoder *dec, uint64_t tag, VTDecodeFrameRef fr
 			dec->pending[i].in_use = true;
 			dec->pending[i].tag = tag;
 			dec->pending[i].frame_ref = frame_ref;
-			return true;
+			return &dec->pending[i];
 		}
 	}
-	return false;
+	return NULL;
+}
+
+static VTDecodeFrameRef
+iris_pending_take(struct iris_vt_decoder *dec, uint64_t tag, bool *omit_image)
+{
+	for (uint32_t i = 0; i < IRIS_VT_PENDING_MAX; i++) {
+		if (dec->pending[i].in_use && dec->pending[i].tag == tag) {
+			VTDecodeFrameRef ref = dec->pending[i].frame_ref;
+			if (omit_image) *omit_image = dec->pending[i].omit_image;
+			memset(&dec->pending[i], 0, sizeof(dec->pending[i]));
+			return ref;
+		}
+	}
+	return NULL;
 }
 
 static VTDecodeFrameRef
 iris_pending_pop(struct iris_vt_decoder *dec, uint64_t tag)
 {
 	if (tag == 0) return NULL;
-	for (uint32_t i = 0; i < IRIS_VT_PENDING_MAX; i++) {
-		if (dec->pending[i].in_use && dec->pending[i].tag == tag) {
-			VTDecodeFrameRef ref = dec->pending[i].frame_ref;
-			memset(&dec->pending[i], 0, sizeof(dec->pending[i]));
-			return ref;
-		}
-	}
-	return NULL;
+	return iris_pending_take(dec, tag, NULL);
 }
 
 static bool
@@ -537,14 +548,6 @@ iris_configure_session_Locked(struct iris_vt_decoder *dec, VTDecoderSessionRef s
 		return cfg_st == IRIS_CFG_UNSUPPORTED ? kVTVideoDecoderUnsupportedDataFormatErr : kVTVideoDecoderBadDataErr;
 	}
 
-	if (dec->annexb_buf == NULL) {
-		dec->annexb_cap = 512u * 1024u;
-		dec->annexb_buf = (uint8_t *)malloc(dec->annexb_cap);
-		if (dec->annexb_buf == NULL) {
-			free(new_params);
-			return memFullErr;
-		}
-	}
 	free(dec->param_annexb);
 	dec->param_annexb = new_params;
 	dec->param_annexb_len = parsed_param_len;
@@ -747,6 +750,8 @@ iris_run_decode_step_Locked(struct iris_vt_decoder *dec, VTDecodeFrameRef alloc_
 		return ioctl_error == EOPNOTSUPP ? kVTVideoDecoderUnsupportedDataFormatErr : kVTVideoDecoderBadDataErr;
 	}
 
+	/* Only an accepted input consumes its prefix, never preparation, poll or drain. */
+	if (in_tag && annexb_len) dec->sent_params = true;
 	bool decoded = (req.flags & IRIS_FRAME_DECODED) != 0;
 	bool corrupt = (req.flags & IRIS_FRAME_CORRUPT) != 0;
 	bool no_output = (req.flags & IRIS_FRAME_NO_OUTPUT) != 0;
@@ -755,18 +760,21 @@ iris_run_decode_step_Locked(struct iris_vt_decoder *dec, VTDecodeFrameRef alloc_
 			CFRelease(pixbuf);
 			return kVTVideoDecoderMalfunctionErr;
 		}
-		VTDecodeFrameRef target_ref = iris_pending_pop(dec, req.out_tag);
+		/* Seek preroll must still decode references. Apply the hint to the returned
+		 * tag, never to the current submit (reordering, poll and drain). */
+		bool omit_image = false;
+		VTDecodeFrameRef target_ref = decoded ? iris_pending_take(dec, req.out_tag, &omit_image) :
+		    iris_pending_pop(dec, req.out_tag);
 		if (target_ref == NULL) {
 			iris_plugin_log("iris_vt[%d]: unmatched output sid=%u tag=%llu flags=0x%x\n",
 			    getpid(), dec->session_id, (unsigned long long)req.out_tag, req.flags);
 			CFRelease(pixbuf);
 			return kVTVideoDecoderMalfunctionErr;
 		}
-		if (decoded) iris_set_color_tags(dec->format, pixbuf);
-		/* A damaged or invisible no-output frame retires its own token cleanly. */
-		if (no_output) {
+		if (decoded && !omit_image) iris_set_color_tags(dec->format, pixbuf);
+		if (no_output || omit_image) {
 			status = VTDecoderSessionEmitDecodedFrame(dec->session, target_ref,
-			    noErr, kVTDecodeInfo_FrameDropped, NULL);
+			    noErr, no_output ? kVTDecodeInfo_FrameDropped : 0, NULL);
 		} else {
 			status = VTDecoderSessionEmitDecodedFrame(dec->session, target_ref,
 			    corrupt ? kVTVideoDecoderBadDataErr : noErr,
@@ -793,11 +801,105 @@ iris_sample_is_sync(CMSampleBufferRef sample_buf)
 	return not_sync == NULL || !CFBooleanGetValue(not_sync);
 }
 
+struct iris_input {
+	const uint8_t *bytes;
+	size_t len;
+	uint32_t flags;
+};
+
+static bool
+iris_reserve_input(struct iris_vt_decoder *dec, size_t needed)
+{
+	if (needed <= dec->annexb_cap) return true;
+	size_t cap = (needed + 65535u) & ~(size_t)65535u;
+	uint8_t *grown = (uint8_t *)realloc(dec->annexb_buf, cap);
+	if (!grown) return false;
+	dec->annexb_buf = grown;
+	dec->annexb_cap = cap;
+	return true;
+}
+
+/* The ioctl copies the compressed bytes synchronously. The borrowed block stays
+ * alive through that call; only rewritten or discontiguous samples need scratch. */
+static OSStatus
+iris_prepare_input(struct iris_vt_decoder *dec, CMSampleBufferRef sample, CMBlockBufferRef block,
+    size_t len, struct iris_input *input)
+{
+	bool vp9 = dec->iris_codec == IRIS_CODEC_VP9;
+	bool av1 = dec->iris_codec == IRIS_CODEC_AV1;
+	bool expands = !vp9 && !av1 && dec->nal_len_size != 4u;
+	size_t prefix = !vp9 && (!dec->sent_params || iris_sample_is_sync(sample)) ? dec->param_annexb_len : 0;
+	char *ptr = NULL;
+	size_t span = 0, total = 0;
+	bool contiguous = CMBlockBufferGetDataPointer(block, 0, &span, &total, &ptr) == kCMBlockBufferNoErr &&
+	    ptr && span == len && total == len;
+	const uint8_t *src = (const uint8_t *)ptr;
+	uint8_t *temp = NULL;
+	if (!contiguous) {
+		/* Short NAL lengths expand; only those require separate source storage.
+		 * AV1 may already contain its sequence header, even at the input limit. */
+		uint8_t *dst;
+		if (expands) {
+			temp = malloc(len);
+			if (!temp) return memFullErr;
+			dst = temp;
+		} else {
+			size_t room = prefix <= IRIS_VT_HFI_INPUT_LIMIT - len ? prefix : 0;
+			if (!iris_reserve_input(dec, room + len)) return memFullErr;
+			dst = dec->annexb_buf + room;
+		}
+		if (CMBlockBufferCopyDataBytes(block, 0, len, dst) != kCMBlockBufferNoErr) {
+			free(temp);
+			return kVTVideoDecoderBadDataErr;
+		}
+		src = dst;
+	}
+
+	if (vp9 || av1) {
+		bool show = true;
+		if (vp9) {
+			if (!iris_vp9_parse_au(src, len, &show)) return kVTVideoDecoderBadDataErr;
+		} else {
+			struct iris_av1_walk aw;
+			if (!iris_av1_walk_obus(src, len, dec->av1_reduced_still, &aw) ||
+			    (!aw.has_frame && !aw.has_seq_hdr)) return kVTVideoDecoderBadDataErr;
+			show = !aw.has_frame || aw.show_frame;
+			if (aw.has_seq_hdr) prefix = 0;
+		}
+		if (prefix) {
+			if (prefix > IRIS_VT_HFI_INPUT_LIMIT - len) return kVTVideoDecoderBadDataErr;
+			if (!iris_reserve_input(dec, prefix + len)) return memFullErr;
+			memcpy(dec->annexb_buf, dec->param_annexb, prefix);
+			if (contiguous) memcpy(dec->annexb_buf + prefix, src, len);
+			src = dec->annexb_buf;
+		}
+		input->bytes = src;
+		input->len = prefix + len;
+		input->flags = show ? 0 : IRIS_FRAME_EXPECT_NO_OUTPUT;
+		return noErr;
+	}
+
+	size_t needed = prefix + len;
+	OSStatus status = noErr;
+	if (needed > IRIS_VT_HFI_INPUT_LIMIT || (expands &&
+	    !iris_convert_sample_to_annexb(src, len, dec->nal_len_size, dec->param_annexb, prefix,
+	    NULL, IRIS_VT_HFI_INPUT_LIMIT, &needed))) {
+		status = kVTVideoDecoderBadDataErr;
+	} else if (!iris_reserve_input(dec, needed)) {
+		status = memFullErr;
+	} else if (!iris_convert_sample_to_annexb(src, len, dec->nal_len_size, dec->param_annexb, prefix,
+	    dec->annexb_buf, dec->annexb_cap, &input->len)) {
+		status = kVTVideoDecoderBadDataErr;
+	}
+	free(temp);
+	input->bytes = dec->annexb_buf;
+	return status;
+}
+
 static OSStatus
 iris_vt_decode_frame(CFTypeRef decoder, VTDecodeFrameRef frame_ref, CMSampleBufferRef sample_buf,
     VTDecodeFrameFlags decode_flags, VTDecodeInfoFlags *info_flags_out)
 {
-	(void)decode_flags;
 	if (info_flags_out != NULL) {
 		*info_flags_out = 0;
 	}
@@ -814,7 +916,7 @@ iris_vt_decode_frame(CFTypeRef decoder, VTDecodeFrameRef frame_ref, CMSampleBuff
 	}
 	CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sample_buf);
 	size_t sample_len = block != NULL ? CMBlockBufferGetDataLength(block) : 0;
-	if (block == NULL || sample_len == 0 || sample_len > IRIS_VT_BITSTREAM_CAP) {
+	if (block == NULL || sample_len == 0 || sample_len > IRIS_VT_HFI_INPUT_LIMIT) {
 		status = kVTVideoDecoderBadDataErr;
 		goto failed;
 	}
@@ -827,113 +929,24 @@ iris_vt_decode_frame(CFTypeRef decoder, VTDecodeFrameRef frame_ref, CMSampleBuff
 		    getpid(), dec->session_id, frame_ref, sample_len);
 	}
 
-	char *contig_ptr = NULL;
-	size_t len_at_off = 0, total_len = 0;
-	uint8_t *heap_copy = NULL;
-	const uint8_t *raw_src = NULL;
-	if (CMBlockBufferGetDataPointer(block, 0, &len_at_off, &total_len, &contig_ptr) == kCMBlockBufferNoErr &&
-	    contig_ptr != NULL && len_at_off == sample_len) {
-		raw_src = (const uint8_t *)contig_ptr;
-	} else {
-		heap_copy = (uint8_t *)malloc(sample_len);
-		if (heap_copy == NULL) {
-			status = memFullErr;
-			goto failed;
-		}
-		if (CMBlockBufferCopyDataBytes(block, 0, sample_len, heap_copy) != kCMBlockBufferNoErr) {
-			free(heap_copy);
-			status = kVTVideoDecoderBadDataErr;
-			goto failed;
-		}
-		raw_src = heap_copy;
-	}
-
-	size_t annexb_len = 0u;
-	bool expect_no_output = false;
-	if (dec->iris_codec == IRIS_CODEC_VP9) {
-		bool show_frame = true;
-		if (sample_len > IRIS_VT_HFI_INPUT_LIMIT || !iris_vp9_parse_au(raw_src, sample_len, &show_frame)) {
-			free(heap_copy);
-			status = kVTVideoDecoderBadDataErr;
-			goto failed;
-		}
-		expect_no_output = !show_frame;
-		if (sample_len > dec->annexb_cap) {
-			uint8_t *grown = (uint8_t *)realloc(dec->annexb_buf, sample_len);
-			if (grown == NULL) { free(heap_copy); status = memFullErr; goto failed; }
-			dec->annexb_buf = grown;
-			dec->annexb_cap = sample_len;
-		}
-		memcpy(dec->annexb_buf, raw_src, sample_len);
-		annexb_len = sample_len;
-		free(heap_copy);
-	} else if (dec->iris_codec == IRIS_CODEC_AV1) {
-		struct iris_av1_walk aw;
-		if (!iris_av1_walk_obus(raw_src, sample_len, dec->av1_reduced_still, &aw) ||
-		    (!aw.has_frame && !aw.has_seq_hdr)) {
-			free(heap_copy);
-			status = kVTVideoDecoderBadDataErr;
-			goto failed;
-		}
-		expect_no_output = aw.has_frame && !aw.show_frame;
-		size_t prefix_len = ((!dec->sent_params || iris_sample_is_sync(sample_buf)) && !aw.has_seq_hdr) ?
-		    dec->param_annexb_len : 0u;
-		size_t needed = sample_len + prefix_len;
-		if (needed > IRIS_VT_HFI_INPUT_LIMIT) { free(heap_copy); status = kVTVideoDecoderBadDataErr; goto failed; }
-		if (needed > dec->annexb_cap) {
-			uint8_t *grown = (uint8_t *)realloc(dec->annexb_buf, needed);
-			if (grown == NULL) { free(heap_copy); status = memFullErr; goto failed; }
-			dec->annexb_buf = grown;
-			dec->annexb_cap = needed;
-		}
-		if (prefix_len > 0u) memcpy(dec->annexb_buf, dec->param_annexb, prefix_len);
-		memcpy(dec->annexb_buf + prefix_len, raw_src, sample_len);
-		annexb_len = needed;
-		free(heap_copy);
-	} else {
-		bool prepend = !dec->sent_params || iris_sample_is_sync(sample_buf);
-		size_t prefix_len = prepend ? dec->param_annexb_len : 0;
-		size_t needed = sample_len + prefix_len;
-		if (needed > IRIS_VT_HFI_INPUT_LIMIT || (dec->nal_len_size != 4u &&
-		    !iris_convert_sample_to_annexb(raw_src, sample_len, dec->nal_len_size,
-		    dec->param_annexb, prefix_len, NULL, IRIS_VT_HFI_INPUT_LIMIT, &needed))) {
-			free(heap_copy);
-			status = kVTVideoDecoderBadDataErr;
-			goto failed;
-		}
-		if (needed > dec->annexb_cap) {
-			uint8_t *grown = (uint8_t *)realloc(dec->annexb_buf, needed);
-			if (grown == NULL) {
-				free(heap_copy);
-				status = memFullErr;
-				goto failed;
-			}
-			dec->annexb_buf = grown;
-			dec->annexb_cap = needed;
-		}
-		bool conv_ok = iris_convert_sample_to_annexb(raw_src, sample_len, dec->nal_len_size,
-		    dec->param_annexb, prefix_len, dec->annexb_buf, dec->annexb_cap, &annexb_len);
-		free(heap_copy);
-		if (!conv_ok) {
-			status = kVTVideoDecoderBadDataErr;
-			goto failed;
-		}
-	}
-	dec->sent_params = true;
+	struct iris_input input = {0};
+	status = iris_prepare_input(dec, sample_buf, block, sample_len, &input);
+	if (status != noErr) goto failed;
 
 	uint64_t tag = ++dec->next_tag;
 	if (tag == 0) {
 		tag = ++dec->next_tag;
 	}
-	if (!iris_pending_push(dec, tag, frame_ref)) {
+	struct iris_pending_frame *pending = iris_pending_push(dec, tag, frame_ref);
+	if (!pending) {
 		status = kVTVideoDecoderMalfunctionErr;
 		goto failed;
 	}
 
+	pending->omit_image = (decode_flags & kVTDecodeFrame_DoNotOutputFrame) != 0;
 	bool emitted = false;
-	uint32_t submit_flags = expect_no_output ? IRIS_FRAME_EXPECT_NO_OUTPUT : 0u;
-	status = iris_run_decode_step_Locked(dec, frame_ref, dec->annexb_buf, (uint32_t)annexb_len,
-	    tag, submit_flags, &emitted);
+	status = iris_run_decode_step_Locked(dec, frame_ref, input.bytes, (uint32_t)input.len,
+	    tag, input.flags, &emitted);
 	if (status != noErr) {
 		if (iris_pending_pop(dec, tag) != NULL) {
 			goto failed;

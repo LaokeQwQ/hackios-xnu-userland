@@ -956,6 +956,8 @@ stop_capture(CMBaseObjectRef o)
 	s->still_redeye_wanted = false;
 	s->stills_wanted = 0;
 	s->recording_in_progress = false;
+	s->af_now = s->af_locked = false;
+	s->focus_cmdid = 0;
 	annibale_cam_pool_reset(&s->pool_state);
 	pthread_mutex_unlock(&s->lock);
 }

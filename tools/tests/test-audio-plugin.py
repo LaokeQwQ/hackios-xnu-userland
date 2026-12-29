@@ -27,6 +27,11 @@ HARNESS = r'''
 #include <unistd.h>
 #include "annibale_audio.h"
 
+enum io_entry { MIC_OPEN, MIC_READ, MIC_CLOSE, ROUTE_IOCTL, PCM_WRITE, IO_ENTRIES };
+static bool watch_io, reflect_controls;
+static unsigned io_calls[IO_ENTRIES], reflected;
+static void inspect_io(enum io_entry entry);
+
 static uint64_t fake_ticks = 1000000;
 static bool device_available = true;
 static int write_mode, device_writes, device_closes, volume_error;
@@ -37,13 +42,15 @@ static size_t last_bytes;
 static unsigned char last_samples[64];
 
 static int fake_open(const char *path, int flags, ...) {
+    inspect_io(MIC_OPEN);
     (void)path; (void)flags;
     if (!device_available) { errno = ENOENT; return -1; }
     return 10;
 }
-static int fake_close(int fd) { (void)fd; device_closes++; return 0; }
+static int fake_close(int fd) { inspect_io(MIC_CLOSE); (void)fd; device_closes++; return 0; }
 static int fake_ioctl(int fd, unsigned long request, ...) {
     (void)fd;
+    inspect_io(ROUTE_IOCTL);
     if (request == ANNIBALE_AUDIO_SET_VOLUME) {
         va_list ap;
         va_start(ap, request);
@@ -72,6 +79,7 @@ static size_t mic_stream_len, mic_stream_pos, mic_stream_chunk;
 static bool mic_has_samples, mic_use_stream;
 static ssize_t fake_read(int fd, void *buffer, size_t count) {
     (void)fd;
+    inspect_io(MIC_READ);
     if (mic_use_stream) {
         size_t avail = (mic_stream_len - mic_stream_pos) * sizeof(int16_t);
         if (avail == 0) { errno = EAGAIN; return -1; }
@@ -90,6 +98,7 @@ static ssize_t fake_read(int fd, void *buffer, size_t count) {
 }
 static ssize_t fake_write(int fd, const void *buffer, size_t count) {
     if (fd == STDERR_FILENO) return (ssize_t)count;
+    inspect_io(PCM_WRITE);
     assert(fd == 10 && count <= sizeof(last_samples));
     device_writes++;
     last_bytes = count;
@@ -127,6 +136,15 @@ static unsigned prop_note_count;
 
 static OSStatus fake_props_changed(AudioServerPlugInHostRef h, AudioObjectID obj, UInt32 n, const AudioObjectPropertyAddress *addrs) {
     (void)h;
+    if (reflect_controls && (obj == OBJECT_SPEAKER_VOLUME || obj == OBJECT_SPEAKER_MUTE || obj == OBJECT_CODEC_SOURCE)) {
+        /* A listener mirrors the current value during a route rebuild. The echo
+         * must not produce a fresh notification and enter a feedback loop. */
+        assert(++reflected <= 3 && n);
+        union { Float32 scalar; UInt32 words[4]; } copy;
+        UInt32 bytes;
+        assert((*plugin)->GetPropertyData(plugin, obj, 1, addrs, 0, NULL, sizeof(copy), &bytes, &copy) == 0);
+        assert((*plugin)->SetPropertyData(plugin, obj, 1, addrs, 0, NULL, bytes, &copy) == 0);
+    }
     for (UInt32 i = 0; i < n && prop_note_count < 32; i++) {
         prop_notes[prop_note_count].obj = obj;
         prop_notes[prop_note_count].sel = addrs[i].mSelector;
@@ -159,6 +177,46 @@ static OSStatus output(void) {
         kAudioServerPlugInIOOperationWriteMix, 6, NULL, (void *)pcm, NULL);
 }
 
+static void inspect_io(enum io_entry entry) {
+    if (!watch_io) return;
+    ++io_calls[entry];
+    /* A DSP/amp transaction may wait. It must not pin property access or
+     * the other endpoint's clock; microphone transactions must not pin output. */
+    assert(pthread_mutex_trylock(&lock) == 0);
+    pthread_mutex_unlock(&lock);
+    AudioObjectID peer = entry <= MIC_CLOSE ? OBJECT_SPEAKER : OBJECT_CODEC;
+    Float64 sample;
+    UInt64 host_time, seed;
+    assert((*plugin)->GetZeroTimeStamp(plugin, peer, 1, &sample, &host_time, &seed) == 0);
+    AudioObjectPropertyAddress alive = { kAudioDevicePropertyDeviceIsAlive, kAudioObjectPropertyScopeGlobal, 0 };
+    UInt32 state, size;
+    assert((*plugin)->GetPropertyData(plugin, peer, 1, &alive, 0, NULL, sizeof(state), &size, &state) == 0 && state);
+    if (entry <= MIC_CLOSE) {
+        Float32 gain = (entry + 1) * 0.25f;
+        AudioObjectPropertyAddress volume_key = { kAudioDevicePropertyVolumeScalar, kAudioObjectPropertyScopeOutput, 0 };
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_SPEAKER, 1, &volume_key, 0, NULL, sizeof(gain), &gain) == 0);
+        assert(output() == 0);
+    }
+}
+
+static void drain_control(void) {
+    pthread_mutex_lock(&output_lock);
+    while (pending_route != UINT32_MAX) pthread_cond_wait(&route_work, &output_lock);
+    pthread_mutex_unlock(&output_lock);
+}
+
+/* Only tests wait for the control worker. WriteMix discards the boundary
+ * block without ever running an amplifier cycle on the audio thread. */
+static OSStatus request_path(AudioObjectID device) {
+    fake_ticks += 4000000; /* > receiver lease and route retry interval */
+    int before = device_writes;
+    OSStatus rc = (*plugin)->DoIOOperation(plugin, device, device_of(device)->output, 1,
+        kAudioServerPlugInIOOperationWriteMix, 6, NULL, (void *)pcm, NULL);
+    drain_control();
+    assert(device_writes == before);
+    return rc;
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     if (!strcmp(argv[1], "missing_device") || !strcmp(argv[1], "late_sink_and_route_mute_recovery") ||
@@ -188,10 +246,85 @@ int main(int argc, char **argv) {
     } else if (!strcmp(argv[1], "missing_device")) {
         assert(output() != 0);
         assert(written == 6 && refused == 6 && device_writes == 0);
+        drain_control();
         device_available = true;
         stop(OBJECT_SPEAKER);
         start(OBJECT_SPEAKER);
         assert(ioctl_vol_calls == 1 && output() == 0 && device_writes == 1);
+    } else if (!strcmp(argv[1], "route_lock_isolation")) {
+        int16_t frame[4];
+        watch_io = true;
+        start(OBJECT_CODEC);
+        assert((*plugin)->DoIOOperation(plugin, OBJECT_CODEC, OBJECT_CODEC_INPUT, 1,
+            kAudioServerPlugInIOOperationReadInput, 1, NULL, frame, NULL) == 0);
+        stop(OBJECT_CODEC);
+        stop(OBJECT_SPEAKER);
+        start(OBJECT_SPEAKER);
+        assert(io_calls[MIC_OPEN] == 1 && io_calls[MIC_READ] == 1 && io_calls[MIC_CLOSE] == 1);
+        assert(io_calls[ROUTE_IOCTL] == 5 && io_calls[PCM_WRITE] == 3);
+        assert(last_vol_below == 96 && !last_vol_muted);
+        watch_io = false;
+    } else if (!strcmp(argv[1], "control_echo")) {
+        reflect_controls = true;
+        AudioObjectPropertyAddress level = { kAudioDevicePropertyVolumeScalar, kAudioObjectPropertyScopeOutput, 0 };
+        AudioObjectPropertyAddress mute = { kAudioDevicePropertyMute, kAudioObjectPropertyScopeOutput, 0 };
+        AudioObjectPropertyAddress source = { kAudioDevicePropertyDataSource, kAudioObjectPropertyScopeInput, 0 };
+        Float32 gain = 0.5f;
+        UInt32 on = 1, mic_source = 'smic';
+        unsigned before = ioctl_vol_calls;
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_SPEAKER, 1, &level, 0, NULL, sizeof(gain), &gain) == 0);
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_SPEAKER, 1, &mute, 0, NULL, sizeof(on), &on) == 0);
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_CODEC, 1, &source, 0, NULL, sizeof(mic_source), &mic_source) == 0);
+        assert(reflected == 3 && ioctl_vol_calls == before + 2);
+        assert(last_vol_muted && last_vol_below == 192);
+        reflect_controls = false;
+    } else if (!strcmp(argv[1], "a2dp_handoff")) {
+        /* VirtualAudio may retain a client for speaker input during A2DP.
+         * Park the output stream only; a trailing WriteMix must not select it. */
+        AudioObjectPropertyAddress active = { kAudioStreamPropertyIsActive, kAudioObjectPropertyScopeGlobal, 0 };
+        AudioObjectPropertyAddress vmvc = { PROP_VIRTUAL_MASTER_VOL, kAudioObjectPropertyScopeOutput, 0 };
+        AudioObjectPropertyAddress mute = { kAudioDevicePropertyMute, kAudioObjectPropertyScopeOutput, 0 };
+        UInt32 zero = 0, one = 1, size;
+        Float32 level = 0.5f, readback = 0;
+        assert(output() == 0 && device_writes == 1);
+        unsigned routes = ioctl_route_calls, gains = ioctl_vol_calls;
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_SPEAKER_OUTPUT, 1, &active, 0, NULL, sizeof(zero), &zero) == 0);
+        assert(output() == 0 && device_writes == 1);
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_SPEAKER, 1, &vmvc, 0, NULL, sizeof(level), &level) == 0);
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_SPEAKER, 1, &mute, 0, NULL, sizeof(one), &one) == 0);
+        assert(ioctl_route_calls == routes && ioctl_vol_calls == gains);
+        assert((*plugin)->GetPropertyData(plugin, OBJECT_SPEAKER, 1, &vmvc, 0, NULL, sizeof(level), &size, &readback) == 0);
+        assert(size == sizeof(level) && readback == level);
+        /* Disconnect while the local path is muted: restore, never force unmute. */
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_SPEAKER_OUTPUT, 1, &active, 0, NULL, sizeof(one), &one) == 0);
+        assert(ioctl_route_calls == routes + 1 && ioctl_vol_calls == gains + 1);
+        assert(last_route == ANNIBALE_AUDIO_ROUTE_SPEAKER && last_vol_below == 192 && last_vol_muted);
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_SPEAKER, 1, &mute, 0, NULL, sizeof(zero), &zero) == 0);
+        assert(output() == 0 && device_writes == 2 && !last_vol_muted);
+        level = 0.75f;
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_SPEAKER, 1, &vmvc, 0, NULL, sizeof(level), &level) == 0);
+        assert(last_vol_below == 96 && !last_vol_muted);
+        /* A full local StopIO/StartIO also establishes a fresh route and gain. */
+        stop(OBJECT_SPEAKER);
+        routes = ioctl_route_calls;
+        gains = ioctl_vol_calls;
+        assert(output() == 0 && device_writes == 2);
+        start(OBJECT_SPEAKER);
+        assert(ioctl_route_calls == routes + 1 && ioctl_vol_calls == gains + 1);
+        assert(last_vol_below == 96 && !last_vol_muted && output() == 0 && device_writes == 3);
+        /* A delayed callback must not take a newly active receiver back to speaker. */
+        start(OBJECT_RECEIVER);
+        assert(request_path(OBJECT_RECEIVER) == 0);
+        assert((*plugin)->DoIOOperation(plugin, OBJECT_RECEIVER, OBJECT_RECEIVER_OUTPUT, 1,
+            kAudioServerPlugInIOOperationWriteMix, 6, NULL, (void *)pcm, NULL) == 0);
+        assert(last_route == ANNIBALE_AUDIO_ROUTE_RECEIVER && device_writes == 4);
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_SPEAKER_OUTPUT, 1, &active, 0, NULL, sizeof(zero), &zero) == 0);
+        assert(output() == 0 && device_writes == 4 && last_route == ANNIBALE_AUDIO_ROUTE_RECEIVER);
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_SPEAKER_OUTPUT, 1, &active, 0, NULL, sizeof(one), &one) == 0);
+        assert(last_route == ANNIBALE_AUDIO_ROUTE_RECEIVER && !device_closes);
+        stop(OBJECT_RECEIVER);
+        assert(request_path(OBJECT_SPEAKER) == 0);
+        assert(output() == 0 && last_route == ANNIBALE_AUDIO_ROUTE_SPEAKER && last_vol_below == 96);
     } else if (!strcmp(argv[1], "clock_restart")) {
         Float64 sample; UInt64 host_ticks;
         UInt64 first = timestamp(&sample, &host_ticks);
@@ -414,18 +547,16 @@ int main(int argc, char **argv) {
     } else if (!strcmp(argv[1], "route_fail_closed")) {
         start(OBJECT_RECEIVER);
         route_fails = true;
-        assert((*plugin)->DoIOOperation(plugin, OBJECT_RECEIVER, OBJECT_RECEIVER_OUTPUT, 1,
-            kAudioServerPlugInIOOperationWriteMix, 6, NULL, (void *)pcm, NULL) != 0);
+        assert(request_path(OBJECT_RECEIVER) == 0);
         assert(device_writes == 0 && output_route == UINT32_MAX);
         route_fails = false;
         volume_error = EAGAIN;
-        assert((*plugin)->DoIOOperation(plugin, OBJECT_RECEIVER, OBJECT_RECEIVER_OUTPUT, 1,
-            kAudioServerPlugInIOOperationWriteMix, 6, NULL, (void *)pcm, NULL) != 0);
+        assert(request_path(OBJECT_RECEIVER) == kAudioHardwareUnspecifiedError);
         assert(device_writes == 0 && speaker_unconfigured && last_route == ANNIBALE_AUDIO_ROUTE_RECEIVER);
         volume_error = 0;
         stop(OBJECT_SPEAKER);
         start(OBJECT_SPEAKER);
-        assert(device_closes == 0); /* receiver still running */
+        assert(device_closes == 1); /* control worker reopened on EIO */
         stop(OBJECT_SPEAKER);
         stop(OBJECT_RECEIVER);
         start(OBJECT_RECEIVER);
@@ -453,6 +584,7 @@ int main(int argc, char **argv) {
         start(OBJECT_RECEIVER);
         ioctl_route_calls = 0;
         device_writes = 0;
+        assert(request_path(OBJECT_RECEIVER) == 0);
         assert((*plugin)->DoIOOperation(plugin, OBJECT_RECEIVER, OBJECT_RECEIVER_OUTPUT, 1,
             kAudioServerPlugInIOOperationWriteMix, 6, NULL, (void *)pcm, NULL) == 0);
         assert(ioctl_route_calls == 1 && last_route == ANNIBALE_AUDIO_ROUTE_RECEIVER);
@@ -470,6 +602,8 @@ int main(int argc, char **argv) {
         assert((*plugin)->SetPropertyData(plugin, OBJECT_SPEAKER, 1, &mute_out, 0, NULL, sizeof(u), &u) == 0);
         assert(ioctl_vol_calls == active_controls && !last_vol_muted && !speaker_unconfigured);
         volume_error = 0;
+        assert(output() == 0 && last_route == ANNIBALE_AUDIO_ROUTE_RECEIVER);
+        assert(request_path(OBJECT_SPEAKER) == 0);
         assert(output() == 0 && last_vol_muted);
         assert(ioctl_route_calls == 2 && last_route == ANNIBALE_AUDIO_ROUTE_SPEAKER);
         stop(OBJECT_RECEIVER);
@@ -478,16 +612,16 @@ int main(int argc, char **argv) {
         start(OBJECT_RECEIVER);
         unsigned routes = ioctl_route_calls, volumes = ioctl_vol_calls;
         route_fails = true;
-        OSStatus rc = (*plugin)->DoIOOperation(plugin, OBJECT_RECEIVER, OBJECT_RECEIVER_OUTPUT, 1,
-            kAudioServerPlugInIOOperationWriteMix, 6, NULL, (void *)pcm, NULL);
+        OSStatus rc = request_path(OBJECT_RECEIVER);
         assert(ioctl_route_calls == routes + 1 && last_route == ANNIBALE_AUDIO_ROUTE_RECEIVER);
-        assert(rc == kAudioHardwareUnspecifiedError && device_writes == 1 && refused == 6);
+        assert(rc == 0 && speaker_fault && device_writes == 1 && refused == 6);
         stop(OBJECT_RECEIVER);
         AudioObjectPropertyAddress mute = { kAudioDevicePropertyMute, kAudioObjectPropertyScopeOutput, 0 };
         UInt32 on = 1;
         assert((*plugin)->SetPropertyData(plugin, OBJECT_SPEAKER, 1, &mute, 0, NULL, sizeof(on), &on) == 0);
         assert(ioctl_vol_calls == volumes);
         route_fails = false;
+        assert(request_path(OBJECT_SPEAKER) == kAudioHardwareUnspecifiedError);
         assert(output() == 0 && device_writes == 2);
         assert(ioctl_route_calls == routes + 2 && last_route == ANNIBALE_AUDIO_ROUTE_SPEAKER);
         assert(ioctl_vol_calls == volumes + 1 && last_vol_muted == 1);
@@ -822,6 +956,7 @@ int main(int argc, char **argv) {
         assert(volume == 0.0f && last_vol_below == 384 && last_vol_muted == 1);
     } else if (!strcmp(argv[1], "late_sink_second_output")) {
         assert(sink < 0 && output() == kAudioHardwareUnspecifiedError && !device_writes);
+        drain_control();
         device_available = true;
         start(OBJECT_RECEIVER);
         assert(sink >= 0 && last_route == ANNIBALE_AUDIO_ROUTE_RECEIVER && !device_closes);
@@ -829,6 +964,7 @@ int main(int argc, char **argv) {
             kAudioServerPlugInIOOperationWriteMix, 6, NULL, (void *)pcm, NULL) == 0);
         assert(written == 12 && refused == 6 && device_writes == 1);
         stop(OBJECT_RECEIVER);
+        assert(request_path(OBJECT_SPEAKER) == 0);
         assert(output() == 0 && last_route == ANNIBALE_AUDIO_ROUTE_SPEAKER && !device_closes);
     } else if (!strcmp(argv[1], "late_sink_and_route_mute_recovery")) {
         /* Initialized with device_available=false: sink < 0, first write fails; after device appears, StartIO reopens sink and syncs pending state. */
@@ -838,6 +974,7 @@ int main(int argc, char **argv) {
         UInt32 on = 1, off = 0;
         assert((*plugin)->SetPropertyData(plugin, OBJECT_SPEAKER_MUTE, 1, &bcvl, 0, NULL, sizeof(on), &on) == 0);
         assert(ioctl_route_calls == 0 && ioctl_vol_calls == 0);
+        drain_control();
         device_available = true;
         start(OBJECT_SPEAKER);
         assert(sink >= 0 && ioctl_route_calls == 1 && last_route == ANNIBALE_AUDIO_ROUTE_SPEAKER);
@@ -847,13 +984,13 @@ int main(int argc, char **argv) {
         /* Route switch failure invalidates route; mute toggled via OBJECT_SPEAKER_MUTE while invalidated syncs on Speaker recovery. */
         start(OBJECT_RECEIVER);
         route_fails = true;
-        assert((*plugin)->DoIOOperation(plugin, OBJECT_RECEIVER, OBJECT_RECEIVER_OUTPUT, 1,
-            kAudioServerPlugInIOOperationWriteMix, 6, NULL, (void *)pcm, NULL) == kAudioHardwareUnspecifiedError);
+        assert(request_path(OBJECT_RECEIVER) == 0 && speaker_fault);
         stop(OBJECT_RECEIVER);
         unsigned vol_before = ioctl_vol_calls;
         assert((*plugin)->SetPropertyData(plugin, OBJECT_SPEAKER_MUTE, 1, &bcvl, 0, NULL, sizeof(off), &off) == 0);
         assert(ioctl_vol_calls == vol_before);
         route_fails = false;
+        assert(request_path(OBJECT_SPEAKER) == kAudioHardwareUnspecifiedError);
         assert(output() == 0 && device_writes == 2 && last_route == ANNIBALE_AUDIO_ROUTE_SPEAKER);
         assert(ioctl_vol_calls == vol_before + 1 && last_vol_muted == 0);
     } else return 2;
@@ -883,7 +1020,8 @@ class AudioPluginTest(unittest.TestCase):
                  'volume_scope_and_notify', 'actuator_physical_device', 'actuator_one_channel', 'codec_four_mics',
                  'route_fail_closed', 'receiver_route', 'receiver_route_failure', 'element_boundaries', 'codec_siri_16k_rate_switch',
                  'diagnostic_visibility', 'mute_controls_and_partial_list', 'volume_nan_and_inf_bounds',
-                 'late_sink_second_output', 'late_sink_and_route_mute_recovery')
+                 'late_sink_second_output', 'late_sink_and_route_mute_recovery', 'a2dp_handoff',
+             'route_lock_isolation', 'control_echo')
         for case in cases:
             with self.subTest(case=case):
                 result = subprocess.run([str(self.binary), case], capture_output=True, text=True, timeout=5)

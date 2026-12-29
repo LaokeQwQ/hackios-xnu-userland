@@ -155,16 +155,20 @@ static void CVBufferSetAttachment(CVPixelBufferRef pb, CFStringRef key, CFTypeRe
 }
 static void CVBufferRemoveAttachment(CVPixelBufferRef pb, CFStringRef key) { assert(pb && key); }
 
+static bool non_sync, split_input, has_image, prev_image;
+static unsigned fault, reorder, emitted;
+static VTDecodeFrameRef last_ref, prev_ref;
+static uint64_t delayed;
 static const void *CFDictionaryGetValue(CFDictionaryRef d, const void *k) {
 	if (!d || !k) return NULL;
 	const struct fake_fmt *f = (const struct fake_fmt *)d;
-	if (!strcmp((const char *)k, "NotSync")) return NULL;
+	if (!strcmp((const char *)k, "NotSync")) return non_sync ? kCFBooleanTrue : NULL;
 	return f->cfg.bytes ? (const void *)&f->cfg : NULL;
 }
 static const uint8_t *CFDataGetBytePtr(CFDataRef d) { return ((const struct fake_data *)d)->bytes; }
 static CFIndex CFDataGetLength(CFDataRef d) { return (CFIndex)((const struct fake_data *)d)->len; }
-static CFIndex CFArrayGetCount(CFArrayRef a) { (void)a; return 0; }
-static const void *CFArrayGetValueAtIndex(CFArrayRef a, CFIndex i) { (void)a; (void)i; return NULL; }
+static CFIndex CFArrayGetCount(CFArrayRef a) { return a ? 1 : 0; }
+static const void *CFArrayGetValueAtIndex(CFArrayRef a, CFIndex i) { assert(i==0); return a; }
 static CMVideoCodecType CMFormatDescriptionGetMediaSubType(CMFormatDescriptionRef f) { return ((const struct fake_fmt *)f)->sub; }
 static CMVideoDimensions CMVideoFormatDescriptionGetDimensions(CMVideoFormatDescriptionRef f) {
 	const struct fake_fmt *ff = (const struct fake_fmt *)f;
@@ -179,18 +183,18 @@ static CFTypeRef CMFormatDescriptionGetExtension(CMFormatDescriptionRef f, CFStr
 
 struct fake_sample { const uint8_t *bytes; size_t len; };
 static CMBlockBufferRef CMSampleBufferGetDataBuffer(CMSampleBufferRef s) { return s; }
-static CFArrayRef CMSampleBufferGetSampleAttachmentsArray(CMSampleBufferRef s, Boolean c) { (void)s; (void)c; return NULL; }
+static CFArrayRef CMSampleBufferGetSampleAttachmentsArray(CMSampleBufferRef s, Boolean c) { (void)c; return non_sync ? s : NULL; }
 static size_t CMBlockBufferGetDataLength(CMBlockBufferRef b) { return ((const struct fake_sample *)b)->len; }
 static OSStatus CMBlockBufferGetDataPointer(CMBlockBufferRef b, size_t off, size_t *at, size_t *tot, char **ptr) {
 	const struct fake_sample *s = (const struct fake_sample *)b;
-	*at = s->len - off; *tot = s->len; *ptr = (char *)(s->bytes + off); return kCMBlockBufferNoErr;
+	*at = split_input ? 1u : s->len - off; *tot = s->len; *ptr = (char *)(s->bytes + off); return kCMBlockBufferNoErr;
 }
 static OSStatus CMBlockBufferCopyDataBytes(CMBlockBufferRef b, size_t o, size_t n, void *d) {
 	memcpy(d, ((const struct fake_sample *)b)->bytes + o, n); return kCMBlockBufferNoErr;
 }
 
 static uint8_t fake_plane[4096];
-static CVReturn CVPixelBufferLockBaseAddress(CVPixelBufferRef p, uint64_t f) { (void)p; (void)f; return kCVReturnSuccess; }
+static CVReturn CVPixelBufferLockBaseAddress(CVPixelBufferRef p, uint64_t f) { (void)p; (void)f; return fault==2 ? -1 : kCVReturnSuccess; }
 static CVReturn CVPixelBufferUnlockBaseAddress(CVPixelBufferRef p, uint64_t f) { (void)p; (void)f; return kCVReturnSuccess; }
 static void *CVPixelBufferGetBaseAddressOfPlane(CVPixelBufferRef p, size_t i) { (void)p; (void)i; return fake_plane; }
 static size_t CVPixelBufferGetBytesPerRowOfPlane(CVPixelBufferRef p, size_t i) { (void)p; (void)i; return 128; }
@@ -206,10 +210,14 @@ static OSStatus VTRegisterVideoDecoderWithInfo(CMVideoCodecType c, CFDictionaryR
 static OSStatus VTDecoderSessionSetPixelBufferAttributes(VTDecoderSessionRef s, CFDictionaryRef a) { (void)s; (void)a; return noErr; }
 static OSStatus VTDecoderSessionCreatePixelBuffer(VTDecoderSessionRef s, VTDecodeFrameRef f, CVPixelBufferRef *out) {
 	(void)s; (void)f;
+	if (fault==1) return kVTVideoDecoderNotAvailableNowErr;
 	struct fake_cf_obj *p = calloc(1, sizeof(*p)); p->refcnt = 1; cf_live++; *out = p; return noErr;
 }
 static OSStatus VTDecoderSessionEmitDecodedFrame(VTDecoderSessionRef s, VTDecodeFrameRef f, OSStatus st, VTDecodeInfoFlags fl, CVImageBufferRef img) {
-	(void)s; (void)f; (void)st; (void)fl; (void)img; return noErr;
+	(void)s; (void)st; (void)fl;
+	prev_ref=last_ref; prev_image=has_image;
+	last_ref=f; has_image=img!=NULL; emitted++;
+	return noErr;
 }
 
 #include <sys/annibale_iris.h>
@@ -230,12 +238,28 @@ static int iris_sys_ioctl(int fd, unsigned long req, void *arg) {
 	if (req == IRIS_IOC_CLOSE_SESSION || req == IRIS_IOC_FLUSH_SESSION) return 0;
 	if (req == IRIS_IOC_DECODE_FRAME) {
 		struct iris_decode_frame *df = arg;
+		if (fault==3) { errno=EIO; return -1; }
 		if (df->input_len > 0 && df->input_len <= sizeof(last_bs)) {
 			memcpy(last_bs, (const void *)(uintptr_t)df->input_user_addr, df->input_len);
 			last_bs_len = df->input_len;
 		}
+		if (reorder) {
+			uint64_t prev=delayed;
+			delayed=df->in_tag;
+			if (reorder==1) {
+				assert(df->in_tag);
+				df->flags=IRIS_FRAME_NEED_MORE; reorder=2; return 0;
+			}
+			if (reorder==2) {
+				assert(df->in_tag && df->in_tag!=prev);
+				reorder=3;
+			} else {
+				assert(!df->in_tag && (df->flags & IRIS_FRAME_POLL));
+				reorder=0;
+			}
+			df->out_tag=prev;
+		} else df->out_tag=df->in_tag;
 		df->flags = IRIS_FRAME_DECODED;
-		df->out_tag = df->in_tag;
 		return 0;
 	}
 	return 0;
@@ -361,6 +385,52 @@ int main(void) {
 	assert(last_bs_len == expect_prefix + 4 + 3);
 	/* Verify PPS #2 sits right before the Annex B IDR and SEI was skipped. */
 	assert(memcmp(last_bs + expect_prefix - sizeof(hevc_pps2), hevc_pps2, sizeof(hevc_pps2)) == 0);
+
+	/* A rejected first input cannot consume its parameter prefix. The first
+	 * accepted non-sync frame must carry it; following frames must not. */
+	for (unsigned error=1;error<=3;error++) {
+		CFTypeRef tmp=NULL;
+		assert(iris_decoder_create_instance(kCMVideoCodecType_HEVC,NULL,&tmp)==noErr);
+		assert(vt->derived_class->start_session(tmp,sess,&hfmt)==noErr);
+		int live=cf_live;
+		split_input = error != 2;
+		non_sync = true;
+		fault = error;
+		unsigned before=emitted;
+		VTDecodeInfoFlags out=0;
+		last_bs_len=0;
+		assert(vt->derived_class->decode_frame(tmp,(void *)10,&hsamp,0,&out)!=noErr);
+		assert(!last_bs_len && cf_live==live && emitted==before+1);
+		assert(last_ref==(void *)10 && !has_image && (out & kVTDecodeInfo_FrameDropped));
+		fault=0;
+		assert(vt->derived_class->decode_frame(tmp,(void *)11,&hsamp,0,&out)==noErr);
+		assert(last_bs_len==expect_prefix+sizeof(hevc_idr));
+		assert(!memcmp(last_bs+expect_prefix-sizeof(hevc_pps2),hevc_pps2,sizeof(hevc_pps2)));
+		assert(!out && last_ref==(void *)11 && has_image && cf_live==live);
+		assert(vt->derived_class->decode_frame(tmp,(void *)12,&hsamp,0,NULL)==noErr);
+		assert(last_bs_len==sizeof(hevc_idr) && !memcmp(last_bs,"\0\0\0\1\x26\1\x84",7));
+		assert(cf_live==live && !iris_pending_any(CMBaseObjectGetDerivedStorage(tmp)));
+		vt->base_class->invalidate(tmp); vt->base_class->finalize(tmp); CFRelease(tmp);
+	}
+
+	/* Hold tag A; submitting B releases A; polling emits B. The image hint
+	 * belongs to the output reference, not to the current decode call. */
+	for (unsigned omit=0;omit<2;omit++) {
+		unsigned before=emitted;
+		int live=cf_live;
+		reorder=1;
+		assert(vt->derived_class->decode_frame(dec,(void *)20,&hsamp,
+		    omit ? kVTDecodeFrame_DoNotOutputFrame : 0,NULL)==noErr);
+		assert(emitted==before && cf_live==live);
+		assert(vt->derived_class->decode_frame(dec,(void *)21,&hsamp,
+		    omit ? 0 : kVTDecodeFrame_DoNotOutputFrame,NULL)==noErr);
+		assert(reorder==0 && emitted==before+2 && cf_live==live);
+		assert(prev_ref==(void *)20 && prev_image==!omit);
+		assert(last_ref==(void *)21 && has_image==!!omit);
+		assert(!iris_pending_any(CMBaseObjectGetDerivedStorage(dec)));
+	}
+	non_sync=false; split_input=false;
+	puts("PASS: retry after allocation/lock/submission failure; scattered input and delayed output tags");
 	/* Mutate PPS #2 inside the second type-34 array -> can_accept_format must reject. */
 	memcpy(hvcc_mut, hvcc, hlen);
 	hvcc_mut[hlen - 1] ^= 0x01;

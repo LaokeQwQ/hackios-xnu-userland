@@ -319,6 +319,8 @@ mount_writable(void)
 	if (kind > 0) {
 		ok = var_on_flash = mount("apfs", "/private/var", 0, (void *)"/dev/disk1s2") == 0;
 		if (ok) {
+			/* statfs reports volume space, not the container's exclusive extent.
+			 * A successful mount is never a request to resize its backing store. */
 			printf("  mounted the APFS data volume on /private/var (/dev/disk1s2)\n");
 		} else {
 			BOOT_ERRNO("init.data.apfs", errno);

@@ -5,6 +5,12 @@ static unsigned int speaker_fault, speaker_unconfigured;
 static uint32_t output_route = UINT32_MAX;
 static unsigned gain_wait;
 static bool gain_retry;
+static _Atomic bool gain_dirty[2];
+/* The control worker, stream activation and property setters all serialize
+ * here. An odd epoch covers slow route/gain transactions, not PCM writes. */
+static _Atomic unsigned output_control_epoch;
+static uint32_t pending_route = UINT32_MAX;
+static uint64_t receiver_until;
 
 static void
 speaker_failure(int error)
@@ -26,6 +32,9 @@ volume_to_kernel(void)
 	if (sink < 0 || output_route == UINT32_MAX) {
 		return; /* Keep both requested gains until a route is established. */
 	}
+	/* Clear before sampling, not after the ioctl: a concurrent update
+	 * must remain pending until its requested gain is applied. */
+	gain_dirty[output_route] = false;
 	bool receiver = output_route == ANNIBALE_AUDIO_ROUTE_RECEIVER;
 	Float32 wanted = receiver ? receiver_volume : volume;
 	struct annibale_audio_volume v = {
@@ -88,7 +97,7 @@ output_route_to_kernel(uint32_t route)
 /* Control thread only: prepare the first output or retry an absent sink.
  * Never close a live descriptor on a real-time callback. */
 static void
-speaker_prepare(uint32_t route)
+speaker_configure_locked(uint32_t route)
 {
 	if (speaker_fault && sink >= 0) {
 		close(sink);
@@ -109,16 +118,58 @@ speaker_prepare(uint32_t route)
 	}
 	if (output_route != route) {
 		(void)output_route_to_kernel(route);
-	} else if (speaker_unconfigured) {
+	} else if (speaker_unconfigured || gain_dirty[route]) {
 		volume_to_kernel();
 	}
+}
+
+static void
+speaker_prepare(uint32_t route)
+{
+	++output_control_epoch;
+	speaker_configure_locked(route);
+	++output_control_epoch;
+}
+
+/* Protected by output_lock. Device I/O can stay open for input while
+ * VirtualAudio parks just the local output stream (for example, A2DP). */
+static unsigned live_outputs;
+
+static void
+speaker_set_active(uint32_t route, bool active)
+{
+	unsigned bit = 1u << route;
+	if (!active) {
+		live_outputs &= ~bit;
+		if (pending_route == route) {
+			pending_route = UINT32_MAX;
+		}
+		if (route == ANNIBALE_AUDIO_ROUTE_RECEIVER) {
+			receiver_until = 0;
+		}
+		if (output_route == route) {
+			/* The next session must confirm both the path and its gain,
+			 * even when it returns to the same transducer and descriptor. */
+			output_route = UINT32_MAX;
+			speaker_unconfigured = 1;
+			gain_retry = false;
+			gain_wait = 0;
+		}
+		return;
+	}
+	/* Do not preempt an ongoing call on a stream activation. When both
+	 * streams are live the actual WriteMix selects its own route. */
+	if (!live_outputs || sink < 0) {
+		speaker_prepare(route);
+	}
+	live_outputs |= bit;
 }
 
 /* A failed write may have consumed part of this block. Never replay it. */
 static ssize_t
 speaker_write(uint32_t route, const void *buffer, size_t wanted)
 {
-	if (!output_route_to_kernel(route)) {
+	if (sink < 0 || route != output_route || speaker_unconfigured || gain_dirty[route]) {
 		return -1;
 	}
 	ssize_t bytes = write(sink, buffer, wanted);

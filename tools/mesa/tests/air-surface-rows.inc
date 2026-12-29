@@ -112,9 +112,9 @@ static void check_padded_rows(void) {
         uint8_t *data = malloc(offset + span + 7), *pixels = malloc(active * h);
         memset(data, 0xcd, offset + span + 7);
         memset(pixels, 0, active * h);
-        struct rwa_device dev = {0};
-        struct pipe_resource r = { .width0 = w, .height0 = h, .format = bpp };
-        struct rwa_texture t = { .references = 1, .device = &dev, .res = &r, .pixels = pixels };
+        struct rwa_device dev = { .pipe = &cpu };
+        struct pipe_resource r = { .width0 = w, .height0 = h, .format = bpp, .pixels = pixels };
+        struct rwa_texture t = { .references = 1, .device = &dev, .res = &r, .layers = 1, .pixels = pixels };
         struct rwa_buffer buffer = { .device = &dev, .map = data, .size = offset + span };
         struct rwa_buffer_texture bt = { .texture = &t, .source = &buffer, .row_bytes = pitch, .offset = offset };
         char why[128] = {0};
@@ -134,4 +134,101 @@ static void check_padded_rows(void) {
         free(data);
         free(pixels);
     }
+}
+
+/* Two single-channel wrappers (R8/A8) of the same padded atlas. A disjoint
+ * replaceRegion must not put old, opaque pixels back into the new mask. */
+static void check_coverage_update(unsigned pitch, bool drained) {
+    enum { H = 6, MAX_PITCH = 416, MASK_W = 21 };
+    uint8_t atlas[H * MAX_PITCH], expected[sizeof(atlas)], pixels[2][sizeof(atlas)];
+    const unsigned width = pitch - 31, left = width / 2 - MASK_W / 2;
+    /* Synthetic antialiased strokes and counters; the center column is
+     * an independent 00 20 40 60 80 c0 coverage ramp. */
+    const uint8_t mask[H][MASK_W] = {
+        /*      m                       ramp       0                  8 */
+        {192,160,255,160, 32,160,255,160,  0,0,   0,0, 128,255,255,128,0, 128,255,255,128},
+        {255, 64,  0, 64,192, 64,  0, 64,192,0,  32,0, 224,  0,  0,224,0, 224,  0,  0,224},
+        {255,  0,  0,  0,192,  0,  0,  0,224,0,  64,0, 224,  0,  0,224,0, 128,192,192,128},
+        {255,  0,  0,  0,192,  0,  0,  0,224,0,  96,0, 224,  0,  0,224,0, 192, 32, 32,192},
+        {255,  0,  0,  0,192,  0,  0,  0,224,0, 128,0, 224,  0,  0,224,0, 224,  0,  0,224},
+        {192,  0,  0,  0,128,  0,  0,  0,160,0, 192,0, 128,255,255,128,0, 128,255,255,128},
+    };
+    const uint8_t patch[2][3] = { { 0x1a, 0x2b, 0xdd }, { 0x3c, 0x4d, 0xdd } };
+    const unsigned pos[] = { left, 0, 0 }, size[] = { MASK_W, H, 1 };
+    const unsigned corner[] = { width - 2, 1, 0 }, rect[] = { 2, 2, 1 };
+    struct copies c = { .dev.pipe = &cpu };
+    struct pipe_resource bo = { .width0 = pitch * H, .height0 = 1 };
+    struct rwa_buffer_texture bt[2];
+    char why[128] = {0};
+
+    memset(atlas, 0xab, sizeof(atlas));
+    for (unsigned y = 0; y < H; ++y) {
+        memset(atlas + y * pitch, 0, width);
+        uint8_t *old = atlas + y * pitch + left;
+        memcpy(old, mask[y], MASK_W);
+        old[4] = old[10] = 0xff;  /* solid middle stroke and ramp */
+        old[13] = old[14] = old[18] = old[19] = 0xff; /* filled counters */
+    }
+    memcpy(expected, atlas, sizeof(atlas));
+    for (unsigned y = 0; y < H; ++y)
+        memcpy(expected + y * pitch + left, mask[y], MASK_W);
+    for (unsigned y = 0; y < 2; ++y)
+        memcpy(expected + (corner[1] + y) * pitch + corner[0], patch[y], 2);
+
+    for (unsigned i = 0; i < 2; ++i) {
+        c.buffers[i] = (struct rwa_buffer){ .references = 1, .device = &c.dev, .res = &bo,
+                                            .map = atlas, .size = pitch * H };
+        c.res[i] = (struct pipe_resource){ .width0 = width, .height0 = H, .format = 1, .pixels = pixels[i] };
+        c.textures[i] = (struct rwa_texture){ .references = 1, .device = &c.dev, .res = &c.res[i], .layers = 1,
+                                              .pixels = pixels[i], .backing = &bt[i], .format_name = i ? "A8" : "R8",
+                                              .shape.pixel_format = i ? 1u : 10u };
+        bt[i] = (struct rwa_buffer_texture){ .next = c.dev.buffer_textures, .texture = &c.textures[i],
+                                             .source = &c.buffers[i], .row_bytes = pitch, .refs = 1 };
+        c.dev.buffer_textures = &bt[i];
+        ++c.dev.buffer_textures_count;
+        assert(buffer_texture_upload(&bt[i], why, sizeof(why)) == 0);
+    }
+    struct rwa_texture view = c.textures[1];
+    view.storage_owner = &c.textures[1];
+    view.backing = NULL;
+    struct rwa_texture *dst = drained ? &view : &c.textures[1];
+    g_downloads = g_uploads = 0;
+    assert(rwa_texture_write(&c.textures[0], 0, 0, pos, size, mask, 0, why, sizeof(why)) == 0);
+    assert(g_uploads == 1 && !g_downloads && bt[0].written);
+    assert(rwa_texture_write(dst, 0, 0, corner, rect, patch, 1, why, sizeof(why)) != 0);
+    assert(g_uploads == 1 && !g_downloads && bt[0].written);
+    /* An unrelated direct import must not force a global drain. */
+    uint8_t external[9] = {0};
+    struct pipe_resource r = { .width0 = 3, .height0 = 3, .format = 1, .pixels = external };
+    struct rwa_texture direct = { .device = &c.dev, .res = &r, .layers = 1, .imported = true };
+    assert(rwa_texture_write(&direct, 0, 0, NULL, rect, patch, 3, why, sizeof(why)) == 0);
+    assert(!g_downloads && bt[0].written && external[0] == patch[0][0]);
+    if (drained) {
+        rwa_buffer_textures_writeback(&c.dev);
+        assert(!bt[0].written && c.textures[1].copy_retry);
+        unsigned seq = c.textures[1].write_seq;
+        refuse_map = true;
+        assert(rwa_texture_write(dst, 0, 0, corner, rect, patch, 3, why, sizeof(why)) != 0);
+        assert(!bt[1].written && c.textures[1].copy_retry && c.textures[1].write_seq == seq);
+        assert(g_uploads == 2 && g_downloads == 1 && pixels[1][width + corner[0]] == 0);
+        refuse_map = false;
+    }
+    assert(rwa_texture_write(dst, 0, 0, corner, rect, patch, 3, why, sizeof(why)) == 0);
+    for (unsigned y = 0; y < H; ++y)
+        assert(!memcmp(pixels[1] + y * width + left, mask[y], MASK_W));
+    assert(g_uploads == 4 && g_downloads == 1 && !bt[0].written && bt[1].written);
+    /* Repeated updates to the current writer do not need additional copies. */
+    unsigned waits = mapped;
+    for (unsigned i = 0; i < 32; ++i)
+        assert(rwa_texture_write(dst, 0, 0, corner, rect, patch, 3, why, sizeof(why)) == 0);
+    assert(g_uploads == 4 + 32 && g_downloads == 1 && mapped == waits);
+    rwa_buffer_textures_writeback(&c.dev);
+    assert(!memcmp(atlas, expected, sizeof(atlas)) && g_downloads == 2);
+    assert(!c.dev.written_buffer_textures && mapped == unmapped);
+    /* No map or alias upload is needed when replacing the entire stale copy. */
+    assert(c.textures[0].copy_retry);
+    refuse_map = true;
+    assert(rwa_texture_write(&c.textures[0], 0, 0, NULL, NULL, atlas, pitch, why, sizeof(why)) == 0);
+    refuse_map = false;
+    assert(g_uploads == 5 + 32 && g_downloads == 2 && mapped == waits);
 }

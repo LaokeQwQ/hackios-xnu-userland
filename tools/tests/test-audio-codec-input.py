@@ -15,7 +15,7 @@ def source():
     codec = (SERVICES / "audio_plugin_codec.inc").read_text(encoding="utf-8")
     assert '#include "audio_plugin_codec.inc"' in hal
     limits = codec[codec.index("#define CODEC_MAX_DECIM"):codec.index("static const uint32_t codec_rates_hz")]
-    rate = re.search(r"^static _Atomic uint32_t codec_rate_hz = .*;$", codec, re.MULTILINE)[0] + "\n"
+    rate = codec[codec.index("static _Atomic uint32_t codec_rate_hz"):codec.index("static pthread_mutex_t codec_lock")]
     states = codec[codec.index("static int mic ="):codec.index("#define SET_REJECT_TOLD")]
     methods = codec[codec.index("static void\ncodec_open("):]
     channels = re.search(r"^#define CODEC_CHANNELS\s+(\d+)", hal, re.MULTILINE)
@@ -40,15 +40,15 @@ typedef uint64_t UInt64;
 #define CODEC_CHANNELS 4
 #define ANNIBALE_AUDIO_RATE 48000
 #define ANNIBALE_AUDIO_DEVICE "legacy-stub"
-#define say(...) ((void)0)
-static int lock, denied, busy, opens, closes, calls, interrupted, empty;
+static void say(const char *fmt, ...) { (void)fmt; }
+static int codec_lock, denied, busy, opens, closes, calls, interrupted, empty;
 static int try_acquire(int *p) {
-    assert(p == &lock && !*p);
+    assert(p == &codec_lock && !*p);
     if (busy) return EBUSY;
     *p = 1;
     return 0;
 }
-static void release(int *p) { assert(p == &lock && *p); *p = 0; }
+static void release(int *p) { assert(p == &codec_lock && *p); *p = 0; }
 static int host_open(const char *name, int flags) {
     assert(flags == (O_RDONLY | O_NONBLOCK));
     ++opens;
@@ -60,7 +60,7 @@ static const int16_t *stream;
 static size_t stream_len, expected_bytes = 8;
 static ssize_t host_read(int fd, void *dst, size_t bytes) {
     const int16_t test[] = {INT16_MIN, 123, 456};
-    assert(lock && fd == 42 && bytes == expected_bytes);
+    assert(codec_lock && fd == 42 && bytes == expected_bytes);
     ++calls;
     if (interrupted) { --interrupted; errno = EINTR; return -1; }
     if (empty) { errno = EAGAIN; return -1; }
@@ -73,6 +73,8 @@ static ssize_t host_read(int fd, void *dst, size_t bytes) {
     memcpy(dst, test, sizeof(test));
     return sizeof(test);
 }
+static void acquire(int *p) { assert(p == &codec_lock && !*p); *p=1; }
+#define pthread_mutex_lock acquire
 #define pthread_mutex_trylock try_acquire
 #define pthread_mutex_unlock release
 #define open host_open
@@ -84,20 +86,20 @@ CASES = r"""
 static void verify(int16_t *dst, int data) {
     const int16_t pattern[4] = {INT16_MIN, 123, 456, 0};
     for (int i=0; i<16; ++i) assert(dst[i] == (data ? pattern[i/4] : 0));
-    assert(!lock);
+    assert(!codec_lock);
 }
 int main(void) {
     int16_t dst[16];
     memset(dst, 0x55, sizeof(dst));
     denied = EACCES;
-    codec_open();
+    codec_open(++codec_session_gen);
     assert(mic == -1 && opens == 1);
     codec_read(dst, 4);
     verify(dst, 0);
-    codec_close();
+    codec_close(++codec_session_gen);
     assert(!closes && !calls);
     denied = ENOENT;
-    codec_open();
+    codec_open(++codec_session_gen);
     assert(opens == 3 && mic == 42);
     busy = 1;
     memset(dst, 0x55, sizeof(dst));
@@ -118,19 +120,19 @@ int main(void) {
     codec_read(dst, 4);
     verify(dst, 0);
     assert(calls == 5 && mic_heard == 3 && mic_frames == 12);
-    codec_close();
+    codec_close(++codec_session_gen);
     assert(closes == 1 && mic == -1);
     denied = empty = 0;
-    codec_open();
+    codec_open(++codec_session_gen);
     assert(opens == 4 && !mic_frames && !mic_short && !mic_heard && !mic_peak);
     codec_read(dst, 4);
     verify(dst, 1);
-    codec_close();
+    codec_close(++codec_session_gen);
     assert(closes == 2);
     /* At 16 kHz one frame spans three kernel samples. A short read
      * must carry the unfinished group through contention and EINTR. */
     atomic_store(&codec_rate_hz, 16000u);
-    codec_open();
+    codec_open(++codec_session_gen);
     stream = (const int16_t[]){-600, -300};
     stream_len = 2;
     expected_bytes = 6;
@@ -151,17 +153,25 @@ int main(void) {
     expected_bytes = 6;
     codec_read(dst, 1);
     assert(mic_rem_count == 1);
-    codec_close();
+    codec_close(++codec_session_gen);
     assert(!mic_rem_count);
     atomic_store(&codec_rate_hz, 24000u);
-    codec_open();
+    codec_open(++codec_session_gen);
     stream = (const int16_t[]){300, 301, -300, -301};
     stream_len = 4;
     expected_bytes = 8;
     codec_read(dst, 2);
     for (int i=0; i<8; ++i) assert(dst[i] == (i < 4 ? 301 : -301));
     assert(!mic_rem_count && mic_heard == 4 && mic_frames == 4 && !mic_short);
-    codec_close();
+    codec_close(++codec_session_gen);
+    /* An obsolete close cannot tear down the current session. */
+    uint32_t old_epoch = codec_session_gen;
+    codec_open(++codec_session_gen);
+    int was_closed = closes;
+    codec_close(old_epoch);
+    assert(closes == was_closed && mic == 42);
+    codec_close(++codec_session_gen);
+    assert(closes == was_closed + 1 && mic < 0);
     puts("input HAL: denial, contention, interrupted reads, 16/24/48 kHz, reopen passed");
     return 0;
 }

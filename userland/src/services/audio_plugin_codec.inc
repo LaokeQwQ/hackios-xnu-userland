@@ -30,6 +30,11 @@ _Static_assert(CODEC_CHANNELS >= CODEC_MAX_DECIM, "in-place decimation buffer re
 
 static const uint32_t codec_rates_hz[CODEC_RATES] = { 16000u, 24000u, ANNIBALE_AUDIO_RATE };
 static _Atomic uint32_t codec_rate_hz = ANNIBALE_AUDIO_RATE;
+static _Atomic uint32_t codec_rate_gen;
+/* Advance on first StartIO and last StopIO under the metadata lock. A DSP
+ * open may outlive a complete stop/start pair, even with running != 0. */
+static _Atomic uint32_t codec_session_gen;
+static pthread_mutex_t codec_lock = PTHREAD_MUTEX_INITIALIZER;
 
 enum {
 	kAudioObjectPropertyCustomPropertyInfoList             = 'cust',
@@ -55,6 +60,7 @@ static UInt64 mic_frames, mic_heard, mic_short;
 static int mic_peak;
 static int16_t mic_rem[CODEC_MAX_DECIM - 1];
 static unsigned mic_rem_count;
+static uint32_t mic_rate_gen, mic_rate_hz;
 
 #define SET_REJECT_TOLD         64
 static UInt32 set_reject_told[SET_REJECT_TOLD][5];
@@ -169,7 +175,7 @@ codec_set_rate(Float64 wanted)
 		struct device *cd = device_of(OBJECT_CODEC);
 
 		atomic_store_explicit(&codec_rate_hz, next_hz, memory_order_release);
-		mic_rem_count = 0;
+		atomic_fetch_add_explicit(&codec_rate_gen, 1u, memory_order_release);
 		if (cd != NULL && (cd->running != 0 || cd->anchor != 0)) {
 			cd->anchor = mach_absolute_time();
 			cd->periods = 0;
@@ -355,7 +361,7 @@ codec_set_sources(UInt32 size, const void *data)
 		}
 		say("annibale: audio: codec sources set (%u): %s\n", (unsigned)count, list);
 	}
-	if (host != NULL) {
+	if (changed && host != NULL) {
 		host->PropertiesChanged(host, OBJECT_CODEC, 1, &device_changed);
 		host->PropertiesChanged(host, OBJECT_CODEC_SOURCE, 1, &control_changed);
 	}
@@ -368,32 +374,56 @@ codec_set_sources(UInt32 size, const void *data)
  * starts and stops, with how much came.
  */
 static void
-codec_open(void)
+codec_open(uint32_t epoch)
 {
 	const char *dev_path = "/dev/annibale-mic";
-	mic = open(dev_path, O_RDONLY | O_NONBLOCK);
+	int fd = open(dev_path, O_RDONLY | O_NONBLOCK);
 	/* Only a missing legacy device may use the compatibility node. Never
 	 * reinterpret an access denial or DSP error as a different input. */
-	if (mic < 0 && errno == ENOENT) {
+	if (fd < 0 && errno == ENOENT) {
 		dev_path = ANNIBALE_AUDIO_DEVICE;
-		mic = open(dev_path, O_RDONLY | O_NONBLOCK);
+		fd = open(dev_path, O_RDONLY | O_NONBLOCK);
 	}
+	int err = fd < 0 ? errno : 0;
+	pthread_mutex_lock(&codec_lock);
+	if (epoch != codec_session_gen) {
+		pthread_mutex_unlock(&codec_lock);
+		if (fd >= 0) {
+			close(fd);
+		}
+		return;
+	}
+	int old_mic = mic;
+	mic = fd;
 	mic_frames = mic_heard = mic_short = 0;
 	mic_peak = 0;
 	mic_rem_count = 0;
-	say("annibale: audio: the microphone is listened to (%s: %s)\n", dev_path, mic < 0 ? strerror(errno) : "open");
+	mic_rate_gen = atomic_load_explicit(&codec_rate_gen, memory_order_acquire);
+	pthread_mutex_unlock(&codec_lock);
+	if (old_mic >= 0) {
+		close(old_mic);
+	}
+	say("annibale: audio: the microphone is listened to (%s: %s)\n", dev_path, fd < 0 ? strerror(err) : "open");
 }
 
 static void
-codec_close(void)
+codec_close(uint32_t epoch)
 {
+	pthread_mutex_lock(&codec_lock);
+	if (epoch != codec_session_gen) {
+		pthread_mutex_unlock(&codec_lock);
+		return;
+	}
 	int old_mic = mic;
+	UInt64 frames = mic_frames, heard = mic_heard, shorts = mic_short;
+	int peak = mic_peak;
 
 	mic = -1;
 	mic_rem_count = 0;
+	pthread_mutex_unlock(&codec_lock);
 	say("annibale: audio: the microphone stops: %llu.%02llu s asked for, %llu.%02llu s of it from the kernel (peak %d of 32768), "
-	    "%llu reads short\n", mic_frames / ANNIBALE_AUDIO_RATE, mic_frames % ANNIBALE_AUDIO_RATE * 100 / ANNIBALE_AUDIO_RATE,
-	    mic_heard / ANNIBALE_AUDIO_RATE, mic_heard % ANNIBALE_AUDIO_RATE * 100 / ANNIBALE_AUDIO_RATE, mic_peak, mic_short);
+	    "%llu reads short\n", frames / ANNIBALE_AUDIO_RATE, frames % ANNIBALE_AUDIO_RATE * 100 / ANNIBALE_AUDIO_RATE,
+	    heard / ANNIBALE_AUDIO_RATE, heard % ANNIBALE_AUDIO_RATE * 100 / ANNIBALE_AUDIO_RATE, peak, shorts);
 	if (old_mic >= 0) {
 		close(old_mic);
 	}
@@ -405,7 +435,7 @@ codec_read(int16_t *samples, UInt32 frames)
 {
 	int fd;
 	ssize_t got;
-	uint32_t rate_hz;
+	uint32_t rate_hz, cur_rate_gen;
 	unsigned decim, rem, next_rem;
 	UInt32 got_raw, total_raw, have;
 
@@ -414,11 +444,18 @@ codec_read(int16_t *samples, UInt32 frames)
 	}
 	/* Never wait behind HAL control or close. Keep the fd, partial sample
 	 * group and counters in one input session even during rate changes. */
-	if (pthread_mutex_trylock(&lock) != 0) {
+	if (pthread_mutex_trylock(&codec_lock) != 0) {
 		memset(samples, 0, (size_t)frames * CODEC_CHANNELS * sizeof(*samples));
 		return;
 	}
+	cur_rate_gen = atomic_load_explicit(&codec_rate_gen, memory_order_acquire);
 	rate_hz = atomic_load_explicit(&codec_rate_hz, memory_order_relaxed);
+	/* The rate can become visible before its generation increment. */
+	if (cur_rate_gen != mic_rate_gen || rate_hz != mic_rate_hz) {
+		mic_rate_hz = rate_hz;
+		mic_rem_count = 0;
+		mic_rate_gen = cur_rate_gen;
+	}
 	decim = (unsigned)(ANNIBALE_AUDIO_RATE / rate_hz);
 	rem = mic_rem_count < decim ? mic_rem_count : 0;
 	if (rem > 0) {
@@ -466,7 +503,7 @@ codec_read(int16_t *samples, UInt32 frames)
 	}
 	mic_frames += (UInt64)frames * decim;
 	mic_heard += got_raw;
-	pthread_mutex_unlock(&lock);
+	pthread_mutex_unlock(&codec_lock);
 	for (UInt32 i = frames; i-- > 0;) {
 		int16_t sample = samples[i];
 

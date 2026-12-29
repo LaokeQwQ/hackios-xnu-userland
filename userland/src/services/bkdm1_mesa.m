@@ -117,7 +117,8 @@ bkdm1_query_aks_flags(bool *out_ok)
 	uint8_t _persistedCatacombUUID[16];
 	uint32_t _userCatalogFlags;
 	BOOL _loadingUserCatalog;
-	int _catalogStartupError;
+	_Atomic int _catalogStartupError;
+	BOOL _pendingEmptyIndexRead;
 #if BKDM1_TRACE
 	NSUUID *_lastPublishedUUID;
 #endif
@@ -258,8 +259,9 @@ bkdm1_query_aks_flags(bool *out_ok)
 
 - (int)performGetDeviceHardwareStateCommand:(uint32_t *)outState
 {
-	if (_catalogStartupError) {
-		return _catalogStartupError;
+	int rc = [self enrollmentStartupStatus];
+	if (rc) {
+		return rc;
 	}
 	if (outState != NULL) {
 		*outState = 2u; /* 2 = healthy sensor hardware (verified against libBKDM2 0x2a222cb60) */
@@ -299,20 +301,16 @@ bkdm1_query_aks_flags(bool *out_ok)
 
 - (int)performGetFreeIdentityCountCommand:(uint32_t)uid outCount:(uint32_t *)outCount
 {
-	if (_catalogStartupError) {
-		return _catalogStartupError;
-	}
 	struct annibale_fp_list list;
-	memset(&list, 0, sizeof(list));
+	int rc = [self enrollmentStartupStatus] ?: bkdm1_read_index(_devFd, &list);
+	if (rc) {
+		return rc;
+	}
 	uint32_t used = 0;
-	if (ioctl(_devFd, ANNIBALE_FP_IOC_LIST, &list) == 0) {
-		for (uint32_t i = 0; i < list.count && i < ANNIBALE_FP_MAX_IDENTITIES; i++) {
-			if (uid == 0xffffffffu || list.items[i].uid == uid) {
-				used++;
-			}
+	for (uint32_t i = 0; i < list.count && i < ANNIBALE_FP_MAX_IDENTITIES; i++) {
+		if (uid == 0xffffffffu || list.items[i].uid == uid) {
+			used++;
 		}
-	} else {
-		return errno ?: EIO;
 	}
 	if (outCount != NULL) {
 		*outCount = used < ANNIBALE_FP_MAX_IDENTITIES ? (ANNIBALE_FP_MAX_IDENTITIES - used) : 0u;
@@ -329,7 +327,7 @@ bkdm1_query_aks_flags(bool *out_ok)
 - (int)performGetTemplatesValidityCommand:(uint32_t)uid isValid:(BOOL *)outValid
 {
 	(void)uid;
-	int rc = [self verifyMesaCatalog];
+	int rc = [self enrollmentStartupStatus] ?: [self verifyMesaCatalog];
 	if (outValid != NULL) {
 		*outValid = rc == 0;
 	}
@@ -365,13 +363,10 @@ bkdm1_query_aks_flags(bool *out_ok)
 		return EINVAL;
 	}
 	[buf setLength:0];
-	if (_catalogStartupError) {
-		return _catalogStartupError;
-	}
 	struct annibale_fp_list list;
-	memset(&list, 0, sizeof(list));
-	if (ioctl(_devFd, ANNIBALE_FP_IOC_LIST, &list) != 0) {
-		return errno ? errno : EIO;
+	int rc = [self enrollmentStartupStatus] ?: bkdm1_read_index(_devFd, &list);
+	if (rc) {
+		return rc;
 	}
 	for (uint32_t i = 0; i < list.count && i < ANNIBALE_FP_MAX_IDENTITIES; i++) {
 		if (uid != 0xffffffffu && list.items[i].uid != uid) {
@@ -391,13 +386,10 @@ bkdm1_query_aks_flags(bool *out_ok)
 		return EINVAL;
 	}
 	[buf setLength:0];
-	if (_catalogStartupError) {
-		return _catalogStartupError;
-	}
 	struct annibale_fp_list list;
-	memset(&list, 0, sizeof(list));
-	if (ioctl(_devFd, ANNIBALE_FP_IOC_LIST, &list) != 0) {
-		return errno ? errno : EIO;
+	int rc = [self enrollmentStartupStatus] ?: bkdm1_read_index(_devFd, &list);
+	if (rc) {
+		return rc;
 	}
 	for (uint32_t i = 0; i < list.count && i < ANNIBALE_FP_MAX_IDENTITIES; i++) {
 		struct bkdm1_identity_record rec;
@@ -592,8 +584,9 @@ bkdm1_query_aks_flags(bool *out_ok)
 	if (op == nil || op.userID != [self currentAccountUserID]) {
 		return EINVAL;
 	}
-	int catalogRC = [self verifyMesaCatalog];
+	int catalogRC = [self enrollmentStartupStatus] ?: [self verifyMesaCatalog];
 	if (catalogRC) {
+		os_log_error(__osLog, "BKDM1: enrollment preflight failed rc=%d", catalogRC);
 		return catalogRC;
 	}
 	uint64_t seq = atomic_fetch_add(&_activeSeq, 1) + 1;
@@ -613,6 +606,14 @@ bkdm1_query_aks_flags(bool *out_ok)
 		int err = errno ? errno : EIO;
 		BK_TRACE("enroll.begin errno=%d", err);
 		os_log_error(__osLog, "BKDM1: ENROLL_BEGIN failed errno=%d ta=%d", err, eb.ta_status);
+		/* CANCEL already invalidated the previous worker. Retire its queue
+		 * entry even when the new command fails before activation. */
+		bkdm1_post_fod_hud(kAnnibaleFODHudHidden);
+		BiometricOperation *previous = _currentOp;
+		_currentOp = nil;
+		if (previous != op) {
+			[self finishInterruptedOperation:previous];
+		}
 		return err;
 	}
 
@@ -626,6 +627,7 @@ bkdm1_query_aks_flags(bool *out_ok)
 	dispatch_queue_t cmdQ = [self cmdDispatchQueue] ?: dispatch_get_main_queue();
 
 	dispatch_async(_hwQueue, ^{
+		bool failed = false, fingerOn = false;
 		uint32_t completedSteps = 0;
 		uint32_t alignNodes = 0;
 		uint32_t totalSteps = 16;
@@ -645,6 +647,8 @@ bkdm1_query_aks_flags(bool *out_ok)
 				if (errno == ETIMEDOUT || errno == EINTR) {
 					continue;
 				}
+				os_log_error(__osLog, "BKDM1: enrollment wait failed errno=%d", errno);
+				failed = true;
 				break;
 			}
 
@@ -684,16 +688,7 @@ bkdm1_query_aks_flags(bool *out_ok)
 					continue;
 				}
 				os_log_error(__osLog, "BKDM1: ENROLL_STEP failed errno=%d ta=%d", savedErr, es.ta_status);
-				dispatch_async(cmdQ, ^{
-					if (atomic_load(&_activeSeq) == seq) {
-						if (self->_currentOp == op) {
-							self->_currentOp = nil;
-						}
-						[self sendStatusMessage:kBKStatusFingerOff toClient:client];
-						[client enrollResult:nil details:nil];
-						[self switchToNextBioOperation:YES];
-					}
-				});
+				failed = fingerOn = true;
 				break;
 			}
 
@@ -801,11 +796,19 @@ bkdm1_query_aks_flags(bool *out_ok)
 				}
 			});
 		}
-		if (atomic_load(&_activeSeq) == seq) {
+		/* Serialize the final CANCEL with new commands so a superseded
+		 * worker cannot power off a freshly started enrollment. */
+		dispatch_async(cmdQ, ^{
+			if (atomic_load(&_activeSeq) != seq) return;
 			bkdm1_post_fod_hud(kAnnibaleFODHudHidden);
-			BK_TRACE("enroll.cleanup.cancel");
 			(void)ioctl(_devFd, ANNIBALE_FP_IOC_CANCEL);
-		}
+			if (failed && self->_currentOp == op) {
+				self->_currentOp = nil;
+				if (fingerOn) [self sendStatusMessage:kBKStatusFingerOff toClient:client];
+				[client enrollResult:nil details:nil];
+				[self switchToNextBioOperation:YES];
+			}
+		});
 	});
 	return 0;
 }

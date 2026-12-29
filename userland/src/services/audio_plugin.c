@@ -226,7 +226,7 @@ struct device {
 	AudioObjectID output, input;    /* its streams; 0 = none */
 	UInt32 output_channels, input_channels;
 	/* its clock, running while anybody does I/O */
-	unsigned running;               /* how many clients have started I/O */
+	_Atomic unsigned running;       /* how many clients have started I/O */
 	UInt64 anchor;                  /* mach_absolute_time() when the first of them did */
 	UInt64 periods;                 /* whole timestamp periods since */
 	UInt64 seed;                    /* changes whenever StartIO establishes a new time line */
@@ -259,17 +259,17 @@ static struct device devices[] = {
 static AudioServerPlugInHostRef host;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static int sink = -1;                   /* /dev/annibale-audio */
-/* Control takes lock before output_lock. The I/O callback only tries
- * output_lock and never waits behind HAL properties or client teardown. */
+/* Never nest the metadata lock and output_lock. WriteMix and property
+ * setters may only try the latter while the control thread switches paths. */
 static pthread_mutex_t output_lock = PTHREAD_MUTEX_INITIALIZER;
 static unsigned output_devices;
 static Float64 ticks_per_frame;
 static UInt64 written, refused;         /* frames since the speaker's I/O started */
-static Boolean inactive[OBJECT_LAST + 1];       /* streams the HAL has switched off */
-static Float32 volume = 1.0f;           /* the speaker's volume control, 0 to 1 (iOS sets it once it routes there) */
-static UInt32 speaker_muted = 0;        /* explicit mute state on OBJECT_SPEAKER */
-static Float32 receiver_volume = 1.0f;  /* the receiver output's volume control, 0 to 1 */
-static UInt32 receiver_muted = 0;       /* explicit mute state on OBJECT_RECEIVER */
+static _Atomic Boolean inactive[OBJECT_LAST + 1];       /* streams the HAL has switched off */
+static _Atomic Float32 volume = 1.0f;           /* the speaker's volume control, 0 to 1 (iOS sets it once it routes there) */
+static _Atomic UInt32 speaker_muted = 0;        /* explicit mute state on OBJECT_SPEAKER */
+static _Atomic Float32 receiver_volume = 1.0f;  /* the receiver output's volume control, 0 to 1 */
+static _Atomic UInt32 receiver_muted = 0;       /* explicit mute state on OBJECT_RECEIVER */
 
 static void
 say(const char *format, ...)
@@ -291,6 +291,7 @@ static Float32 scalar_to_db(Float32 scalar);
 static Float32 db_to_scalar(Float32 db);
 
 #include "audio_plugin_output.inc"
+#include "audio_plugin_route.inc"
 
 /* The device with this object number, or the one this stream belongs to; NULL = neither. */
 static struct device *
@@ -365,6 +366,10 @@ initialize(__unused AudioServerPlugInDriverRef driver, AudioServerPlugInHostRef 
 	mach_timebase_info(&timebase);
 	ticks_per_frame = 1e9 * timebase.denom / timebase.numer / ANNIBALE_AUDIO_RATE;
 	pthread_mutex_lock(&output_lock);
+	if (!speaker_start_control()) {
+		pthread_mutex_unlock(&output_lock);
+		return kAudioHardwareUnspecifiedError;
+	}
 	speaker_prepare(ANNIBALE_AUDIO_ROUTE_SPEAKER);
 	pthread_mutex_unlock(&output_lock);
 	actuator_initialize();
@@ -869,9 +874,20 @@ set_property_data_inner(AudioServerPlugInDriverRef driver, AudioObjectID object,
 		if (size != sizeof(UInt32)) {
 			return kAudioHardwareBadPropertySizeError;
 		}
+		Boolean off = *(const UInt32 *)data == 0;
 		pthread_mutex_lock(&lock);
-		inactive[object] = *(const UInt32 *)data == 0;
+		bool changed = inactive[object] != off;
+		inactive[object] = off;
 		pthread_mutex_unlock(&lock);
+		if (changed && (object == OBJECT_SPEAKER_OUTPUT || object == OBJECT_RECEIVER_OUTPUT)) {
+			pthread_mutex_lock(&output_lock);
+			speaker_set_active(object == OBJECT_RECEIVER_OUTPUT ? ANNIBALE_AUDIO_ROUTE_RECEIVER :
+			    ANNIBALE_AUDIO_ROUTE_SPEAKER, !inactive[object] && d->running != 0);
+			pthread_mutex_unlock(&output_lock);
+		}
+		if (changed && host != NULL) {
+			host->PropertiesChanged(host, object, 1, address);
+		}
 		return 0;
 	}
 	if (address->mSelector == kAudioDevicePropertyNominalSampleRate) {
@@ -921,18 +937,25 @@ start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unu
 	if (d == NULL || object != d->object) {
 		return kAudioHardwareBadObjectError;
 	}
+	uint32_t codec_epoch = 0;
+	bool started = false;
 	pthread_mutex_lock(&lock);
 	if (d->running++ == 0) {
 		d->anchor = mach_absolute_time();
 		d->periods = 0;
 		d->seed++;
+		started = true;
+		if (d->object == OBJECT_CODEC) {
+			codec_epoch = ++codec_session_gen;
+		}
+	}
+	pthread_mutex_unlock(&lock);
+	if (started) {
 		if (d->object == OBJECT_SPEAKER || d->object == OBJECT_RECEIVER) {
-			bool first = output_devices++ == 0;
 			pthread_mutex_lock(&output_lock);
-			if (first || sink < 0) {
-				/* A second output may start after a missing sink appears. */
-				speaker_prepare(d->object == OBJECT_RECEIVER ? ANNIBALE_AUDIO_ROUTE_RECEIVER : ANNIBALE_AUDIO_ROUTE_SPEAKER);
-			}
+			bool first = output_devices++ == 0;
+			speaker_set_active(d->object == OBJECT_RECEIVER ? ANNIBALE_AUDIO_ROUTE_RECEIVER :
+			    ANNIBALE_AUDIO_ROUTE_SPEAKER, !inactive[d->output] && d->running != 0);
 			if (first) {
 				written = refused = 0;
 			}
@@ -940,12 +963,10 @@ start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unu
 			if (first) {
 				say("annibale: audio: playing\n");
 			}
-		}
-		if (d->object == OBJECT_CODEC) {
-			codec_open();
+		} else if (d->object == OBJECT_CODEC) {
+			codec_open(codec_epoch);
 		}
 	}
-	pthread_mutex_unlock(&lock);
 	return 0;
 }
 
@@ -957,18 +978,36 @@ stop_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unus
 	if (d == NULL || object != d->object) {
 		return kAudioHardwareBadObjectError;
 	}
+	uint32_t codec_epoch = 0;
+	bool stopped = false;
 	pthread_mutex_lock(&lock);
 	if (d->running != 0 && --d->running == 0) {
+		stopped = true;
 		if (d->object == OBJECT_CODEC) {
-			codec_close();
-		} else if ((d->object == OBJECT_SPEAKER || d->object == OBJECT_RECEIVER) && --output_devices == 0) {
-			pthread_mutex_lock(&output_lock);
-			say("annibale: audio: stopped after %llu.%02llu s (%llu frames not taken by %s)\n", written / ANNIBALE_AUDIO_RATE,
-			    written % ANNIBALE_AUDIO_RATE * 100 / ANNIBALE_AUDIO_RATE, refused, ANNIBALE_AUDIO_DEVICE);
-			pthread_mutex_unlock(&output_lock);
+			codec_epoch = ++codec_session_gen;
 		}
 	}
 	pthread_mutex_unlock(&lock);
+	if (stopped) {
+		if (d->object == OBJECT_CODEC) {
+			codec_close(codec_epoch);
+		} else if (d->object == OBJECT_SPEAKER || d->object == OBJECT_RECEIVER) {
+			bool last;
+			UInt64 w, r;
+			pthread_mutex_lock(&output_lock);
+			speaker_set_active(d->object == OBJECT_RECEIVER ? ANNIBALE_AUDIO_ROUTE_RECEIVER :
+			    ANNIBALE_AUDIO_ROUTE_SPEAKER, !inactive[d->output] && d->running != 0);
+			last = output_devices != 0 && --output_devices == 0;
+			w = written;
+			r = refused;
+			pthread_mutex_unlock(&output_lock);
+			if (last) {
+				say("annibale: audio: stopped after %llu.%02llu s (%llu frames not taken by %s)\n",
+				    w / ANNIBALE_AUDIO_RATE, w % ANNIBALE_AUDIO_RATE * 100 / ANNIBALE_AUDIO_RATE,
+				    r, ANNIBALE_AUDIO_DEVICE);
+			}
+		}
+	}
 	return 0;
 }
 
@@ -1039,8 +1078,39 @@ do_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObject
 		/* Report incomplete writes to the HAL without retrying on its real-time thread. */
 		size_t wanted = (size_t)frames * ANNIBALE_AUDIO_FRAME;
 		uint32_t route = d->object == OBJECT_RECEIVER ? ANNIBALE_AUDIO_ROUTE_RECEIVER : ANNIBALE_AUDIO_ROUTE_SPEAKER;
+		/* Reactivating after A2DP and changing volume can overlap a mix
+		 * just like the route worker. Drop only that transition block. A
+		 * competing PCM writer or a failed device write remains an error. */
+		unsigned control_epoch = output_control_epoch;
+		if (control_epoch & 1u) {
+			return 0;
+		}
 		if (pthread_mutex_trylock(&output_lock) != 0) {
-			return kAudioHardwareUnspecifiedError;
+			return output_control_epoch != control_epoch ? 0 : kAudioHardwareUnspecifiedError;
+		}
+		if (!(live_outputs & (1u << route)) || inactive[stream] || !d->running) {
+			/* A queued callback after deactivation cannot reclaim hardware. */
+			pthread_mutex_unlock(&output_lock);
+			return 0;
+		}
+		/* During a duplex handoff a late media mix must not steal a call.
+		 * Keep the receiver while its writes are fresh; expire the lease
+		 * even when an input client keeps the receiver device running. */
+		uint64_t now = mach_absolute_time();
+		if (route == ANNIBALE_AUDIO_ROUTE_RECEIVER) {
+			receiver_until = now + (uint64_t)(ticks_per_frame * (ANNIBALE_AUDIO_RATE / 10));
+		} else if (now < receiver_until) {
+			pthread_mutex_unlock(&output_lock);
+			return 0;
+		}
+		if (!speaker_ready_for_mix(route, now)) {
+			/* Drop the transition block, not the device. Never play it on
+			 * the previous route or enqueue samples for later replay. */
+			OSStatus status = sink < 0 || speaker_fault ? kAudioHardwareUnspecifiedError : 0;
+			written += frames;
+			refused += frames;
+			pthread_mutex_unlock(&output_lock);
+			return status;
 		}
 		ssize_t bytes = speaker_write(route, buffer, wanted);
 

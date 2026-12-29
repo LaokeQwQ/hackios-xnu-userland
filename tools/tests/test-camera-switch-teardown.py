@@ -42,6 +42,8 @@ struct stream {
     bool worker_started, flash_lit, still_flash_wanted, still_redeye_wanted, recording_in_progress;
     struct annibale_cam_pool_state pool_state;
     int torch, state, format_index, stills_wanted;
+    bool af_now, af_locked;
+    int64_t focus_cmdid;
     struct { unsigned bytes; } profile;
     uint64_t frames;
     struct camera *camera;
@@ -72,6 +74,7 @@ static int fixture_create(pthread_t *t, const pthread_attr_t *a, void *(*fn)(voi
     assert(!s->pool_state.drain_frames && !s->pool_state.last_high_fps);
     assert(!s->recording_in_progress && !s->stills_wanted && !s->still_flash_wanted);
     assert(!s->out[0].held && !s->metadata);
+    assert(!s->af_now && !s->af_locked && !s->focus_cmdid);
     s->recording_in_progress = true;
     (void)annibale_cam_pool_limit(&s->pool_state, s->recording_in_progress, 60.0);
     capture_open = s->camera->sensor;
@@ -124,14 +127,18 @@ int main(void) {
     back.state = CAM_STREAM_FAULTED;
     back.stills_wanted = 1;
     back.still_flash_wanted = true;
+    back.af_now = true;
+    back.focus_cmdid = 15;
     assert(stream_start(&back) == 0 && capture_open == 1 && joined == 1);
     /* Enumerating a second, torch-only device cannot steal the rear
      * worker's slot or prevent the graph from retiring it for the front. */
     CMBaseObjectRef torch = enumerate_torch();
     assert(capture_owner == &back && joined == 1);
+    back.af_locked = true;
     assert(stream_start(&face) == 0 && capture_open == 2 && joined == 2 && !back.worker_started);
     release_device(torch);
     assert(capture_owner == &face);
+    assert(!back.af_locked);
     assert(back.metadata == NULL); /* Final delivery must not leak into the next graph. */
     assert(!back.recording_in_progress && !back.pool_state.drain_frames && !back.pool_state.last_high_fps);
     stream_finalize(&face);

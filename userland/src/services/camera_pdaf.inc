@@ -19,7 +19,9 @@
  * mapped to full 8192x6144 sensor space at xOff=1536, yOff=1152, fullW=5120, fullH=3840.
  */
 
+#if defined(__aarch64__) && defined(__ARM_NEON)
 #include <arm_neon.h>
+#endif
 
 #define PDAF_PD_WIDTH             2560u
 #define PDAF_PD_HEIGHT            480u
@@ -225,6 +227,7 @@ pdaf_accumulate_shifts(const float *left, const float *right, uint32_t width, do
 {
 	/* Each lane accumulates one disparity in the original sample order. */
 	unsigned shift = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
 	for (; shift + 4 <= 2 * PDAF_SEARCH_RANGE + 1; shift += 4) {
 		float64x2_t low = vdupq_n_f64(0), high = vdupq_n_f64(0);
 		for (uint32_t i = 0; i < width; i++) {
@@ -236,6 +239,7 @@ pdaf_accumulate_shifts(const float *left, const float *right, uint32_t width, do
 		vst1q_f64(sad + shift, vaddq_f64(vld1q_f64(sad + shift), low));
 		vst1q_f64(sad + shift + 2, vaddq_f64(vld1q_f64(sad + shift + 2), high));
 	}
+#endif
 	for (; shift < 2 * PDAF_SEARCH_RANGE + 1; shift++) {
 		double acc = 0;
 		for (uint32_t i = 0; i < width; i++) {
@@ -328,6 +332,30 @@ pdaf_measure(const struct pdaf_cal *cal, const struct annibale_camera_frame *f, 
 	double mean_sad = sum_sad / (double)n_shifts;
 	if (mean_sad <= 1e-6) {
 		return false;
+	}
+	/*
+	 * A monotonic shading or illumination gradient has its minimum at the
+	 * search boundary (+/-16 PD pairs, ~1280 DAC > full actuator travel), and
+	 * a flat/uniform scene has only sensor read noise. Require a true interior
+	 * minimum and a minimum per-sample contrast advantage.
+	 */
+	if (best_idx == 0 || best_idx == n_shifts - 1 ||
+	    (mean_sad - min_sad) / (double)samples < 0.5) {
+		return false;
+	}
+	/*
+	 * A periodic subject can have equally good matches many pixels apart.
+	 * Contrast against the mean still looks excellent in that case; taking
+	 * the first minimum biases a stationary scene toward the negative stop.
+	 * Exclude the two samples used to refine the winning peak. Reject a
+	 * distinct local minimum within 2% of the winner's contrast advantage.
+	 */
+	double ambiguity = 0.02 * (mean_sad - min_sad);
+	for (int k = 0; k < n_shifts; k++) {
+		if ((k < best_idx - 1 || k > best_idx + 1) && sad[k] - min_sad <= ambiguity &&
+		    (k == 0 || sad[k] <= sad[k - 1]) && (k + 1 == n_shifts || sad[k] <= sad[k + 1])) {
+			return false;
+		}
 	}
 	double ratio = (mean_sad - min_sad) / mean_sad;
 	if (ratio < 0.0) ratio = 0.0;

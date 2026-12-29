@@ -54,8 +54,8 @@ colour_temperature(const struct isp *isp)
 
 /*
  * Focus, where the camera has a lens motor (the frames' focus is a position, not ANNIBALE_CAMERA_NO_FOCUS:
- * the wide camera's): by contrast, as there is nothing else to go by -- the sensor's phase-detection
- * pixels are not read. A search goes through CMCapture's search positions (AFSearchPositions, 0 to 255
+ * the wide camera's): use phase detection when reliable, otherwise a contrast search
+ * through CMCapture's search positions (AFSearchPositions, 0 to 255
  * over the lens's travel), from the end nearer the lens, and stops early as AFEarlyOutParams say; the
  * lens then goes to the peak of a parabola through the sharpest position and its two neighbours
  * (AFPeakPredictionEnabled). Each position is measured on the first frame taken there: the lens moves
@@ -85,8 +85,11 @@ struct af {
 	uint64_t        began;          /* when the search began (mach_absolute_time) */
 	struct pdaf_cal pdaf;
 	bool            pdaf_mode;      /* current AF_SEARCH is driven by PDAF direct jump */
+	bool            pdaf_from_tap;  /* current PDAF search was requested by a tap/FocusNow */
 	unsigned        pdaf_iter;
-	unsigned        pdaf_defocus;
+	int             pdaf_streak;    /* signed count of consecutive actionable corrections */
+	int             pdaf_bad_stop;  /* direction that made a steady scene much less sharp */
+	unsigned        pdaf_misses;    /* intermittent VC1 loss while tracking */
 };
 
 static void
@@ -95,9 +98,19 @@ af_go(int device, struct af *af, uint32_t target)
 	struct annibale_camera_command c = { .command = ANNIBALE_CAMERA_FOCUS };
 	uint32_t from = af->at;
 
-	af->at = c.a = target < AF_NEAR ? AF_NEAR : target > AF_FAR ? AF_FAR : target;
+	c.a = target < AF_NEAR ? AF_NEAR : target > AF_FAR ? AF_FAR : target;
+	af->lag = af->skip = af->measured = 0;
+	af->sum_sharpness = af->sum_level = 0;
+	if (c.a == from) {
+		return;
+	}
+	if (write(device, &c, sizeof(c)) != (ssize_t)sizeof(c)) {
+		/* Do not label subsequent images with a rejected position. */
+		af->state = AF_SETTLE;
+		return;
+	}
+	af->at = c.a;
 	af->steps++;
-	af->lag = 0;
 	/*
 	 * The frame after a move of a search step (62 positions) already has the new position's sharpness;
 	 * after a longer one the lens is still moving there: the first frame after the move back to the
@@ -105,9 +118,6 @@ af_go(int device, struct af *af, uint32_t target)
 	 * search (330 positions) read as sharp as the place it left (kernel-12377-af1-w9, -w10).
 	 */
 	af->skip = (from > af->at ? from - af->at : af->at - from) > AF_LONG_MOVE ? 1 : 0;
-	af->sum_sharpness = af->sum_level = 0;
-	af->measured = 0;
-	(void)write(device, &c, sizeof(c));
 }
 
 static void
@@ -161,13 +171,27 @@ af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const
 	if (f->focus == ANNIBALE_CAMERA_NO_FOCUS) {
 		return;
 	}
-	if (af->at == 0) {
-		af->at = f->focus;              /* (where the kernel put it) */
+	if (af->at == 0 || locked) {
+		af->at = f->focus;
 	}
-	/* A frame reports the lens position it was taken at: measure the ones taken where it was told. */
-	if (f->focus != af->at && af->lag < 4) {
-		af->lag++;
-		return;
+	if (locked) {
+		/* A lock can arrive while waiting for a quiet scene or in mid-scan. */
+		af->state = AF_WATCH;
+		af->now = af->pdaf_mode = af->pdaf_from_tap = false;
+		af->pdaf_streak = af->pdaf_bad_stop = 0;
+		af->unlike = af->skip = 0;
+	}
+	if (f->focus != af->at) {
+		if (++af->lag <= 4) {
+			return;
+		}
+		/* The requested position never appeared. Rebase on the actual
+		 * frame instead of attributing its sharpness to the missing DAC. */
+		af->state = AF_SETTLE;
+		af->now = false;
+		af->at = f->focus;
+		af->skip = af->measured = 0;
+		af->sum_sharpness = af->sum_level = 0;
 	}
 	af->lag = 0;
 	if (af->skip > 0) {
@@ -184,30 +208,41 @@ af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const
 	level = af->sum_level / af->measured;
 	af->sum_sharpness = af->sum_level = 0;
 	af->measured = 0;
+	if (locked) {
+		af->sharpness = sharpness;
+		af->level = level;
+		return;
+	}
 	struct pdaf_result pd;
 	bool pd_ok = af->pdaf.valid && pd_raw != NULL &&
 	    pdaf_measure(&af->pdaf, f, pd_raw, window, af->at, &pd);
+	/* Use actual travel after clamping, not a defocus estimate beyond the
+	 * mechanical stop. Opposite corrections must never add up to a trigger. */
+	float travel = pd_ok ? (float)pd.target_dac - (float)af->at : 0;
+	int direction = fabsf(travel) >= PDAF_DEFOCUS_TRIGGER_DAC ? (travel > 0 ? 1 : -1) : 0;
 	switch (af->state) {
 	case AF_WATCH:
-		if (!locked && pd_ok && fabsf(pd.delta_dac) >= PDAF_DEFOCUS_TRIGGER_DAC) {
-			if (++af->pdaf_defocus >= 5u) {
-				af->pdaf_defocus = 0;
-				af->state = AF_STEADY;
-				af->steady = 0;
-				af->last_sharpness = sharpness;
-				af->last_level = level;
+		/* A persistent phase outlier must not send us back to a rejected
+		 * stop. Rearm when phase settles or reverses. A changed scene can
+		 * still trigger contrast AF below, and a tap enters AF_STEADY. */
+		if (af->pdaf_bad_stop && pd_ok) {
+			if (af->pdaf_bad_stop * pd.delta_dac <= PDAF_CONVERGE_DAC) {
+				af->pdaf_bad_stop = 0;
+			} else {
+				direction = 0;
+			}
+		}
+		af->pdaf_streak = af->pdaf_streak * direction > 0 ? af->pdaf_streak + direction : direction;
+		if (af->pdaf_streak * direction < 5) {
+			if (af->sharpness > 0 && sharpness > af->sharpness * 0.6f && level > af->level * 0.7f &&
+			    level < af->level * 1.4f) {
+				af->unlike = 0;
 				return;
 			}
-		} else {
-			af->pdaf_defocus = 0;
-		}
-		if (locked || (af->sharpness > 0 && sharpness > af->sharpness * 0.6f && level > af->level * 0.7f &&
-		    level < af->level * 1.4f)) {
-			af->unlike = 0;
-			return;
-		}
-		if (af->sharpness > 0 && ++af->unlike < 30) {
-			return;
+			if (af->sharpness > 0 && ++af->unlike < 30) {
+				return;
+			}
+			af->pdaf_streak = 0;   /* independent contrast trigger */
 		}
 		af->state = AF_STEADY;
 		af->steady = 0;
@@ -215,6 +250,14 @@ af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const
 		af->last_level = level;
 		return;
 	case AF_STEADY:
+		if (!af->now && af->pdaf_streak && af->pdaf_streak * direction <= 0) {
+			/* The phase trigger vanished while waiting. Never turn that
+			 * into a full-range contrast sweep on a stationary scene. */
+			af->state = AF_WATCH;
+			af->pdaf_streak = 0;
+			af->unlike = 0;
+			return;
+		}
 		if (fabsf(sharpness - af->last_sharpness) < 0.15f * af->last_sharpness && fabsf(level - af->last_level) < 0.1f * af->last_level) {
 			af->steady++;
 		} else {
@@ -225,14 +268,24 @@ af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const
 		if (af->steady < 10 && !af->now) {
 			return;
 		}
+		bool from_tap = af->now;
 		af->now = false;
+		af->pdaf_streak = af->pdaf_bad_stop = 0;
 		if (pd_ok) {
+			if (!from_tap && fabsf(pd.delta_dac) <= PDAF_CONVERGE_DAC) {
+				af->sharpness = sharpness;
+				af->level = level;
+				af->unlike = 0;
+				af->state = AF_WATCH;
+				return;
+			}
 			af->pdaf_mode = true;
-			af->pdaf_iter = 0;
+			af->pdaf_from_tap = from_tap;
+			af->pdaf_iter = af->pdaf_misses = 0;
 			af->state = AF_SEARCH;
 			af->steps = 0;
 			af->best = 0;
-			af->pos[0] = pd.target_dac;
+			af->pos[0] = af->at;
 			af->sharp[0] = sharpness;
 			af->began = mach_absolute_time();
 			say("focus: pdaf start at %u -> %u (disp %.2f px, dcc %.2f, conf %u)",
@@ -246,20 +299,47 @@ af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const
 	case AF_SEARCH: {
 		if (af->pdaf_mode) {
 			if (!pd_ok) {
+				if (++af->pdaf_misses < 3) {
+					return;
+				}
 				af->pdaf_mode = false;
+				if (!af->pdaf_from_tap && af->sharp[0] > 0 && sharpness >= af->sharp[0] * 0.7f) {
+					af->state = AF_SETTLE;
+					af_go(device, af, af->pos[0]);
+					return;
+				}
+				af->pdaf_from_tap = false;
 				af_search(device, af);
 				return;
 			}
 			say("focus: pdaf iter %u at %u -> %u (disp %.2f px, delta %.1f, conf %u)",
 			    af->pdaf_iter, af->at, pd.target_dac, pd.disparity, pd.delta_dac, pd.confidence);
-			af->best = 0;
-			af->pos[0] = pd.target_dac;
-			af->sharp[0] = sharpness;
-			if (fabsf(pd.delta_dac) <= PDAF_CONVERGE_DAC || af->pdaf_iter >= PDAF_MAX_ITERS) {
+			af->pdaf_misses = 0;
+			if (sharpness > af->sharp[0]) {
+				af->pos[0] = af->at;
+				af->sharp[0] = sharpness;
+			}
+			/* The target can equal the current DAC because it was clipped,
+			 * not because phase converged. Do not make a visibly worse stop
+			 * the new stable reference for continuous AF. */
+			if (!af->pdaf_from_tap && af->pos[0] != af->at && pd.target_dac == af->at &&
+			    fabsf(pd.delta_dac) > PDAF_CONVERGE_DAC && sharpness < af->sharp[0] * 0.7f) {
+				af->pdaf_bad_stop = pd.delta_dac > 0 ? 1 : -1;
+				af->state = AF_SETTLE;
+				af_go(device, af, af->pos[0]);
+				return;
+			}
+			if (fabsf(pd.delta_dac) <= PDAF_CONVERGE_DAC || pd.target_dac == af->at) {
 				af->state = AF_SETTLE;
 				if (fabsf(pd.delta_dac) > 4.0f && pd.target_dac != af->at) {
 					af_go(device, af, pd.target_dac);
 				}
+				return;
+			}
+			if (af->pdaf_iter >= PDAF_MAX_ITERS) {
+				/* A non-converging estimate is not a final lens position. */
+				af->state = AF_SETTLE;
+				af_go(device, af, af->pos[0]);
 				return;
 			}
 			af->pdaf_iter++;
@@ -291,8 +371,8 @@ af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const
 			mach_timebase_info(&tb);
 		}
 		af->state = AF_WATCH;
-		af->pdaf_mode = false;
-		af->pdaf_defocus = 0;
+		af->pdaf_mode = af->pdaf_from_tap = false;
+		af->pdaf_streak = 0;
 		af->sharpness = sharpness;
 		af->level = level;
 		af->unlike = 0;
@@ -619,18 +699,27 @@ worker(void *context)
 			pthread_mutex_unlock(&s->lock);
 			break;
 		}
-		if (af.state != AF_SEARCH && af.state != AF_SETTLE) {
+		if (s->af_now || (af.state != AF_SEARCH && af.state != AF_SETTLE)) {
 			af.search = s->af_search;
 		}
 		s->last_lux = lux;
 		s->last_cct = cct;
+		/* Take the request and its ID atomically. A new tap during AF
+		 * measurement belongs to the next frame, not this one. */
 		af_now = s->af_now;
+		int64_t focus_cmdid = s->focus_cmdid;
+		s->focus_cmdid = 0;
 		s->af_now = false;
 		af_locked = s->af_locked;
 		memcpy(af_win, s->af_window, sizeof(af_win));
 		pthread_mutex_unlock(&s->lock);
+		if (af_locked || af_now) {
+			cmd_echo = (struct focus_cmdid_echo){ 0 };
+		}
 		if (af_now) {
-			/* (whatever it was doing: at once, from the next frame) */
+			/* Do not mix low-light measurements from different windows. */
+			af.measured = 0;
+			af.sum_sharpness = af.sum_level = 0;
 			af.state = AF_STEADY;
 			af.now = true;
 		}
@@ -640,17 +729,12 @@ worker(void *context)
 		worker_stamp(timing, FOCUS_DONE, mark[3]);
 		s->frames++;
 
-		int64_t focus_cmdid;
-		pthread_mutex_lock(&s->lock);
-		focus_cmdid = s->focus_cmdid;
-		s->focus_cmdid = 0;             /* (taken: the echo keeps it until its search is done) */
-		pthread_mutex_unlock(&s->lock);
 		bool af_searching = af.state == AF_SEARCH || af.state == AF_SETTLE;
 		int af_status = f->focus == ANNIBALE_CAMERA_NO_FOCUS ? -1 : (af_searching ? 2 : 4);
 		/* parked and the scene still what it was focused on: the frame is a stable focus result */
 		bool af_stable = af.state == AF_WATCH && af.unlike == 0;
 		focus_cmdid = focus_cmdid_echo_frame(&cmd_echo, focus_cmdid, af_searching);
-		CFDictionaryRef metadata = frame_metadata(&isp, f, s->port, af_status, af_locked, af_stable, af.at, focus_cmdid);
+		CFDictionaryRef metadata = frame_metadata(&isp, f, s->port, af_status, af_locked, af_stable, f->focus, focus_cmdid);
 
 		/*
 		 * Only once the graph has started the stream. Its PixelBufferHandler blocks hand the buffer

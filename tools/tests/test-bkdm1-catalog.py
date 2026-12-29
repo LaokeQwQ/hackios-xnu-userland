@@ -10,9 +10,27 @@ HARNESS = r'''
 #import <Foundation/Foundation.h>
 #include <sys/ioctl.h>
 #include <assert.h>
+#include <notify.h>
+#include <stdatomic.h>
+#include <os/log.h>
 #include "annibale_fp.h"
 
 static int listError, accessoryError, saveError, deleteError, loadError;
+static unsigned delayedReads, listCalls, beginAttempts, waitAttempts, stepAttempts;
+static int delayedError, beginError;
+static bool touchBeforeError;
+static unsigned fingerOn, fingerOff, failures, cancels;
+static dispatch_semaphore_t completed;
+static _Atomic uint32_t lastHUD;
+static uint32_t testHUD(int token, uint64_t value) {
+    assert(token == 1);
+    atomic_store(&lastHUD, (uint32_t)value);
+    return NOTIFY_STATUS_OK;
+}
+/* Keep the native test isolated from device/host notifications. */
+#define notify_register_check(name, token) (*(token) = 1, NOTIFY_STATUS_OK)
+#define notify_set_state(token, value) testHUD(token, value)
+#define notify_post(name) NOTIFY_STATUS_OK
 static unsigned deleteCalls, syncCalls, persistSaves;
 static bool readerReady, templatesAtBoot, dropOnSave;
 static unsigned notifications, writes;
@@ -25,7 +43,32 @@ static dispatch_queue_t commands;
 static struct annibale_fp_list bootList;
 
 static int listIoctl(int fd, unsigned long command, ...) {
-    if (command == ANNIBALE_FP_IOC_CANCEL) return 0;
+    if (command == ANNIBALE_FP_IOC_CANCEL) { cancels++; return 0; }
+    if (command == ANNIBALE_FP_IOC_ENROLL_BEGIN) {
+        beginAttempts++;
+        if (beginError) { errno = beginError; return -1; }
+        return 0;
+    }
+    if (command == ANNIBALE_FP_IOC_GET_STATUS) {
+        va_list ap;
+        va_start(ap, command);
+        *va_arg(ap, struct annibale_fp_status *) = (struct annibale_fp_status){ .panel_on = 1 };
+        va_end(ap);
+        return 0;
+    }
+    if (command == ANNIBALE_FP_IOC_WAIT_FINGER) {
+        waitAttempts++;
+        assert(waitAttempts <= 3);
+        if (touchBeforeError) return 0;
+        errno = waitAttempts == 1 ? EINTR : waitAttempts == 2 ? ETIMEDOUT : ECANCELED;
+        return -1;
+    }
+    if (command == ANNIBALE_FP_IOC_ENROLL_STEP) {
+        assert(touchBeforeError);
+        stepAttempts++;
+        errno = EIO;
+        return -1;
+    }
     if (command == ANNIBALE_FP_IOC_DELETE) {
         va_list ap;
         va_start(ap, command);
@@ -39,6 +82,12 @@ static int listIoctl(int fd, unsigned long command, ...) {
         return 0;
     }
     assert(command == ANNIBALE_FP_IOC_LIST);
+    listCalls++;
+    if (delayedReads != 0) {
+        delayedReads--;
+        errno = delayedError;
+        return -1;
+    }
     if (listError) { errno = listError; return -1; }
     va_list ap;
     va_start(ap, command);
@@ -49,6 +98,9 @@ static int listIoctl(int fd, unsigned long command, ...) {
 #define ioctl listIoctl
 #include "bkdm1_mesa.m"
 #undef ioctl
+#undef notify_register_check
+#undef notify_set_state
+#undef notify_post
 
 os_log_t __osLog, __osLogTrace;
 #pragma clang diagnostic push
@@ -64,6 +116,14 @@ os_log_t __osLog, __osLogTrace;
 - (uint32_t)cancelledMessage { return 0; }
 @end
 @implementation BiometricMatchOperation @end
+@implementation BiometricEnrollOperation @end
+@implementation BiometricKitXPCExportedClientObject
+- (void)enrollResult:(BiometricKitIdentity *)identity details:(NSDictionary *)details {
+    assert(!identity && !details);
+    failures++;
+    dispatch_semaphore_signal(completed);
+}
+@end
 @implementation BKCatacomb
 - (NSString *)catacombDir { return @"catalog"; }
 @end
@@ -80,6 +140,12 @@ os_log_t __osLog, __osLogTrace;
 @implementation BiometricKitXPCServer
 - (dispatch_queue_t)cmdDispatchQueue { return commands; }
 - (NSArray *)activeBioOpsQueue { return active; }
+- (void)sendStatusMessage:(uint32_t)msg toClient:(BiometricKitXPCExportedClientObject *)client {
+    assert(client != nil);
+    if (msg == kBKStatusFingerOn) { fingerOn++; return; }
+    assert(msg == kBKStatusFingerOff);
+    fingerOff++;
+}
 - (void)switchToNextBioOperation:(BOOL)resume {
     assert(resume && active.count);
     [active removeObjectAtIndex:0];
@@ -180,6 +246,106 @@ os_log_t __osLog, __osLogTrace;
 - (void)registerKeybagNotifications {}
 @end
 
+static void runEnrollmentReadiness(void) {
+    commands = dispatch_queue_create("bkdm1-enroll-test", DISPATCH_QUEUE_SERIAL);
+    completed = dispatch_semaphore_create(0);
+    __osLog = OS_LOG_DISABLED;
+    active = [NSMutableArray array];
+    /* A brief interruption resolves in the read-only preflight itself. */
+    delayedError = EINTR;
+    delayedReads = 2;
+    unsigned before = listCalls;
+    TestMesa *fast = [[TestMesa alloc] initWithDeviceFD:-1];
+    assert(fast && listCalls == before + 3 && !delayedReads);
+    assert([fast verifyMesaCatalog] == 0);
+
+    /* Persistent contention stays blocked until a clean follow-up query. */
+    delayedError = EBUSY;
+    delayedReads = 6;
+    before = listCalls;
+    TestMesa *slow = [[TestMesa alloc] initWithDeviceFD:-1];
+    assert(slow && listCalls == before + 3 && !templatesAtBoot);
+    uint32_t state = UINT32_MAX;
+    assert([slow performGetDeviceHardwareStateCommand:&state] == EBUSY && state == UINT32_MAX);
+    assert(!delayedReads && listCalls == before + 6);
+    assert([slow performGetDeviceHardwareStateCommand:&state] == 0);
+    assert([slow verifyMesaCatalog] == 0 && !templatesAtBoot);
+
+    /* A new index or archive is not an empty first boot; hard errors stay latched. */
+    delayedError = EAGAIN;
+    delayedReads = 3;
+    TestMesa *changed = [[TestMesa alloc] initWithDeviceFD:-1];
+    bootList.count = 1;
+    assert([changed performGetDeviceHardwareStateCommand:NULL] == ESTALE);
+    bootList.count = 0;
+    assert([changed performGetDeviceHardwareStateCommand:NULL] == ESTALE);
+    delayedReads = 3;
+    TestMesa *newFile = [[TestMesa alloc] initWithDeviceFD:-1];
+    assert([@"master" writeToFile:@"catalog/master.cat" atomically:YES encoding:NSUTF8StringEncoding error:NULL]);
+    before = listCalls;
+    assert([newFile performGetDeviceHardwareStateCommand:NULL] == ESTALE && listCalls == before);
+    assert(unlink("catalog/master.cat") == 0);
+    assert([newFile performGetDeviceHardwareStateCommand:NULL] == ESTALE && listCalls == before);
+    listError = EACCES;
+    before = listCalls;
+    TestMesa *denied = [[TestMesa alloc] initWithDeviceFD:-1];
+    listError = 0;
+    assert([denied performGetDeviceHardwareStateCommand:NULL] == EACCES && listCalls == before + 1);
+
+    /* BEGIN must not be replayed. A failed replacement retires only the old worker. */
+    delayedReads = 3;
+    TestMesa *server = [[TestMesa alloc] initWithDeviceFD:-1];
+    BiometricEnrollOperation *first = [BiometricEnrollOperation new];
+    first.userID = 501;
+    first.client = [BiometricKitXPCExportedClientObject new];
+    BiometricOperation *previous = [BiometricOperation new];
+    dispatch_sync(commands, ^{
+        [active addObject:previous];
+        [server activateDeviceOperation:previous];
+        [active addObject:first];
+        beginError = EBUSY;
+        assert([server performEnrollCommand:first] == EBUSY);
+        assert(beginAttempts == 1 && !failures && !waitAttempts);
+        assert(active.count == 1 && active.firstObject == first && !atomic_load(&lastHUD));
+        [active removeObjectAtIndex:0];  /* Synchronous rejection is consumed by the caller. */
+        beginError = 0;
+    });
+
+    /* A down-wait can be cancelled by the display without a client cancel.
+     * A fatal step after contact also has to balance exactly one FingerOn. */
+    for (int step = 0; step < 2; step++) {
+        touchBeforeError = step != 0;
+        waitAttempts = stepAttempts = fingerOn = fingerOff = cancels = 0;
+        dispatch_sync(commands, ^{
+            BiometricEnrollOperation *op = [BiometricEnrollOperation new];
+            op.userID = 501;
+            op.client = [BiometricKitXPCExportedClientObject new];
+            [active addObject:op];
+            assert([server performEnrollCommand:op] == 0);
+        });
+        assert(dispatch_semaphore_wait(completed, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
+        dispatch_sync(commands, ^{
+            assert(!active.count && !atomic_load(&lastHUD));
+            assert(failures == (unsigned)step + 1 && cancels == 2);
+            assert(waitAttempts == (step ? 1u : 3u) && stepAttempts == (unsigned)step);
+            assert(fingerOn == (unsigned)step && fingerOff == (unsigned)step);
+        });
+    }
+    assert(!writes && !deleteCalls && !persistSaves && !catalog.count && !notifications);
+    /* Unlocked restart with a stale archive and confirmed empty driver index
+     * must clear the stale names instead of latching ESTALE across enroll. */
+    bootList.count = 0;
+    readerReady = true;
+    archived = @[identity];
+    [catalog removeAllObjects];
+    TestMesa *staleBoot = [[TestMesa alloc] initWithDeviceFD:-1];
+    assert(staleBoot && [staleBoot prepareMesaCatalog] == 0 && !templatesAtBoot && !catalog.count);
+    assert([staleBoot performGetDeviceHardwareStateCommand:NULL] == 0);
+    readerReady = false;
+
+    puts("bkdm1: transient startup, interrupted preflight, failed replacement and retries passed");
+}
+
 int main(void) { @autoreleasepool {
     catalogLock = [NSRecursiveLock new];
     catalog = [NSMutableArray array];
@@ -190,6 +356,7 @@ int main(void) { @autoreleasepool {
     NSMutableData *buf = [NSMutableData data];
     assert([server performGetCatacombStateCommand:buf] == 0 && buf.length == 0);
     assert(mkdir("catalog", 0700) == 0);
+    runEnrollmentReadiness();
     assert([@"old" writeToFile:@"catalog/other_501.cat" atomically:YES encoding:NSUTF8StringEncoding error:NULL]);
     assert([server performGetCatacombStateCommand:buf] == 0 && buf.length == 0);
     accessoryError = EIO;

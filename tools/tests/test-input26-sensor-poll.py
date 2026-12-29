@@ -273,6 +273,153 @@ int main(int argc, char **argv) {
         assert(input26_mag_poll() && sends == 2 && copy(HID_EVENT_TYPE_MAG) && opens == 2);
         errors[2] = ENOTTY;
         assert(!input26_mag_poll() && !copy(HID_EVENT_TYPE_MAG) && closes == 2);
+    } else if (!strcmp(argv[1], "stationary")) {
+        orientation_service = &orientation_token;
+        assert(poll_motion()); /* No direction from a zero vector on first poll. */
+        assert(!copy(HID_EVENT_TYPE_ORIENTATION) && orientation_sends == 0);
+        wire[0].sample.xyz_milli[1] = 9807;
+        wire[0].sample.received_at = now;
+        assert(poll_motion());
+        assert(orientation_sends == 1 && orientation_usage == 0x65);
+        /* 10 seconds at 45 degrees with just +/- .008 m/s^2 of noise.
+         * Alternate the sign at each one-second dispatch boundary too. */
+        for (unsigned i = 0; i < 201; ++i) {
+            int noise = ((i / 20 + i) & 1) ? 8 : -8;
+            wire[0].sample.xyz_milli[0] = 6935 + noise;
+            wire[0].sample.xyz_milli[1] = 6935 - noise;
+            now += 50000000;
+            wire[0].sample.received_at = now;
+            assert(poll_motion());
+            assert(copy(HID_EVENT_TYPE_ORIENTATION)->a == 0x65);
+            assert(copy(HID_EVENT_TYPE_ACCEL)->ts == now);
+        }
+        assert(orientation_sends == 1);
+        /* Free fall, clipping, and a single opposite outlier must not flip
+         * the cache or the event; a repeated read isn't a second sample. */
+        const int32_t bad[][3] = {
+            {0, 0, 0}, {INT32_MIN, INT32_MAX, INT32_MIN}, {0, -9807, 0},
+        };
+        for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+            memcpy(wire[0].sample.xyz_milli, bad[i], sizeof(bad[i]));
+            now += 1100000000;
+            wire[0].sample.received_at = now;
+            assert(poll_motion() && poll_motion());
+            assert(copy(HID_EVENT_TYPE_ORIENTATION)->a == 0x65);
+            assert(copy(HID_EVENT_TYPE_ACCEL)->ts == now);
+        }
+        assert(orientation_sends == 1);
+        now += 50000000;
+        wire[0].sample.received_at = now;
+        assert(poll_motion());
+        assert(orientation_sends == 2 && orientation_usage == 0x66);
+        assert(copy(HID_EVENT_TYPE_ORIENTATION)->a == 0x66);
+    } else if (!strcmp(argv[1], "gap")) {
+        orientation_service = &orientation_token;
+        wire[0].sample.xyz_milli[1] = 9807;
+        wire[0].sample.received_at = now;
+        assert(poll_motion() && orientation_sends == 1 && orientation_usage == 0x65);
+
+        /* EAGAIN invalidates copyEvent, but is not a disconnect. Neither
+         * a single opposite sample nor diagonal noise should set a new
+         * orientation on recovery. Re-reading a sample isn't confirmation. */
+        for (int i = 0; i < 2; i++) {
+            errors[0] = EAGAIN;
+            assert(poll_motion() && !copy(HID_EVENT_TYPE_ORIENTATION));
+            assert(!copy(HID_EVENT_TYPE_ACCEL));
+            errors[0] = EINTR;
+            assert(poll_motion() && !copy(HID_EVENT_TYPE_ORIENTATION));
+            errors[0] = 0;
+            wire[0].sample.xyz_milli[0] = i ? 6943 : 0;
+            wire[0].sample.xyz_milli[1] = i ? 6927 : -9807;
+            now += 50000000;
+            wire[0].sample.received_at = now;
+            unsigned before = orientation_sends;
+            assert(poll_motion() && poll_motion());
+            assert(orientation_sends == before && !copy(HID_EVENT_TYPE_ORIENTATION));
+            assert(copy(HID_EVENT_TYPE_ACCEL)->ts == now);
+            wire[0].sample.xyz_milli[0] = 0;
+            wire[0].sample.xyz_milli[1] = 9807;
+            now += 50000000;
+            wire[0].sample.received_at = now;
+            assert(poll_motion() && copy(HID_EVENT_TYPE_ORIENTATION)->a == 0x65);
+            assert(orientation_sends == before + 1 && orientation_usage == 0x65);
+        }
+
+        /* An opposite candidate before the gap doesn't count. Two distinct
+         * readings after it confirm the turn, without a one-second wait. */
+        wire[0].sample.xyz_milli[1] = -9807;
+        now += 50000000;
+        wire[0].sample.received_at = now;
+        assert(poll_motion() && copy(HID_EVENT_TYPE_ORIENTATION)->a == 0x65);
+        errors[0] = EAGAIN;
+        assert(poll_motion() && !copy(HID_EVENT_TYPE_ORIENTATION));
+        errors[0] = 0;
+        now += 50000000;
+        wire[0].sample.received_at = now;
+        assert(poll_motion() && !copy(HID_EVENT_TYPE_ORIENTATION));
+        now += 50000000;
+        wire[0].sample.received_at = now;
+        assert(poll_motion() && copy(HID_EVENT_TYPE_ORIENTATION)->a == 0x66);
+        assert(orientation_usage == 0x66 && orientation_sends == 4);
+
+        /* A clear quarter turn stays immediate. A hard reconnect, unlike
+         * EAGAIN, starts without history even if the first pose is opposite. */
+        errors[0] = EAGAIN;
+        assert(poll_motion() && !copy(HID_EVENT_TYPE_ORIENTATION));
+        errors[0] = 0;
+        wire[0].sample.xyz_milli[0] = 9807;
+        wire[0].sample.xyz_milli[1] = 0;
+        now += 50000000;
+        wire[0].sample.received_at = now;
+        assert(poll_motion() && copy(HID_EVENT_TYPE_ORIENTATION)->a == 0x67);
+        errors[0] = ENODEV;
+        assert(poll_motion() && !copy(HID_EVENT_TYPE_ORIENTATION));
+        errors[0] = 0;
+        wire[0].sample.xyz_milli[0] = -9807;
+        now += 50000000;
+        wire[0].sample.received_at = now;
+        assert(poll_motion() && copy(HID_EVENT_TYPE_ORIENTATION)->a == 0x68);
+        assert(orientation_usage == 0x68 && orientation_sends == 6);
+    } else if (!strcmp(argv[1], "turn")) {
+        orientation_service = &orientation_token;
+        const int32_t poses[][4] = {
+            {0, 9807, 0, 1}, {9807, 0, 0, 3}, {0, -9807, 0, 2},
+            {-9807, 0, 0, 4}, {-6900, 0, 6970, 4}, {-5900, 0, 7800, 5},
+            {-6970, 0, 6900, 5}, {0, 9807, 0, 1}, {0, 0, -9807, 6},
+        };
+        for (unsigned i = 0; i < sizeof(poses) / sizeof(poses[0]); ++i) {
+            memcpy(wire[0].sample.xyz_milli, poses[i], sizeof(wire[0].sample.xyz_milli));
+            now += 50000000;
+            wire[0].sample.received_at = now;
+            assert(poll_motion());
+            assert(copy(HID_EVENT_TYPE_ORIENTATION)->a == 0x64u + (uint32_t)poses[i][3]);
+        }
+        assert(orientation_sends == 1 && orientation_usage == 0x65);
+        now += 1000000000;
+        assert(poll_motion() && orientation_sends == 2 && orientation_usage == 0x6a);
+        /* A disconnected sensor cannot pin an earlier face or candidate. */
+        errors[0] = ENODEV;
+        assert(poll_motion() && !copy(HID_EVENT_TYPE_ORIENTATION));
+        errors[0] = 0;
+        wire[0].sample.xyz_milli[2] = 9807;
+        wire[0].sample.received_at = now;
+        assert(poll_motion() && orientation_sends == 3 && orientation_usage == 0x69);
+        /* A pending 180-degree opposite candidate must not survive ENODEV. */
+        wire[0].sample.xyz_milli[2] = -9807;
+        now += 50000000;
+        wire[0].sample.received_at = now;
+        assert(poll_motion() && copy(HID_EVENT_TYPE_ORIENTATION)->a == 0x69);
+        errors[0] = ENODEV;
+        assert(poll_motion() && !copy(HID_EVENT_TYPE_ORIENTATION));
+        errors[0] = 0;
+        wire[0].sample.xyz_milli[2] = 9807;
+        now += 50000000;
+        wire[0].sample.received_at = now;
+        assert(poll_motion() && copy(HID_EVENT_TYPE_ORIENTATION)->a == 0x69);
+        wire[0].sample.xyz_milli[2] = -9807;
+        now += 50000000;
+        wire[0].sample.received_at = now;
+        assert(poll_motion() && copy(HID_EVENT_TYPE_ORIENTATION)->a == 0x69);
     } else if (!strcmp(argv[1], "orientation")) {
         orientation_service = &orientation_token;
         wire[0].sample.xyz_milli[0] = 9807;
@@ -460,6 +607,6 @@ with tempfile.TemporaryDirectory(prefix="input26-poll-") as tmp:
                     "-Wno-unused-function", "-I", str(SOURCE.parent), str(src),
                     str(SOURCE.with_name("input26_motion_fusion.c")), "-lm", "-o", str(exe)],
                    check=True)
-    for case in ("restart", "inactive", "partial", "interval", "retry", "light", "wrap", "orientation", "fusion", "mag"):
+    for case in ("restart", "inactive", "partial", "interval", "retry", "light", "wrap", "orientation", "stationary", "gap", "turn", "fusion", "mag"):
         subprocess.run([str(exe), case], check=True, timeout=10)
 print("PASS: input26 recovery, intervals, orientation, SPU fusion, magnetometer and light channels")

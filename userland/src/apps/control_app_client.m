@@ -21,6 +21,8 @@
 	self = [super init];
 	if (self != nil) {
 		_socPct = -1;
+		_cycles = -1;
+		_gaugeSohPct = -1;
 		_voltageMv = -1;
 		_tempC = -273;
 		_chargerAction = -1;
@@ -40,15 +42,14 @@
 	return ((double)self.voltageMv * (double)self.currentMa) / 1000000.0;
 }
 
-- (NSInteger)batteryHealthPercent
+- (NSString *)batteryGaugeText
 {
-	if (self.fullUah <= 0 || self.designUah <= 0) {
-		return -1;
-	}
-	NSInteger pct = (NSInteger)(((int64_t)self.fullUah * 100 + self.designUah / 2) / self.designUah);
-	if (pct < 1) pct = 1;
-	if (pct > 105) pct = 105;
-	return pct;
+	/* Direct SOH is not an inferred capacity ratio or Apple's health verdict. */
+	NSString *cycles = self.cycles >= 0
+	    ? [NSString stringWithFormat:@"%d 次", self.cycles] : @"--";
+	NSString *soh = self.gaugeSohPct >= 0
+	    ? [NSString stringWithFormat:@"%d%%", self.gaugeSohPct] : @"--";
+	return [NSString stringWithFormat:@"循环 %@ · SOH %@", cycles, soh];
 }
 
 - (NSString *)powerBadgeText
@@ -62,7 +63,7 @@
 	if (self.charging) {
 		return @"充电中";
 	}
-	if (self.chargerPresent && self.socPct >= 99) {
+	if (self.chargerPresent && self.chargerAction == 4 /* POWER_SUPPLY_STATUS_FULL */) {
 		return @"已充满";
 	}
 	if (self.chargerPresent) {
@@ -78,13 +79,39 @@ read_sysctl_int(const char *name, int32_t *outVal)
 {
 	int v = 0;
 	size_t len = sizeof(v);
-	if (sysctlbyname(name, &v, &len, NULL, 0) != 0) {
+	if (sysctlbyname(name, &v, &len, NULL, 0) != 0 || len != sizeof(v)) {
 		return NO;
 	}
 	if (outVal != NULL) {
 		*outVal = (int32_t)v;
 	}
 	return YES;
+}
+
+/* Each optional gauge field has its own validity. A failed or short
+ * read is never 0 and a real 0 must never be clamped or discarded. */
+struct ann_control_gauge {
+	int32_t present, soc, cycles, soh;
+};
+
+static int32_t
+read_gauge_field(const char *name, int32_t maxValue)
+{
+	int32_t value;
+	return read_sysctl_int(name, &value) && value >= 0 && value <= maxValue ? value : -1;
+}
+
+static struct ann_control_gauge
+read_control_gauge(void)
+{
+	struct ann_control_gauge gauge = { 0, -1, -1, -1 };
+	if (read_gauge_field("kern.annibale.battery_present", 1) == 1) {
+		gauge.present = 1;
+		gauge.soc = read_gauge_field("kern.annibale.battery_soc", 100);
+		gauge.cycles = read_gauge_field("kern.annibale.battery_cycles", 65535);
+		gauge.soh = read_gauge_field("kern.annibale.battery_soh_percent", 100);
+	}
+	return gauge;
 }
 
 static NSString *
@@ -363,17 +390,22 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 	AnnibaleTelemetry *t = [[AnnibaleTelemetry alloc] init];
 	int32_t v = 0;
 
-	if (read_sysctl_int("kern.annibale.battery_present", &v)) t.batteryPresent = (v != 0);
-	if (read_sysctl_int("kern.annibale.battery_soc", &v)) t.socPct = v;
-	if (read_sysctl_int("kern.annibale.battery_voltage_mv", &v)) t.voltageMv = v;
-	if (read_sysctl_int("kern.annibale.battery_current_ma", &v)) t.currentMa = v;
-	if (read_sysctl_int("kern.annibale.battery_temperature_c", &v)) t.tempC = v;
-	if (read_sysctl_int("kern.annibale.battery_charger_present", &v)) t.chargerPresent = (v != 0);
-	if (read_sysctl_int("kern.annibale.battery_charging", &v)) t.charging = (v != 0);
-	if (read_sysctl_int("kern.annibale.battery_charger_action", &v)) t.chargerAction = v;
-	if (read_sysctl_int("kern.annibale.battery_cycles", &v)) t.cycles = v;
-	if (read_sysctl_int("kern.annibale.battery_full_uah", &v)) t.fullUah = v;
-	if (read_sysctl_int("kern.annibale.battery_design_uah", &v)) t.designUah = v;
+	struct ann_control_gauge gauge = read_control_gauge();
+	t.batteryPresent = gauge.present != 0;
+	t.socPct = gauge.soc;
+	t.cycles = gauge.cycles;
+	t.gaugeSohPct = gauge.soh;
+	if (t.batteryPresent) {
+		if (read_sysctl_int("kern.annibale.battery_voltage_mv", &v)) t.voltageMv = v;
+		if (read_sysctl_int("kern.annibale.battery_current_ma", &v)) {
+			t.currentMa = v;
+			t.currentValid = YES;
+		}
+		if (read_sysctl_int("kern.annibale.battery_temperature_c", &v)) t.tempC = v;
+		if (read_sysctl_int("kern.annibale.battery_charger_present", &v)) t.chargerPresent = (v == 1);
+		if (read_sysctl_int("kern.annibale.battery_charging", &v)) t.charging = (v == 1);
+		if (read_sysctl_int("kern.annibale.battery_charger_action", &v)) t.chargerAction = v;
+	}
 	if (read_sysctl_int("kern.annibale.battery_only", &v)) {
 		t.batteryOnlyValid = YES;
 		t.batteryOnly = (v != 0);

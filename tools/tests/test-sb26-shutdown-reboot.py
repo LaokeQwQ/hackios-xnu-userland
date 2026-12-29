@@ -24,6 +24,11 @@ def main():
         "shutdownForReason:",
         "shutdownWithContext:",
         "shutdownWithOptions:origin:",
+        "_powerDownSliderDidCompleteSlide",
+        "_shutdownUsingOptions:",
+        "_killAllAppsForPendingExitWithReason:description:expiration:completion:",
+        "startTaskWithName:timeout:workItem:",
+        "activateWithCompletion:",
     )
     for token in forbidden:
         assert token not in src, f"inject_sb26.c must not contain legacy powerdown bypass token: {token}"
@@ -96,6 +101,9 @@ static Method checked_method(const char *c, const char *s, const char *e, uintpt
 static void setup_activation_state(id s, SEL c) { (void)s; (void)c; }
 static uintptr_t code_address(IMP p) { return (uintptr_t)p; }
 static void install_unlock(void) {}
+static int g_sb26_prov_guard_enabled;
+static int sb26_env_disabled(const char *v) { (void)v; return 0; }
+static void sb26_prov_apply_hooks(void) {}
 static void sb26_install_layer_dump(void) {}
 static void sb26_install_rate(uintptr_t s) { (void)s; }
 static void sb26_install_fod_hud(void) {}
