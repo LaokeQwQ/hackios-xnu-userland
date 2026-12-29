@@ -25,6 +25,8 @@
 #include <notify.h>
 #include <dispatch/dispatch.h>
 
+#include "inject_posterboard_gallery.inc"
+
 enum { ERROR_LINES = 300, FRAMES = 8 };
 
 static unsigned errors;
@@ -385,6 +387,7 @@ install_posterboard(void)
     replace("NSURL", "pbf_updateResourceValues:error:", (IMP)logged_update_values, &update_values);
     replace("NSURL", "pbf_recursivelyUpdateResourceValues:error:", (IMP)logged_recursive_update,
         &recursive_update);
+    annibale_posterboard_gallery_init();
     fprintf(stderr, "pb26: watching NSError, the data store init and its steps\n");
 }
 

@@ -32,7 +32,8 @@
 #define ANNIBALE_MOBILE_GID          501u
 #define ANNIBALE_ANISETTE_LOCAL_URL  "http://127.0.0.1:6969"
 #define ANNIBALE_NACD_BASE_URL       "http://127.0.0.1:19836"
-#define ANNIBALE_APNS_P12_PATH       "/private/var/hakios/apns_identity.p12"
+#define ANNIBALE_ANISETTE_DISABLED_PATH "/private/var/hakios/.anisette_disabled"
+#define ANNIBALE_APNS_P12_PATH          "/private/var/hakios/apns_identity.p12"
 #define ANNIBALE_APNS_P12_ALT_PATH   "/private/var/mobile/Library/ApplePushService/apns_identity.p12"
 
 static int
@@ -216,6 +217,7 @@ cmd_anisette(int argc, char **argv)
 	}
 	if (strcmp(sub, "off") == 0) {
 		unlink(RW_ANISETTE_URL_PATH);
+		(void)write_atomic_text(ANNIBALE_ANISETTE_DISABLED_PATH, "1\n", 2u, 0644, false);
 		int sh_http = 0;
 		(void)http_request_loopback("GET", ANNIBALE_ANISETTE_LOCAL_URL "/shutdown", &sh_http, NULL, 0u, NULL);
 		printf("ANISETTE_RELAY_SET=off\n");
@@ -257,6 +259,7 @@ cmd_anisette(int argc, char **argv)
 		perror("write anisette_url.txt");
 		return 3;
 	}
+	(void)unlink(ANNIBALE_ANISETTE_DISABLED_PATH);
 	printf("ANISETTE_RELAY_SET=%s\n", clean);
 	return 0;
 }

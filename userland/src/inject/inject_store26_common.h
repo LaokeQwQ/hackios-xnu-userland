@@ -24,6 +24,7 @@
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -46,8 +47,6 @@
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
-
-#include "redwood_anisette_util.h"
 
 #include "inject_store26_anisette_util.h"
 
@@ -99,7 +98,7 @@ static volatile int g_fp_guard_only_all_done = 0;
 
 
 #define RW_STORE_CONSOLE_LOG_PRIMARY "/private/var/tmp/store_console.log"
-#define RW_STORE_CONSOLE_LOG_FALLBACK "/private/var/mobile/Library/Caches/com.apple.appstored/redwood_store.log"
+#define RW_STORE_CONSOLE_LOG_FALLBACK "/private/var/mobile/Library/Caches/com.apple.appstored/annibale_store.log"
 
 static int64_t
 rw_store_log_get_boot_sec(void)
@@ -392,6 +391,78 @@ rw_hook_method(const char *cls_name, const char *sel_name, bool is_class_method,
 	return true;
 }
 
+
+static bool
+rw_roothide_jbroot_name_valid(const char *name)
+{
+	if (name == NULL || strncmp(name, ".jbroot-", 8) != 0) {
+		return false;
+	}
+	uint64_t val = 0;
+	for (size_t i = 0; i < 16u; i++) {
+		unsigned char c = (unsigned char)name[8u + i];
+		unsigned int nib;
+		if (c >= '0' && c <= '9') nib = (unsigned int)(c - '0');
+		else if (c >= 'a' && c <= 'f') nib = (unsigned int)(c - 'a' + 10);
+		else if (c >= 'A' && c <= 'F') nib = (unsigned int)(c - 'A' + 10);
+		else return false;
+		val = (val << 4) | nib;
+	}
+	if (name[24] != '\0' || val == 0) {
+		return false;
+	}
+	uint8_t check = 0;
+	for (int shift = 8; shift < 64; shift += 8) {
+		check ^= (uint8_t)(val >> shift);
+	}
+	return check == (uint8_t)val;
+}
+
+static void *
+rw_dlopen_roothide_hooklib(void)
+{
+	static const char k_parent[] = "/private/var/containers/Bundle/Application";
+	static const char *const k_rels[] = {
+		"usr/lib/libellekit.dylib",
+		"usr/lib/libsubstrate.dylib",
+		"Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate",
+	};
+	int dfd = rw_open_retry(k_parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
+	if (dfd < 0) {
+		return NULL;
+	}
+	DIR *dir = fdopendir(dfd);
+	if (dir == NULL) {
+		close(dfd);
+		return NULL;
+	}
+	void *handle = NULL;
+	struct dirent *de;
+	while ((de = readdir(dir)) != NULL) {
+		if (!rw_roothide_jbroot_name_valid(de->d_name)) {
+			continue;
+		}
+		struct stat st;
+		if (fstatat(dirfd(dir), de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISDIR(st.st_mode)) {
+			continue;
+		}
+		for (size_t i = 0u; i < sizeof(k_rels) / sizeof(k_rels[0]); i++) {
+			char cand[512];
+			int n = snprintf(cand, sizeof(cand), "%s/%s/%s", k_parent, de->d_name, k_rels[i]);
+			if (n > 0 && (size_t)n < sizeof(cand)) {
+				handle = dlopen(cand, RTLD_NOW | RTLD_LOCAL);
+				if (handle != NULL) {
+					break;
+				}
+			}
+		}
+		if (handle != NULL) {
+			break;
+		}
+	}
+	closedir(dir);
+	return handle;
+}
 
 #endif /* RW_STORE_HOST_TEST */
 

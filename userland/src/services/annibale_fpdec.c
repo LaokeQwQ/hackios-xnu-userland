@@ -453,6 +453,51 @@ select_cred_for_sinf(const annibale_fpdec_cred_t *creds, size_t cred_count,
 
 #ifndef ANNIBALE_FPDEC_LIBRARY_ONLY
 
+static bool
+fpdec_jbroot_name_valid(const char *name)
+{
+	if (name == NULL || strncmp(name, ".jbroot-", 8) != 0) return false;
+	uint64_t val = 0;
+	for (size_t i = 0; i < 16u; i++) {
+		unsigned char c = (unsigned char)name[8u + i];
+		unsigned int nib;
+		if (c >= '0' && c <= '9') nib = (unsigned int)(c - '0');
+		else if (c >= 'a' && c <= 'f') nib = (unsigned int)(c - 'a' + 10);
+		else if (c >= 'A' && c <= 'F') nib = (unsigned int)(c - 'A' + 10);
+		else return false;
+		val = (val << 4) | nib;
+	}
+	if (name[24] != '\0' || val == 0) return false;
+	uint8_t check = 0;
+	for (int shift = 8; shift < 64; shift += 8) check ^= (uint8_t)(val >> shift);
+	return check == (uint8_t)val;
+}
+
+static const char *
+fpdec_resolve_default_ldid(const char *apps_root, const char *requested, char buf[PATH_MAX])
+{
+	if (requested == NULL || requested[0] == '\0') return requested;
+	if (access(requested, X_OK) == 0) return requested;
+	if (strcmp(requested, ANNIBALE_FPDEC_DEFAULT_LDID_PATH) != 0) return requested;
+	if (access("/annibale/bin/ldid", X_OK) == 0) return "/annibale/bin/ldid";
+	if (apps_root != NULL && apps_root[0] != '\0') {
+		DIR *d = opendir_nofollow_cloexec(apps_root);
+		if (d != NULL) {
+			struct dirent *de;
+			while ((de = readdir(d)) != NULL) {
+				if (!fpdec_jbroot_name_valid(de->d_name)) continue;
+				int n = snprintf(buf, PATH_MAX, "%s/%s/usr/bin/ldid", apps_root, de->d_name);
+				if (n > 0 && (size_t)n < PATH_MAX && access(buf, X_OK) == 0) {
+					closedir(d);
+					return buf;
+				}
+			}
+			closedir(d);
+		}
+	}
+	return requested;
+}
+
 static void
 usage(void)
 {
@@ -556,6 +601,9 @@ main(int argc, char **argv)
 	} else {
 		cred_count = load_cred_dir(cred_dir, creds, ANNIBALE_FPDEC_MAX_CREDS_LOADED);
 	}
+
+	char resolved_ldid[PATH_MAX];
+	ldid_path = fpdec_resolve_default_ldid(apps_root, ldid_path, resolved_ldid);
 
 	int rc = 0;
 	if (mode_inspect != NULL) {

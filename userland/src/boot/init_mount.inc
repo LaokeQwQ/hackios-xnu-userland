@@ -402,6 +402,24 @@ mount_writable(void)
 	int prepared = ok && made > 50;
 	check(prepared, "create the directories of the data volume");
 	BOOT_FAILURES("init.data.prepare", !prepared);
+	/* Seed default loopback Anisette URL on first boot when annibale_anisetted is staged,
+	 * unless the user explicitly disabled it via annibale_accountctl anisette off. */
+	if (prepared && lstat(in_image("/bin/annibale_anisetted"), &st) == 0 &&
+	    lstat("/private/var/hakios/anisette_url.txt", &st) != 0 && errno == ENOENT &&
+	    lstat("/private/var/hakios/.anisette_disabled", &st) != 0 && errno == ENOENT) {
+		static const char default_ani[] = "http://127.0.0.1:6969\n";
+		int afd = open("/private/var/hakios/anisette_url.txt", O_WRONLY | O_CREAT | O_EXCL, 0644);
+		if (afd >= 0) {
+			ssize_t aw = write(afd, default_ani, sizeof(default_ani) - 1);
+			close(afd);
+			if (aw == (ssize_t)(sizeof(default_ani) - 1)) {
+				(void)chmod("/private/var/hakios/anisette_url.txt", 0644);
+				(void)chown("/private/var/hakios/anisette_url.txt", 0, 0);
+			} else {
+				(void)unlink("/private/var/hakios/anisette_url.txt");
+			}
+		}
+	}
 	/* Clear cached camera source backings so mounted V57 changes take effect on every boot. */
 	(void)unlink("/private/var/mobile/Library/Preferences/com.apple.cameracapture.volatile.plist");
 	(void)unlink("/private/var/root/Library/Preferences/com.apple.cameracapture.volatile.plist");

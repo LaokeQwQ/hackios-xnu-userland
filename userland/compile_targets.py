@@ -418,6 +418,13 @@ TARGETS = [
         "flags": ["-Os", "-Wall", "-Wextra", "-Werror", "-lobjc"],
     },
     {
+        "name": "libannibale-chrono26.dylib",
+        "type": "dylib",
+        "install_name": "/annibale/lib/libannibale-chrono26.dylib",
+        "sources": ["src/inject/inject_chrono26.c"],
+        "flags": ["-Os", "-fblocks", "-Wall", "-Wextra", "-Werror", "-framework", "CoreFoundation", "-framework", "ImageIO", "-framework", "VideoToolbox", "-lobjc"],
+    },
+    {
         "name": "libBKDM1.dylib",
         "type": "dylib",
         "install_name": "/usr/lib/libBKDM1.dylib",

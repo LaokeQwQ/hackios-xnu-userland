@@ -70,6 +70,9 @@ rw_resolve_mshook(void)
 			h = dlopen("/var/jb/Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate",
 			    RTLD_NOW | RTLD_LOCAL);
 		}
+		if (h == NULL) {
+			h = rw_dlopen_roothide_hooklib();
+		}
 		rw_mshook_fn_t fn = (h != NULL) ? (rw_mshook_fn_t)dlsym(h, "MSHookFunction") : NULL;
 		__atomic_store_n(&g_mshook_fn, fn, __ATOMIC_RELEASE);
 		__atomic_store_n(&g_mshook_tried, 1, __ATOMIC_RELEASE);

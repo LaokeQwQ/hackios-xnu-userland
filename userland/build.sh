@@ -146,6 +146,13 @@ INJECT=${INJECT-"/annibale/lib/libannibale-sb26.dylib SpringBoard PosterBoard Me
 INJECT="$INJECT
 /annibale/lib/libannibale-bb.dylib CommCenter"
 
+[ "${HAKIOS_STORE26-1}" = 0 ] || INJECT="$INJECT
+/annibale/lib/libannibale-store26.dylib Weather WeatherWidget weatherd AppStore appstored amsaccountsd amsengagementd storekitd itunesstored jetpackassetd accountsd appleaccountd akd mobileactivationd Maps Preferences passd itunescloudd amsondevicestoraged adprivacyd promotedcontentd absd installd installcoordinationd cdpd cloudd bird cloudphotod dataaccessd calaccessd com.apple.sbd ProtectedCloudKeySyncing apsd ind familycircled syncdefaultsd gamed icloudmailagent mstreamd
+/annibale/lib/libannibale-fp26.dylib fileproviderd LocalStorageFileProvider runningboardd SharingUIService SharingViewService QuickLookUIExtension Preview VoiceMemos com.apple.MobileInstallationHelperService installd installcoordinationd com.apple.DocumentManager.Service"
+
+[ "${HAKIOS_CHRONO26-1}" = 0 ] || INJECT="$INJECT
+/annibale/lib/libannibale-chrono26.dylib chronod"
+
 mkdir -p obj obj/.deps
 
 $CC $LD -o hello src/tests/hello.c
@@ -392,7 +399,7 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 	fi
 	for l in libannibale.dylib libannibale-sb26.dylib libannibale-sbmetal-experiment.dylib \
 		libannibale-media.dylib libannibale-vt.dylib libannibale-store.dylib \
-		libannibale-store26.dylib libannibale-fp26.dylib \
+		libannibale-store26.dylib libannibale-fp26.dylib libannibale-chrono26.dylib \
 		libannibale-fairplay.dylib libannibale-app.dylib libannibale-tweaks.dylib \
 		libannibalemetal.dylib libannibale-bb.dylib libBKDM1.dylib; do
 		[ -f obj/$l ] && cp obj/$l root/lib/
@@ -449,7 +456,10 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 
 	python3 - <<'PYINPUT'
 from pathlib import Path
-for line in Path('root/etc/inject.conf').read_text().splitlines():
+raw = Path('root/etc/inject.conf').read_text()
+if len(raw.rstrip('\n ').encode('utf-8')) >= 4095:
+    raise SystemExit(f'build.sh: root/etc/inject.conf too large ({len(raw.encode("utf-8"))} bytes, max 4094)')
+for line in raw.splitlines():
     fields = line.split()
     if fields and Path(fields[0]).name == 'libannibale.dylib' and 'backboardd' in fields[1:]:
         raise SystemExit('build.sh: input26-service conflicts with libannibale.dylib in backboardd')
@@ -517,6 +527,18 @@ PY
 	[ -n "$FLASHBOOT" ] && [ -f $IOS/rootfs.slt ] && VOLUME="--root-volume $IOS/rootfs.slt"
 	[ "${THERMALMONITORD:-0}" = "1" ] && IOS_JOBS="${IOS_JOBS:+$IOS_JOBS }com.apple.thermalmonitord"
 	[ -n "$IOS_JOBS" ] && OSLOG=${OSLOG-com.apple.backboardd} ./mkjobs.py $REST_ARG $VOLUME $IOS/rootfs root/LaunchDaemons $IOS_JOBS
+	python3 - <<'PYCC'
+import pathlib, plistlib
+for name in ("com.apple.backboardd.plist", "com.apple.SpringBoard.plist", "com.apple.SharingUIService.plist"):
+    p = pathlib.Path("root/LaunchDaemons") / name
+    if not p.is_file():
+        continue
+    job = plistlib.loads(p.read_bytes())
+    env = job.setdefault("EnvironmentVariables", {})
+    if env.get("CA_DISABLE_FILTER_MERGING") != "1":
+        env["CA_DISABLE_FILTER_MERGING"] = "1"
+        p.write_bytes(plistlib.dumps(job, fmt=plistlib.FMT_BINARY))
+PYCC
 	for _jp in "$IOS/rootfs/System/Library/LaunchDaemons"/com.apple.jetsamproperties.*.plist; do
 		if [ -f "$_jp" ]; then
 			install -m 0644 "$_jp" root/LaunchDaemons/

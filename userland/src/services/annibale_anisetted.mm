@@ -366,13 +366,66 @@ struct FairPlayAutoDecrypt {
 		return std::string(clean);
 	}
 
+	static bool is_valid_jbroot_name(const char *name) {
+		if (name == NULL || strncmp(name, ".jbroot-", 8) != 0) return false;
+		uint64_t val = 0;
+		for (size_t i = 0; i < 16u; i++) {
+			unsigned char c = (unsigned char)name[8u + i];
+			unsigned int nib;
+			if (c >= '0' && c <= '9') nib = (unsigned int)(c - '0');
+			else if (c >= 'a' && c <= 'f') nib = (unsigned int)(c - 'a' + 10);
+			else if (c >= 'A' && c <= 'F') nib = (unsigned int)(c - 'A' + 10);
+			else return false;
+			val = (val << 4) | nib;
+		}
+		if (name[24] != '\0' || val == 0) return false;
+		uint8_t check = 0;
+		for (int shift = 8; shift < 64; shift += 8) check ^= (uint8_t)(val >> shift);
+		return check == (uint8_t)val;
+	}
+
+	std::string resolve_ldid_bin(void) const {
+		if (!ldid_bin.empty() && access(ldid_bin.c_str(), X_OK) == 0) {
+			return ldid_bin;
+		}
+		static const char *const k_fallbacks[] = {
+			"/annibale/bin/ldid",
+			"/var/jb/usr/bin/ldid",
+		};
+		for (size_t i = 0u; i < sizeof(k_fallbacks) / sizeof(k_fallbacks[0]); i++) {
+			if (access(k_fallbacks[i], X_OK) == 0) {
+				return std::string(k_fallbacks[i]);
+			}
+		}
+		int dfd = open(apps_root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+		if (dfd >= 0) {
+			DIR *d = fdopendir(dfd);
+			if (d != NULL) {
+				struct dirent *de;
+				while ((de = readdir(d)) != NULL) {
+					if (!is_valid_jbroot_name(de->d_name)) continue;
+					std::string cand = apps_root + "/" + de->d_name + "/usr/bin/ldid";
+					if (access(cand.c_str(), X_OK) == 0) {
+						closedir(d);
+						return cand;
+					}
+				}
+				closedir(d);
+			} else {
+				close(dfd);
+			}
+		}
+		return ldid_bin;
+	}
+
 	std::string run_scan_sync(const char *trigger) {
+		std::string ldid_eff = resolve_ldid_bin();
 		char *argv_scan[10] = {
 			(char *)fpdec_bin.c_str(),
 			(char *)"--scan-installed",
 			(char *)"--apps-root", (char *)apps_root.c_str(),
 			(char *)"--cred-dir",  (char *)cred_dir.c_str(),
-			(char *)"--resign",    (char *)ldid_bin.c_str(),
+			(char *)"--resign",    (char *)ldid_eff.c_str(),
 			(char *)"--json",
 			NULL,
 		};
@@ -397,11 +450,12 @@ struct FairPlayAutoDecrypt {
 		if (strncmp(bun_real, root_real, rlen) != 0 || bun_real[rlen] != '/') {
 			return "{\"status\":\"error\",\"error\":\"bundle_outside_root\"}";
 		}
+		std::string ldid_eff = resolve_ldid_bin();
 		char *argv_bun[10] = {
 			(char *)fpdec_bin.c_str(),
 			(char *)"--bundle",   bun_real,
 			(char *)"--cred-dir", (char *)cred_dir.c_str(),
-			(char *)"--resign",   (char *)ldid_bin.c_str(),
+			(char *)"--resign",   (char *)ldid_eff.c_str(),
 			(char *)"--json",
 			NULL,
 		};
