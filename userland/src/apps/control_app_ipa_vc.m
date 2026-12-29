@@ -75,7 +75,7 @@ static AnnibaleIpaResult *
 AnnRunIpaPreflight(NSURL *url)
 {
 	AnnibaleIpaResult *res = [[AnnibaleIpaResult alloc] init];
-	res.fileName = url.lastPathComponent ?: @"未命名安装包";
+	res.fileName = url.lastPathComponent ?: NSLocalizedString(@"未命名安装包", nil);
 
 	BOOL scoped = [url startAccessingSecurityScopedResource];
 	const char *path = url.fileSystemRepresentation;
@@ -83,7 +83,7 @@ AnnRunIpaPreflight(NSURL *url)
 	if (fd < 0) {
 		if (scoped) [url stopAccessingSecurityScopedResource];
 		res.status = ANN_IPA_ERR_IO;
-		res.detail = @"无法以只读方式打开所选文件。";
+		res.detail = NSLocalizedString(@"无法以只读方式打开所选文件。", nil);
 		return res;
 	}
 
@@ -92,7 +92,7 @@ AnnRunIpaPreflight(NSURL *url)
 		close(fd);
 		if (scoped) [url stopAccessingSecurityScopedResource];
 		res.status = ANN_IPA_ERR_IO;
-		res.detail = @"所选对象不是普通文件。";
+		res.detail = NSLocalizedString(@"所选对象不是普通文件。", nil);
 		return res;
 	}
 	uint64_t fileSize = (uint64_t)sb.st_size;
@@ -111,7 +111,8 @@ AnnRunIpaPreflight(NSURL *url)
 		close(fd);
 		if (scoped) [url stopAccessingSecurityScopedResource];
 		res.status = st;
-		res.detail = [NSString stringWithUTF8String:scan.detail] ?: @"归档结构检查未通过。";
+		NSString *detail = AnnLIpaDetail(scan.detail);
+		res.detail = detail.length > 0 ? detail : NSLocalizedString(@"归档结构检查未通过。", nil);
 		return res;
 	}
 
@@ -124,7 +125,7 @@ AnnRunIpaPreflight(NSURL *url)
 		close(fd);
 		if (scoped) [url stopAccessingSecurityScopedResource];
 		res.status = ANN_IPA_ERR_NO_APP;
-		res.detail = @"Info.plist 格式损坏或无法解析。";
+		res.detail = NSLocalizedString(@"Info.plist 格式损坏或无法解析。", nil);
 		return res;
 	}
 
@@ -149,7 +150,7 @@ AnnRunIpaPreflight(NSURL *url)
 		close(fd);
 		if (scoped) [url stopAccessingSecurityScopedResource];
 		res.status = ANN_IPA_ERR_MISSING_EXEC;
-		res.detail = @"Info.plist 缺少 CFBundleExecutable 字段。";
+		res.detail = NSLocalizedString(@"Info.plist 缺少 CFBundleExecutable 字段。", nil);
 		return res;
 	}
 
@@ -162,7 +163,7 @@ AnnRunIpaPreflight(NSURL *url)
 	res.archsText = [NSString stringWithUTF8String:macho.archs] ?: @"";
 	res.encrypted = macho.encrypted ? YES : NO;
 	res.cryptid = macho.cryptid;
-	res.detail = [NSString stringWithUTF8String:macho.detail] ?: @"";
+	res.detail = AnnLIpaDetail(macho.detail);
 	return res;
 }
 
@@ -182,7 +183,7 @@ AnnRunIpaPreflight(NSURL *url)
 - (void)viewDidLoad
 {
 	[super viewDidLoad];
-	self.title = @"本地 IPA 预检";
+	self.title = NSLocalizedString(@"本地 IPA 预检", nil);
 	self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
 }
 
@@ -234,15 +235,15 @@ AnnRunIpaPreflight(NSURL *url)
 
 - (NSString *)tableView:(__unused UITableView *)tableView titleForHeaderInSection:(NSInteger)section
 {
-	if (section == 0) return @"选择本地安装包";
-	if (section == 1) return @"预检结论";
-	return @"应用与归档信息";
+	if (section == 0) return NSLocalizedString(@"选择本地安装包", nil);
+	if (section == 1) return NSLocalizedString(@"预检结论", nil);
+	return NSLocalizedString(@"应用与归档信息", nil);
 }
 
 - (NSString *)tableView:(__unused UITableView *)tableView titleForFooterInSection:(NSInteger)section
 {
 	if (section == 0) {
-		return @"全程以只读方式在本地检查 ZIP 路径安全、符号链接边界、Info.plist、ARM64 架构与 FairPlay 加密标志，不解压、不安装、不联网。";
+		return NSLocalizedString(@"全程以只读方式在本地检查 ZIP 路径安全、符号链接边界、Info.plist、ARM64 架构与 FairPlay 加密标志，不解压、不安装、不联网。", nil);
 	}
 	return nil;
 }
@@ -259,7 +260,7 @@ AnnRunIpaPreflight(NSURL *url)
 	if (indexPath.section == 0) {
 		UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
 		UIListContentConfiguration *cfg = [cell defaultContentConfiguration];
-		cfg.text = _busy ? @"正在预检安装包…" : @"选择本地 .ipa 文件…";
+		cfg.text = _busy ? NSLocalizedString(@"正在预检安装包…", nil) : NSLocalizedString(@"选择本地 .ipa 文件…", nil);
 		cfg.textProperties.color = _busy ? UIColor.secondaryLabelColor : UIColor.systemBlueColor;
 		cfg.image = [UIImage systemImageNamed:@"doc.badge.gearshape"];
 		cfg.imageProperties.tintColor = _busy ? UIColor.secondaryLabelColor : UIColor.systemBlueColor;
@@ -276,19 +277,19 @@ AnnRunIpaPreflight(NSURL *url)
 		cfg.secondaryTextProperties.color = UIColor.secondaryLabelColor;
 
 		if (_result.status == ANN_IPA_OK) {
-			cfg.text = @"预检通过（可正常侧载）";
+			cfg.text = NSLocalizedString(@"预检通过（可正常侧载）", nil);
 			cfg.image = [UIImage systemImageNamed:@"checkmark.shield.fill"];
 			cfg.imageProperties.tintColor = UIColor.systemGreenColor;
 		} else if (_result.status == ANN_IPA_ERR_ENCRYPTED) {
-			cfg.text = @"安装包已加密（FairPlay）";
+			cfg.text = NSLocalizedString(@"安装包已加密（FairPlay）", nil);
 			cfg.image = [UIImage systemImageNamed:@"lock.shield.fill"];
 			cfg.imageProperties.tintColor = UIColor.systemOrangeColor;
 		} else if (_result.status == ANN_IPA_ERR_NO_ARM64) {
-			cfg.text = @"架构不兼容（缺少 ARM64）";
+			cfg.text = NSLocalizedString(@"架构不兼容（缺少 ARM64）", nil);
 			cfg.image = [UIImage systemImageNamed:@"cpu"];
 			cfg.imageProperties.tintColor = UIColor.systemOrangeColor;
 		} else {
-			cfg.text = @"预检未通过（存在安全或结构问题）";
+			cfg.text = NSLocalizedString(@"预检未通过（存在安全或结构问题）", nil);
 			cfg.image = [UIImage systemImageNamed:@"exclamationmark.triangle.fill"];
 			cfg.imageProperties.tintColor = UIColor.systemRedColor;
 		}
@@ -304,11 +305,11 @@ AnnRunIpaPreflight(NSURL *url)
 
 	switch (indexPath.row) {
 	case 0:
-		cfg.text = @"文件";
+		cfg.text = NSLocalizedString(@"文件", nil);
 		cfg.secondaryText = [NSString stringWithFormat:@"%@ (%@)", _result.fileName, AnnFormatBytes(_result.fileSize)];
 		break;
 	case 1:
-		cfg.text = @"应用名称";
+		cfg.text = NSLocalizedString(@"应用名称", nil);
 		cfg.secondaryText = _result.displayName.length > 0 ? _result.displayName : @"--";
 		break;
 	case 2:
@@ -317,31 +318,31 @@ AnnRunIpaPreflight(NSURL *url)
 		cfg.secondaryTextProperties.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightRegular];
 		break;
 	case 3:
-		cfg.text = @"版本 / 最低系统";
+		cfg.text = NSLocalizedString(@"版本 / 最低系统", nil);
 		cfg.secondaryText = [NSString stringWithFormat:@"%@ · iOS %@",
 		    _result.versionText.length > 0 ? _result.versionText : @"--",
 		    _result.minOsVersion.length > 0 ? _result.minOsVersion : @"--"];
 		break;
 	case 4:
-		cfg.text = @"架构切片";
+		cfg.text = NSLocalizedString(@"架构切片", nil);
 		cfg.secondaryText = _result.archsText.length > 0 ? _result.archsText : @"--";
 		cfg.secondaryTextProperties.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightRegular];
 		break;
 	case 5:
-		cfg.text = @"加密状态";
+		cfg.text = NSLocalizedString(@"加密状态", nil);
 		if (_result.archsText.length == 0) {
 			cfg.secondaryText = @"--";
 		} else if (_result.encrypted) {
-			cfg.secondaryText = [NSString stringWithFormat:@"已加密 (cryptid=%u)", _result.cryptid];
+			cfg.secondaryText = [NSString stringWithFormat:NSLocalizedString(@"已加密 (cryptid=%u)", nil), _result.cryptid];
 			cfg.secondaryTextProperties.color = UIColor.systemOrangeColor;
 		} else {
-			cfg.secondaryText = @"未加密 (cryptid=0)";
+			cfg.secondaryText = NSLocalizedString(@"未加密 (cryptid=0)", nil);
 			cfg.secondaryTextProperties.color = UIColor.systemGreenColor;
 		}
 		break;
 	default:
-		cfg.text = @"归档条目 / 解压大小";
-		cfg.secondaryText = [NSString stringWithFormat:@"%u 项（符号链接 %u）· %@",
+		cfg.text = NSLocalizedString(@"归档条目 / 解压大小", nil);
+		cfg.secondaryText = [NSString stringWithFormat:NSLocalizedString(@"%u 项（符号链接 %u）· %@", nil),
 		    _result.entryCount, _result.symlinkCount, AnnFormatBytes(_result.uncompressedBytes)];
 		break;
 	}

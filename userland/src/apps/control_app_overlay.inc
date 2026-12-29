@@ -11,7 +11,7 @@ static NSString *const OverlayLabels[] = {
 - (void)viewDidLoad
 {
 	[super viewDidLoad];
-	self.title = @"性能悬浮窗";
+	self.title = NSLocalizedString(@"性能悬浮窗", nil);
 	self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
 }
 
@@ -19,7 +19,7 @@ static NSString *const OverlayLabels[] = {
 {
 	UIAlertController *ac = [UIAlertController alertControllerWithTitle:title message:message
 	    preferredStyle:UIAlertControllerStyleAlert];
-	[ac addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+	[ac addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"好", nil) style:UIAlertActionStyleDefault handler:nil]];
 	[self presentViewController:ac animated:YES completion:nil];
 }
 
@@ -32,7 +32,7 @@ static NSString *const OverlayLabels[] = {
 		[self.tableView reloadData];
 		self.tableView.userInteractionEnabled = YES;
 		if (!ok || !applied) {
-			[self showNotice:@"悬浮窗设置未生效" message:msg ?: @"请检查系统控制服务是否运行。"];
+			[self showNotice:NSLocalizedString(@"悬浮窗设置未生效", nil) message:msg ?: NSLocalizedString(@"请检查系统控制服务是否运行。", nil)];
 		}
 	}];
 }
@@ -56,23 +56,23 @@ static NSString *const OverlayLabels[] = {
 
 - (NSString *)tableView:(__unused UITableView *)tableView titleForHeaderInSection:(NSInteger)section
 {
-	return section == 1 ? @"显示内容" : nil;
+	return section == 1 ? NSLocalizedString(@"显示内容", nil) : nil;
 }
 
 - (NSString *)tableView:(__unused UITableView *)tableView titleForFooterInSection:(NSInteger)section
 {
 	AnnibaleSettingsClient *client = [AnnibaleSettingsClient sharedClient];
 	if (section == 0 && [client valueForID:ANN_SET_FB_OVERLAY] == 3) {
-		return @"用量卡片显示电池健康、循环次数、亮屏请求时长和采样期间的放电量。切回其他样式后恢复原来的显示内容。";
+		return NSLocalizedString(@"用量卡片显示电池健康、循环次数、亮屏请求时长和采样期间的放电量。切回其他样式后恢复原来的显示内容。", nil);
 	}
 	if (section == 0 && ![client supportsSettingID:ANN_SET_FB_OVERLAY_ITEMS]) {
-		return @"当前系统未提供自定义显示内容的选项。";
+		return NSLocalizedString(@"当前系统未提供自定义显示内容的选项。", nil);
 	}
 	if (section != 1) return nil;
 	if ([client valueForID:ANN_SET_FB_OVERLAY_ITEMS] != 0) {
-		return @"至少保留一项。切换样式时保留所选内容。";
+		return NSLocalizedString(@"至少保留一项。切换样式时保留所选内容。", nil);
 	}
-	return @"完整卡片默认显示全部内容。精简条默认显示帧率、温度、功耗和充电信息。";
+	return NSLocalizedString(@"完整卡片默认显示全部内容。精简条默认显示帧率、温度、功耗和充电信息。", nil);
 }
 
 - (uint8_t)displayedItems
@@ -87,7 +87,7 @@ static NSString *const OverlayLabels[] = {
 	UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
 	if (indexPath.section == 1) {
 		UIListContentConfiguration *cfg = [cell defaultContentConfiguration];
-		cfg.text = OverlayLabels[indexPath.row];
+		cfg.text = NSLocalizedString(OverlayLabels[indexPath.row], nil);
 		cell.contentConfiguration = cfg;
 		if (([self displayedItems] & (1u << indexPath.row)) != 0) {
 			cell.accessoryType = UITableViewCellAccessoryCheckmark;
@@ -98,7 +98,7 @@ static NSString *const OverlayLabels[] = {
 	if (indexPath.section == 2) {
 		BOOL customized = [client valueForID:ANN_SET_FB_OVERLAY_ITEMS] != 0;
 		UIListContentConfiguration *cfg = [cell defaultContentConfiguration];
-		cfg.text = @"恢复默认显示内容";
+		cfg.text = NSLocalizedString(@"恢复默认显示内容", nil);
 		cfg.textProperties.color = customized ? UIColor.systemBlueColor : UIColor.secondaryLabelColor;
 		cfg.textProperties.alignment = UIListContentTextAlignmentCenter;
 		cell.contentConfiguration = cfg;
@@ -129,7 +129,7 @@ static NSString *const OverlayLabels[] = {
 	} else if (indexPath.section == 1) {
 		uint8_t next = [self displayedItems] ^ (1u << indexPath.row);
 		if (next == 0) {
-			[self showNotice:@"至少保留一项" message:@"要隐藏悬浮窗，请在顶部选择“关闭”。"];
+			[self showNotice:NSLocalizedString(@"至少保留一项", nil) message:NSLocalizedString(@"要隐藏悬浮窗，请在顶部选择“关闭”。", nil)];
 			return;
 		}
 		[self writeSetting:ANN_SET_FB_OVERLAY_ITEMS value:next];

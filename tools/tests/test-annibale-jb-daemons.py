@@ -62,8 +62,8 @@ static int m_nvram_set(void *op, const char *k, const char *v) {
 	return 0;
 }
 
-static int m_manage_pkg(void *op, bool install) {
-	(void)op; (void)install;
+static int m_manage_pkg(void *op, const char *action) {
+	(void)op; (void)action;
 	return 0;
 }
 

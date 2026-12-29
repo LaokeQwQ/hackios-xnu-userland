@@ -532,7 +532,7 @@ discover_daemons(const struct ann_jb_paths *paths, struct parsed_daemon *out, si
 			continue;
 		}
 		struct parsed_daemon pd;
-		if (!parse_launchdaemon_xml(xml, &pd)) {
+		if (!parse_launchdaemon_xml(xml, &pd) || !strcmp(pd.label, "wiki.qaq.irisind")) {
 			continue;
 		}
 		if (!ann_jbd_program_confined(paths, pd.args[0], NULL, 0)) {

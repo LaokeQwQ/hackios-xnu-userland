@@ -108,6 +108,53 @@ run_textures(const char *path, const char *only)
    return 0;
 }
 
+/* The depth aspect has no raw upload API. Draw the ramp and check every texel before sampling. */
+static bool
+fill_comparison_depth(struct rwa_device *device, struct rwa_texture *texture,
+                      char *why, size_t why_size)
+{
+   const char *path = getenv("RWA_TEST_DEPTH_SEED");
+   struct metallib seed = { 0 };
+   if (!path || !load_metallib(path, &seed)) {
+      snprintf(why, why_size, "Depth32Float requires RWA_TEST_DEPTH_SEED from sampcheck.py");
+      return false;
+   }
+   const struct rwa_render_shape shape = { .depth_format = MTL_DEPTH32_FLOAT, .sample_count = 1 };
+   struct rwa_render *render = rwa_render_create(device, NULL, 0, NULL, seed.bytes, seed.size,
+                                                "seed", &shape, NULL, why, why_size);
+   free(seed.bytes);
+   if (!render)
+      return false;
+   const struct rwa_depth_stencil_state always = {
+      .depth_compare_function = 7, .depth_write_enabled = 1,
+   };
+   struct rwa_depth_stencil *ds = rwa_depth_stencil_create(device, &always, why, why_size);
+   const float initial = 1.0f;
+   const struct rwa_draw draw = {
+      .depth = texture, .clear_depth = &initial, .depth_stencil = ds,
+      .primitive = 4, .vertex_count = 4,
+   };
+   bool ok = ds && !rwa_render_draw(render, &draw, why, why_size);
+   if (ds)
+      rwa_depth_stencil_destroy(ds);
+   rwa_render_destroy(render);
+   if (!ok)
+      return false;
+   const unsigned origin[3] = {0};
+   float depths[TEX * TEX];
+   const unsigned extent[3] = {TEX, TEX, 1};
+   if (rwa_depth_read(texture, 0, 0, origin, extent, depths, NULL, why, why_size))
+      return false;
+   for (unsigned i = 0; i < TEX * TEX; i++) {
+      if (depths[i] != i / 16.0f) {
+         snprintf(why, why_size, "depth texel (%u,%u) is %.9g, expected %.9g",
+                  i % TEX, i / TEX, depths[i], i / 16.0f);
+         return false;
+      }
+   }
+   return true;
+}
+
 /*
  * The other half of the library, driven the way the Metal driver will drive a draw: a
  * fragment shader out of the container, a vertex stage over it, a few plain textures as
@@ -351,12 +398,13 @@ run_draw(const char *path, const char *vfunc, const char *func, const char *colo
                          "per texel\n", tex_format[i]);
          return 2;
       }
-      if (!packed16 && tex_format[i] != MTL_RGBA32_FLOAT &&
+      bool comparison_depth = tex_format[i] == MTL_DEPTH32_FLOAT && tex_type[i] == MTL_TEXTURE_TYPE_2D;
+      if (!packed16 && !comparison_depth && tex_format[i] != MTL_RGBA32_FLOAT &&
           tex_format[i] != MTL_RGBA32_UINT && tex_format[i] != MTL_RGBA32_SINT) {
          fprintf(stderr, "air_metal_test: texture pixel format %u: this program writes "
-                         "known texels in MTLPixelFormatRGBA32Float (%u), RGBA32Uint (%u) "
-                         "or RGBA32Sint (%u)\n", tex_format[i], MTL_RGBA32_FLOAT,
-                 MTL_RGBA32_UINT, MTL_RGBA32_SINT);
+                         "known texels in MTLPixelFormatRGBA32Float (%u), RGBA32Uint (%u), "
+                         "RGBA32Sint (%u) or 2D Depth32Float (%u)\n", tex_format[i], MTL_RGBA32_FLOAT,
+                 MTL_RGBA32_UINT, MTL_RGBA32_SINT, MTL_DEPTH32_FLOAT);
          return 2;
       }
       if (tex_type[i] != MTL_TEXTURE_TYPE_2D && tex_type[i] != MTL_TEXTURE_TYPE_3D) {
@@ -374,15 +422,22 @@ run_draw(const char *path, const char *vfunc, const char *func, const char *colo
          .pixel_format = tex_format[i], .type = tex_type[i],
          .width = TEX, .height = TEX, .depth = depth,
          .array_length = 1, .mip_levels = 1, .sample_count = 1,
-         /* read only: a fragment shader that sampled and stored would want
-          * MTLTextureUsageShaderWrite as well, and none of Apple's does
-          */
-         .usage = MTL_USAGE_SHADER_READ,
+         /* The depth ramp is rendered before the comparison shader samples it. */
+         .usage = MTL_USAGE_SHADER_READ | (comparison_depth ? MTL_USAGE_RENDER_TARGET : 0),
       };
       textures[i] = rwa_texture_create(device, &ts, why, sizeof(why));
       if (!textures[i]) {
          printf("air_metal_test: rwa_texture_create (texture %u): %s\n", i, why);
          return 1;
+      }
+      if (comparison_depth) {
+         if (!fill_comparison_depth(device, textures[i], why, sizeof(why))) {
+            printf("air_metal_test: depth texture %u: %s\n", i, why);
+            return 1;
+         }
+         printf("air_metal_test: texture %u is %ux%u Depth32Float, verified (x + 4*y)/16\n",
+                i, TEX, TEX);
+         continue;
       }
       static union { float f[TEXELS]; int32_t i[TEXELS]; uint16_t h[TEXELS * 2]; } written;
       memset(&written, 0, sizeof(written));
@@ -501,17 +556,19 @@ run_draw(const char *path, const char *vfunc, const char *func, const char *colo
     */
    unsigned read_rt = color_count - 1;
    const unsigned one[3] = { 1, 1, 1 };
-   const unsigned corner[2][3] = { { 0, 0, 0 }, { TEX - 1, TEX - 1, 0 } };
-   for (unsigned k = 0; k < 2; k++) {
+   bool grid = ntex && tex_format[0] == MTL_DEPTH32_FLOAT;
+   for (unsigned k = 0; k < (grid ? TEX * TEX : 2u); k++) {
+      unsigned at = grid ? k : k * (TEX * TEX - 1);
+      const unsigned pixel_origin[3] = { at % TEX, at / TEX, 0 };
       union { uint32_t u[4]; float f[4]; } pixel;
       memset(&pixel, 0, sizeof(pixel));
-      if (rwa_texture_read(color[read_rt], 0, 0, corner[k], one, &pixel, 0, why,
+      if (rwa_texture_read(color[read_rt], 0, 0, pixel_origin, one, &pixel, 0, why,
                            sizeof(why)) != 0) {
          printf("air_metal_test: rwa_texture_read (attachment %u): %s\n", read_rt, why);
          return 1;
       }
       printf("air_metal_test: the pixel at (%u, %u) of attachment %u came back as:\n",
-             corner[k][0], corner[k][1], read_rt);
+             pixel_origin[0], pixel_origin[1], read_rt);
       for (unsigned c = 0; c < 4; c++) {
          if (fmt_is_float[read_rt])
             printf("  %.9g\n", (double)pixel.f[c]);

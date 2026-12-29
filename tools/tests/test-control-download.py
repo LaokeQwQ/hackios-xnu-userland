@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the two package transfers in a temporary directory, without network access."""
+"""Exercise package selection, download and verification without network access."""
 import hashlib
 import json
 import os
@@ -21,6 +21,8 @@ HARNESS = r'''
 enum Scenario { good, badHash, overrun, interrupted, rejected, badRedirect, timeout, badCertificate };
 static enum Scenario scenario;
 static int count[2], mirrorRequests;
+static int layout = -1;
+static int irisinRequests;
 
 @implementation PackageProtocol
 + (BOOL)canInitWithRequest:(NSURLRequest *)request { (void)request; return YES; }
@@ -31,8 +33,12 @@ static int count[2], mirrorRequests;
     assert([request.HTTPMethod isEqual:@"GET"] && !request.HTTPBody);
     assert(![request valueForHTTPHeaderField:@"Authorization"] && ![request valueForHTTPHeaderField:@"Cookie"]);
     NSString *asset = @"https://release-assets.githubusercontent.com/example";
-    if ([url isEqual:AnnPackageSources[1]]) {
-        count[1]++;
+    if ([url isEqual:AnnPackageSources[1]] || [url hasPrefix:@"https://github.com/Lakr233/Irisin/"]) {
+        if (layout < 0) count[1]++;
+        else {
+            assert([url isEqual:AnnIrisinPackage(layout)[@"url"]]);
+            irisinRequests++;
+        }
         if (scenario == timeout || scenario == badCertificate) {
             NSInteger code = scenario == timeout ? NSURLErrorTimedOut : NSURLErrorServerCertificateUntrusted;
             [self.client URLProtocol:self didFailWithError:[NSError errorWithDomain:NSURLErrorDomain code:code userInfo:nil]];
@@ -50,7 +56,8 @@ static int count[2], mirrorRequests;
     else if (index) assert([url isEqual:asset]);
     else count[0]++;
     NSMutableData *chunk = [NSMutableData dataWithLength:8192];
-    memset(chunk.mutableBytes, (index == 1 && scenario == badHash) ? 'X' : ('A' + index), chunk.length);
+    int payload = layout < 0 ? (int)index : 2 + layout;
+    memset(chunk.mutableBytes, (index == 1 && scenario == badHash) ? 'X' : ('A' + payload), chunk.length);
     NSInteger status = scenario == rejected ? 404 : 200;
     NSHTTPURLResponse *res = [[NSHTTPURLResponse alloc] initWithURL:request.URL statusCode:status
         HTTPVersion:@"HTTP/1.1" headerFields:@{}];
@@ -66,10 +73,12 @@ static int count[2], mirrorRequests;
 
 static void run(enum Scenario test, BOOL expected) {
     scenario = test;
-    AnnibalePackageDownload *transfer = [[AnnibalePackageDownload alloc] init];
+    AnnibalePackageDownload *transfer = layout < 0 ? [AnnibalePackageDownload new] :
+        [[AnnibalePackageDownload alloc] initForIrisinRootless:layout];
     __block BOOL done = NO;
     __block NSUInteger last = 0;
-    [transfer startWithProgress:^(__unused NSString *label, NSUInteger pct) {
+    [transfer startWithProgress:^(NSString *label, NSUInteger pct) {
+        if (layout >= 0) assert([label isEqual:@"Irisin"]);
         assert([NSThread isMainThread] && pct >= last && pct <= 100);
         last = pct;
         if (pct && test == interrupted) [transfer cancel];
@@ -92,6 +101,20 @@ static void run(enum Scenario test, BOOL expected) {
 int main(void) {
     @autoreleasepool {
         assert(AnnPackageManifest().count == 2);
+        for (layout = 0; layout <= 1; layout++) {
+            NSString *suffix = layout ? @"_iphoneos-arm64.deb" : @"_iphoneos-arm64e.deb";
+            assert([AnnIrisinPackage(layout)[@"name"] hasSuffix:suffix]);
+            run(badRedirect, NO);
+            run(badHash, NO);
+            run(timeout, NO);
+            run(interrupted, NO);
+            run(good, YES);
+            int before = irisinRequests;
+            run(good, YES);
+            assert(before == irisinRequests && mirrorRequests == 0);
+        }
+        layout = -1;
+        assert(irisinRequests == 10 && AnnClearDownloads());
         run(badRedirect, NO);
         assert(count[0] == 1 && count[1] == 1);
         count[1] = 0;
@@ -140,6 +163,10 @@ def main():
         item.update(size=len(data), sha256=hashlib.sha256(data).hexdigest())
     with tempfile.TemporaryDirectory() as directory:
         temp = Path(directory)
+        irisin = json.loads((SRC / "bootstrap/irisin.json").read_text())
+        for key, byte in (("RootHide", b"C"), ("Rootless", b"D")):
+            irisin[key].update(size=16384, sha256=hashlib.sha256(byte * 16384).hexdigest())
+        (temp / "irisin.json").write_text(json.dumps(irisin))
         (temp / "packages.json").write_text(json.dumps(items[::-1]))
         code = (SRC / "apps/control_app_download.inc").read_text()
         code = code.replace('/private/var/tmp/annibale-jb-stage', str(temp / "stage"))

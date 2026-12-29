@@ -145,6 +145,7 @@ directory_state(const struct ann_jb_paths *paths)
 		if (!available) return ANN_JB_DIR_NONE;
 	} else if (errno != ENOENT) return ANN_JB_DIR_NONE;
 	if (!entry_absent(AT_FDCWD, paths->jb_flag) || !entry_absent(AT_FDCWD, paths->tweaks_flag)) return ANN_JB_DIR_NONE;
+	if (scan_roothide_parent(paths, NULL, NULL) != ENOENT) return ANN_JB_DIR_NONE;
 	return classify_directory(paths->jb_link, &st);
 }
 

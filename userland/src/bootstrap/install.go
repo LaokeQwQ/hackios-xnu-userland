@@ -20,26 +20,31 @@ import (
 const (
 	stageDir     = "procursus.new"
 	storeDir     = "procursus"
-	ipaName      = "Sileo.ipa"
+	ipaName      = "Manager.ipa"
 	ownerName    = ".sileo-owner"
 	appID        = "org.coolstar.SileoStore"
 	appInstaller = "/annibale/bin/trollstorehelper"
 	marker       = ".annibale-bootstrap"
 )
 
-// Only the two fixed actions below are exposed to the settings daemon.
+// The settings daemon maps fixed actions to a layout.
 // The installation directory, inputs and program names never come from IPC.
 type installation struct {
-	base, prefix, inbox string
-	inboxUID            uint32
-	run                 func(string, ...string) ([]byte, error)
+	base, prefix, inbox, roothideParent string
+	inboxUID                            uint32
+	layout                              string
+	run                                 func(string, ...string) ([]byte, error)
 }
 
 func invoke(name string, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	timeout := 90 * time.Second
+	if filepath.Base(name) == "irisin-cli" {
+		timeout = 15 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=/var/root", "TMPDIR=/private/var/tmp"}
+	cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=/var/root", "TMPDIR=/private/var/tmp", "DISABLE_TWEAKS=1"}
 	return cmd.Output()
 }
 
@@ -76,15 +81,23 @@ func (in installation) removeStagingLink() error {
 	return os.Remove(in.prefix)
 }
 
-func (in installation) sileoPath() (string, error) {
+func (in installation) application() (id, executable, record string) {
+	if in.layout != "" {
+		return "wiki.qaq.irisin", "irisin", ".irisin-owner"
+	}
+	return appID, "Sileo", ownerName
+}
+
+func (in installation) appPath() (string, error) {
+	bundleID, executable, _ := in.application()
 	list, err := in.run(appInstaller, "list")
 	if err != nil {
 		return "", err
 	}
 	for _, line := range strings.Split(string(list), "\n") {
 		id, p, ok := strings.Cut(line, "\t")
-		if ok && strings.EqualFold(id, appID) {
-			if !filepath.IsAbs(p) || filepath.Clean(p) != p || filepath.Base(p) != "Sileo.app" {
+		if ok && strings.EqualFold(id, bundleID) {
+			if !filepath.IsAbs(p) || filepath.Clean(p) != p || filepath.Base(p) != executable+".app" {
 				return "", errors.New("unrecognized app path")
 			}
 			return p, nil
@@ -95,8 +108,8 @@ func (in installation) sileoPath() (string, error) {
 
 // Match the installed executable as well as its container. An independent app
 // installation or replacement must survive removal of the managed packages.
-func appIdentity(app string) (string, error) {
-	f, err := os.OpenFile(filepath.Join(app, "Sileo"), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+func appIdentity(app, executable string) (string, error) {
+	f, err := os.OpenFile(filepath.Join(app, executable), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return "", err
 	}
@@ -114,11 +127,15 @@ func appIdentity(app string) (string, error) {
 }
 
 func (in installation) register(stage *os.Root) error {
-	p, err := in.sileoPath()
+	_, executable, record := in.application()
+	p, err := in.appPath()
 	if err != nil {
 		return err
 	}
 	if p != "" {
+		if in.layout != "" {
+			return fs.ErrExist
+		}
 		return nil
 	}
 	ipa, err := stage.OpenFile(ipaName, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0600)
@@ -126,7 +143,7 @@ func (in installation) register(stage *os.Root) error {
 		return err
 	}
 	defer stage.Remove(ipaName)
-	writeErr := writeIPA(stage, ipa)
+	writeErr := writeIPA(stage, ipa, "Applications/"+executable+".app")
 	if err = errors.Join(writeErr, ipa.Close()); err != nil {
 		return err
 	}
@@ -136,19 +153,25 @@ func (in installation) register(stage *os.Root) error {
 			return err
 		}
 	}
-	p, err = in.sileoPath()
+	p, err = in.appPath()
 	if err != nil || p == "" {
 		return errors.New("registration was not confirmed")
 	}
-	identity, err := appIdentity(p)
+	identity, err := appIdentity(p, executable)
 	if err != nil {
 		return err
 	}
-	return writeNew(stage, ownerName, identity)
+	return writeNew(stage, record, identity)
 }
 
 func (in installation) unregister(parent *os.Root, dir string) error {
-	n := dir + "/" + ownerName
+	layout, err := installedLayout(parent, dir)
+	if err != nil {
+		return err
+	}
+	in.layout = layout
+	bundleID, executable, record := in.application()
+	n := dir + "/" + record
 	st, err := parent.Lstat(n)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
@@ -163,24 +186,24 @@ func (in installation) unregister(parent *os.Root, dir string) error {
 	if err != nil {
 		return err
 	}
-	p, err := in.sileoPath()
+	p, err := in.appPath()
 	if err != nil {
 		return err
 	}
 	if p == "" {
 		return nil
 	}
-	identity, err := appIdentity(p)
+	identity, err := appIdentity(p, executable)
 	if err != nil {
 		return err
 	}
 	if string(owner) != identity {
 		return nil
 	}
-	if _, err = in.run(appInstaller, "remove", appID); err != nil {
+	if _, err = in.run(appInstaller, "remove", bundleID); err != nil {
 		return err
 	}
-	if p, err = in.sileoPath(); err != nil || p != "" {
+	if p, err = in.appPath(); err != nil || p != "" {
 		return errors.New("removal was not confirmed")
 	}
 	return nil
@@ -204,8 +227,7 @@ func managedDirectory(parent *os.Root, dir string) (bool, error) {
 		int(m.Sys().(*syscall.Stat_t).Uid) != os.Geteuid() || m.Sys().(*syscall.Stat_t).Nlink != 1 {
 		return false, fs.ErrExist
 	}
-	version, err := parent.ReadFile(name)
-	if err != nil || string(version) != "1\n" {
+	if _, err := installedLayout(parent, dir); err != nil {
 		return false, fs.ErrExist
 	}
 	return true, nil
@@ -234,23 +256,67 @@ func (in installation) cleanStage(parent *os.Root) error {
 	return parent.RemoveAll(stageDir)
 }
 
+// Locate the active managed installation, supporting both /private/var/annibale-jb/procursus
+// (Sileo, Rootless, and legacy v0.3.10 RootHide) and native RootHide (.jbroot-<16HEX>).
+func (in installation) activeStore(parent *os.Root) (storeParent *os.Root, dir, fullPath, layout string, ownedParent bool, err error) {
+	_, storeErr := parent.Lstat(storeDir)
+	storeExists := storeErr == nil
+	if storeErr != nil && !errors.Is(storeErr, fs.ErrNotExist) {
+		return nil, "", "", "", false, storeErr
+	}
+	rhName, rhErr := findRootHideRoot(in.roothideParent)
+	if rhErr != nil {
+		return nil, "", "", "", false, rhErr
+	}
+	if storeExists && rhName != "" {
+		return nil, "", "", "", false, fs.ErrExist
+	}
+	if storeExists {
+		ok, e := managedDirectory(parent, storeDir)
+		if e != nil || !ok {
+			return nil, "", "", "", false, fs.ErrExist
+		}
+		l, e := installedLayout(parent, storeDir)
+		if e != nil {
+			return nil, "", "", "", false, e
+		}
+		return parent, storeDir, filepath.Join(in.base, storeDir), l, false, nil
+	}
+	if rhName != "" {
+		rhParent, e := os.OpenRoot(in.roothideParent)
+		if e != nil {
+			return nil, "", "", "", false, e
+		}
+		return rhParent, rhName, filepath.Join(in.roothideParent, rhName), "RootHide", true, nil
+	}
+	return nil, "", "", "", false, fs.ErrNotExist
+}
+
 // The live directory is never unpacked into. The next attempt discards only
 // the named staging tree, even if dpkg/status was written before a power loss.
 func (in installation) install(parent *os.Root, version string) (err error) {
 	if _, err = parent.Lstat(storeDir); !errors.Is(err, fs.ErrNotExist) {
 		return fs.ErrExist
 	}
+	if rhName, rhErr := findRootHideRoot(in.roothideParent); rhErr != nil || rhName != "" {
+		return fs.ErrExist
+	}
 	if err = in.cleanStage(parent); err != nil {
 		return err
 	}
-	bootstrap, deb, err := verifiedInputs(in.inbox, in.inboxUID)
+	var bootstrap, deb []byte
+	if in.layout != "" {
+		deb, err = in.verifiedIrisin()
+	} else {
+		bootstrap, deb, err = verifiedInputs(in.inbox, in.inboxUID)
+	}
 	if err != nil {
 		return fmt.Errorf("download: %w", err)
 	}
 	if err = parent.Mkdir(stageDir, 0700); err != nil {
 		return err
 	}
-	if err = writeNew(parent, stageDir+"/"+marker, "1\n"); err != nil {
+	if err = writeNew(parent, stageDir+"/"+marker, layoutVersion[in.layout]); err != nil {
 		// Only an empty directory created above may be removed without a marker.
 		return errors.Join(err, parent.Remove(stageDir))
 	}
@@ -264,18 +330,43 @@ func (in installation) install(parent *os.Root, version string) (err error) {
 		return err
 	}
 	defer stage.Close()
-	control, files, err := unpack(stage, bootstrap, deb)
-	if err != nil {
-		return err
-	}
-	if err = installMetadata(stage, version, control, files); err != nil {
-		return err
-	}
-	if err = in.prepareAccounts(stage); err != nil {
-		return fmt.Errorf("account database: %w", err)
+	if in.layout != "" {
+		if err = in.expandIrisin(stage, deb, version); err != nil {
+			return err
+		}
+	} else {
+		control, files, err := unpack(stage, bootstrap, deb)
+		if err != nil {
+			return err
+		}
+		if err = installMetadata(stage, version, control, files); err != nil {
+			return err
+		}
+		if err = in.prepareAccounts(stage); err != nil {
+			return fmt.Errorf("account database: %w", err)
+		}
 	}
 	if err = in.register(stage); err != nil {
 		return fmt.Errorf("registration: %w", err)
+	}
+	if in.layout == "RootHide" {
+		if err = repairRootHide(stage, in.staging(), nil); err != nil {
+			return err
+		}
+		if err = parent.Chmod(stageDir, 0755); err != nil {
+			return err
+		}
+		if in.roothideParent == "" {
+			return errors.New("missing roothide parent")
+		}
+		if err = os.MkdirAll(in.roothideParent, 0755); err != nil {
+			return err
+		}
+		jbName, err := generateJBRootName()
+		if err != nil {
+			return err
+		}
+		return os.Rename(in.staging(), filepath.Join(in.roothideParent, jbName))
 	}
 	if err = parent.Chmod(stageDir, 0755); err != nil {
 		return err
@@ -316,13 +407,23 @@ func (in installation) execute(action string) error {
 		return err
 	}
 	if action == "remove" {
-		if _, err = managedDirectory(parent, storeDir); err != nil {
-			return err
-		}
 		if err = in.cleanStage(parent); err != nil {
 			return err
 		}
-		return in.unregister(parent, storeDir)
+		storeParent, dir, fullPath, _, ownedParent, err := in.activeStore(parent)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if ownedParent {
+			defer storeParent.Close()
+		}
+		if err = in.unregister(storeParent, dir); err != nil {
+			return err
+		}
+		return unregisterRootApps(fullPath, in.run)
 	}
 	f, err := os.Open("/System/Library/CoreServices/SystemVersion.plist")
 	if err != nil {
@@ -337,12 +438,12 @@ func (in installation) execute(action string) error {
 }
 
 func main() {
-	if len(os.Args) != 2 || (os.Args[1] != "install" && os.Args[1] != "remove") || os.Geteuid() != 0 {
+	if len(os.Args) != 2 || os.Geteuid() != 0 {
 		os.Exit(2)
 	}
 	in := installation{base: "/private/var/annibale-jb", prefix: "/private/var/jb",
-		inbox: "/private/var/tmp/annibale-jb-stage", inboxUID: 501, run: invoke}
-	if err := in.execute(os.Args[1]); err != nil {
+		inbox: "/private/var/tmp/annibale-jb-stage", roothideParent: roothideParentDefault, inboxUID: 501, run: invoke}
+	if err := in.dispatch(os.Args[1]); err != nil {
 		// Return a bounded failure class. No archive names, user paths or subprocess output cross IPC.
 		switch {
 		case errors.Is(err, syscall.ENOSPC):

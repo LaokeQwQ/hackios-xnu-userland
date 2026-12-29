@@ -19,6 +19,7 @@ struct rwa_vertex_cso_entry {
    struct rwa_slot vert_slots[RWA_MAX_TEXTURES];
    bool vert_compare_sampler[RWA_MAX_TEXTURES];
    unsigned fetched_count;
+   bool fullscreen_triangle;
    unsigned refcnt;
    struct rwa_vertex_cso_entry *next;
 };
@@ -62,7 +63,7 @@ rwa_vertex_cso_insert(struct rwa_device *device, const void *bitcode, size_t siz
                       const struct air_shader_info *vinfo,
                       const struct rwa_slot vert_slots[RWA_MAX_TEXTURES],
                       const bool vert_compare_sampler[RWA_MAX_TEXTURES],
-                      unsigned fetched_count)
+                      unsigned fetched_count, bool fullscreen_triangle)
 {
    if (!device || !bitcode || size < 4 || !vs_cso || !vs_window_cso)
       return NULL;
@@ -123,6 +124,7 @@ rwa_vertex_cso_insert(struct rwa_device *device, const void *bitcode, size_t siz
    if (vert_compare_sampler)
       memcpy(e->vert_compare_sampler, vert_compare_sampler, sizeof(e->vert_compare_sampler));
    e->fetched_count = fetched_count;
+   e->fullscreen_triangle = fullscreen_triangle;
    e->refcnt = 1;
 
    RWA_VCSO_LOCKED;

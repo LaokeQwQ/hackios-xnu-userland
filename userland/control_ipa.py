@@ -107,7 +107,16 @@ def assemble_app_and_ipa(
     shutil.copy2(binary, exe_dst)
     exe_dst.chmod(0o755)
     shutil.copy2(info_plist, app_dir / "Info.plist")
-    for name in ("packages.json", "NOTICE.txt"):
+    l10n_dir = info_plist.parent / "control_l10n"
+    if l10n_dir.is_dir():
+        for lproj in sorted(l10n_dir.glob("*.lproj")):
+            if lproj.is_dir():
+                dst_lproj = app_dir / lproj.name
+                dst_lproj.mkdir(parents=True, exist_ok=True)
+                for item in sorted(lproj.iterdir()):
+                    if item.is_file():
+                        shutil.copy2(item, dst_lproj / item.name)
+    for name in ("packages.json", "irisin.json", "NOTICE.txt"):
         shutil.copy2(info_plist.parent.parent / "bootstrap" / name, app_dir / name)
     (app_dir / "PkgInfo").write_bytes(b"APPL????")
     write_app_icons(app_dir)

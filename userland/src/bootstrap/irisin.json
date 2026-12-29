@@ -1,0 +1,13 @@
+{
+  "version": "5.2.2",
+  "RootHide": {
+    "architecture": "iphoneos-arm64e",
+    "size": 5048612,
+    "sha256": "1e4603af785ac960e5e7e0982e13c48b8ce7adfd34097a6d491d1aa3476e5633"
+  },
+  "Rootless": {
+    "architecture": "iphoneos-arm64",
+    "size": 5046132,
+    "sha256": "d018308216dba42ee084eea5a18617efee920c101fa2736b1c53690eb726111c"
+  }
+}

@@ -239,6 +239,7 @@ case_linear_import_sysmem(void)
    screen->info = fd_dev_info_raw(&id);
    fd6_resource_screen_init<A8XX>(&screen->base);
 
+   enum backing { BUFFER, IOSURFACE, PADDED_SURFACE, PADDED_ALIAS, UBWC };
    struct {
       const char *label;
       enum pipe_format fmt;
@@ -248,6 +249,7 @@ case_linear_import_sysmem(void)
       uint32_t bo_size;
       bool expect_ok;
       bool expect_sysmem;
+      backing storage = BUFFER;
    } cases[] = {
       /* 45x42 RGBA8888 inside a 1 MiB BO: layout.size (44*256=11264) < bo_size,
        * yet height 42 has no 4-row vertical padding in the caller's buffer.
@@ -262,6 +264,20 @@ case_linear_import_sysmem(void)
        */
       {"odd-height-end-of-bo", PIPE_FORMAT_R16G16B16A16_FLOAT, 45, 42, 384,
        16384, true, true},
+#ifdef PIPE_RESOURCE_FLAG_FD_PADDED_IOSURFACE
+      {"linear-bo-as-ubwc", PIPE_FORMAT_B8G8R8A8_UNORM, 1206, 2622, 4864,
+       12763136, false, false, UBWC},
+      {"ubwc-with-metadata", PIPE_FORMAT_B8G8R8A8_UNORM, 1206, 2622, 4864,
+       12849152, true, false, UBWC},
+      {"owned-page-tail", PIPE_FORMAT_B8G8R8A8_UNORM, 1206, 2622, 4864,
+       12763136, true, false, PADDED_SURFACE},
+      {"same-bo-no-tail-grant", PIPE_FORMAT_B8G8R8A8_UNORM, 1206, 2622, 4864,
+       12763136, true, true, IOSURFACE},
+      {"buffer-alias", PIPE_FORMAT_B8G8R8A8_UNORM, 1206, 2622, 4864,
+       12763136, true, true, PADDED_ALIAS},
+      {"short-page-tail", PIPE_FORMAT_B8G8R8A8_UNORM, 1206, 2622, 4864,
+       12754944, true, true, PADDED_SURFACE},
+#endif
    };
 
    for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
@@ -282,10 +298,15 @@ case_linear_import_sysmem(void)
       rsc->bo = &bo;
 
       struct winsys_handle wh = {};
-      wh.type = WINSYS_HANDLE_TYPE_KMS;
+      backing storage = cases[i].storage;
+      wh.type = storage == BUFFER || storage == PADDED_ALIAS ? WINSYS_HANDLE_TYPE_KMS : WINSYS_HANDLE_TYPE_FD;
+#ifdef PIPE_RESOURCE_FLAG_FD_PADDED_IOSURFACE
+      if (storage == PADDED_SURFACE || storage == PADDED_ALIAS)
+         rsc->b.b.flags |= PIPE_RESOURCE_FLAG_FD_PADDED_IOSURFACE;
+#endif
       wh.stride = cases[i].stride;
       wh.offset = 0;
-      wh.modifier = DRM_FORMAT_MOD_LINEAR;
+      wh.modifier = storage == UBWC ? DRM_FORMAT_MOD_QCOM_COMPRESSED : DRM_FORMAT_MOD_LINEAR;
 
       bool ok = screen->layout_resource_for_handle(rsc, &wh);
       printf("%s: ok=%d sysmem_only=%d layout.size=%llu bo_size=%u\n",

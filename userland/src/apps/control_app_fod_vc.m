@@ -171,13 +171,13 @@
 	if (_config.style == ANN_FOD_STYLE_HIDDEN) {
 		_fodRoot.hidden = YES;
 		[_waveLayer removeAllAnimations];
-		_hintLabel.text = @"已隐藏界面图标 · 指纹识别保持启用";
+		_hintLabel.text = NSLocalizedString(@"已隐藏界面图标 · 指纹识别保持启用", nil);
 		[CATransaction commit];
 		return;
 	}
 
 	_fodRoot.hidden = NO;
-	_hintLabel.text = _pressed ? @"正在按压识别" : @"按住预览按压效果";
+	_hintLabel.text = _pressed ? NSLocalizedString(@"正在按压识别", nil) : NSLocalizedString(@"按住预览按压效果", nil);
 
 	CGColorRef shadowCol = CGColorCreateSRGB(pal.shadow.r, pal.shadow.g, pal.shadow.b, 1.0);
 	if (_config.style == ANN_FOD_STYLE_CLASSIC) {
@@ -314,7 +314,7 @@
 - (void)viewDidLoad
 {
 	[super viewDidLoad];
-	self.title = @"Touch ID 指示器";
+	self.title = NSLocalizedString(@"Touch ID 指示器", nil);
 	self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
 	_cfg = [AnnibaleSettingsClient sharedClient].currentFOD;
 	[self buildHeaderPreview];
@@ -354,9 +354,9 @@
 		(void)applied;
 		(void)reboot;
 		if (!ok && msg.length > 0) {
-			UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"无法保存样式"
+			UIAlertController *ac = [UIAlertController alertControllerWithTitle:NSLocalizedString(@"无法保存样式", nil)
 			    message:msg preferredStyle:UIAlertControllerStyleAlert];
-			[ac addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+			[ac addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"好", nil) style:UIAlertActionStyleDefault handler:nil]];
 			[self presentViewController:ac animated:YES completion:nil];
 		}
 	}];
@@ -421,9 +421,9 @@
 - (NSString *)tableView:(__unused UITableView *)tableView titleForHeaderInSection:(NSInteger)section
 {
 	switch (section) {
-	case 0: return @"视觉样式";
-	case 1: return @"尺寸与不透明度";
-	case 2: return @"强调色";
+	case 0: return NSLocalizedString(@"视觉样式", nil);
+	case 1: return NSLocalizedString(@"尺寸与不透明度", nil);
+	case 2: return NSLocalizedString(@"强调色", nil);
 	default: return nil;
 	}
 }
@@ -431,7 +431,7 @@
 - (NSString *)tableView:(__unused UITableView *)tableView titleForFooterInSection:(NSInteger)section
 {
 	if (section == 0) {
-		return @"切换后立即同步至锁屏和生物识别弹窗，并在重启后保留。";
+		return NSLocalizedString(@"切换后立即同步至锁屏和生物识别弹窗，并在重启后保留。", nil);
 	}
 	return nil;
 }
@@ -506,8 +506,8 @@
 		}
 		uint32_t st = (uint32_t)indexPath.row;
 		UIListContentConfiguration *cfg = [cell defaultContentConfiguration];
-		cfg.text = [NSString stringWithUTF8String:ann_fod_style_title(st)];
-		cfg.secondaryText = [NSString stringWithUTF8String:ann_fod_style_subtitle(st)];
+		cfg.text = AnnLS(ann_fod_style_title(st));
+		cfg.secondaryText = AnnLS(ann_fod_style_subtitle(st));
 		cfg.secondaryTextProperties.color = UIColor.secondaryLabelColor;
 		static NSString *const symbols[ANN_FOD_STYLE_COUNT] = {
 			@"touchid", @"circle.circle", @"smallcircle.filled.circle", @"eye.slash", @"drop"
@@ -520,7 +520,7 @@
 	}
 	if (indexPath.section == 1) {
 		if (indexPath.row == 0) {
-			return [self makeSliderCellTitle:@"图标大小"
+			return [self makeSliderCellTitle:NSLocalizedString(@"图标大小", nil)
 			                       valueText:[NSString stringWithFormat:@"%u%%", _cfg.scale_pct]
 			                             min:(float)ANN_FOD_SCALE_MIN
 			                             max:(float)ANN_FOD_SCALE_MAX
@@ -529,7 +529,7 @@
 			                      outSlider:&_scaleSlider
 			                       outLabel:&_scaleValueLabel];
 		}
-		return [self makeSliderCellTitle:@"图标不透明度"
+		return [self makeSliderCellTitle:NSLocalizedString(@"图标不透明度", nil)
 		                       valueText:[NSString stringWithFormat:@"%u%%", _cfg.opacity_pct]
 		                             min:(float)ANN_FOD_OPACITY_MIN
 		                             max:(float)ANN_FOD_OPACITY_MAX
@@ -548,7 +548,7 @@
 			b.tag = (NSInteger)i;
 			b.backgroundColor = [UIColor colorWithRed:pal.accent.r green:pal.accent.g blue:pal.accent.b alpha:1.0];
 			b.layer.cornerRadius = 18.0;
-			b.accessibilityLabel = [NSString stringWithUTF8String:ann_fod_color_title(i)];
+			b.accessibilityLabel = AnnLS(ann_fod_color_title(i));
 			[b.widthAnchor constraintEqualToConstant:36.0].active = YES;
 			[b.heightAnchor constraintEqualToConstant:36.0].active = YES;
 			[b addTarget:self action:@selector(swatchTapped:) forControlEvents:UIControlEventTouchUpInside];
@@ -572,7 +572,7 @@
 
 	UITableViewCell *reset = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
 	UIListContentConfiguration *rcfg = [reset defaultContentConfiguration];
-	rcfg.text = @"恢复 Touch ID 默认样式";
+	rcfg.text = NSLocalizedString(@"恢复 Touch ID 默认样式", nil);
 	rcfg.textProperties.color = UIColor.systemRedColor;
 	rcfg.textProperties.alignment = UIListContentTextAlignmentCenter;
 	reset.contentConfiguration = rcfg;
@@ -598,9 +598,9 @@
 				[self->_preview applyConfigAnimated:YES];
 				[self.tableView reloadData];
 			} else if (msg.length > 0) {
-				UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"重置失败"
+				UIAlertController *ac = [UIAlertController alertControllerWithTitle:NSLocalizedString(@"重置失败", nil)
 				    message:msg preferredStyle:UIAlertControllerStyleAlert];
-				[ac addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+				[ac addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"好", nil) style:UIAlertActionStyleDefault handler:nil]];
 				[self presentViewController:ac animated:YES completion:nil];
 			}
 		}];

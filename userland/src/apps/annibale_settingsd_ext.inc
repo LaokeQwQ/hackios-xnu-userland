@@ -8,10 +8,10 @@
 
 #ifndef ANN_SETTINGSD_NO_DARWIN_IO
 static int
-darwin_manage_packages(void *opaque, bool install)
+darwin_manage_packages(void *opaque, const char *action)
 {
 	(void)opaque;
-	char *argv[] = { "/annibale/bin/annibale-bootstrap", install ? "install" : "remove", NULL };
+	char *argv[] = { "/annibale/bin/annibale-bootstrap", (char *)action, NULL };
 	char *envp[] = { "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=/var/root", "TMPDIR=/private/var/tmp", NULL };
 	posix_spawnattr_t attr;
 	if (posix_spawnattr_init(&attr) != 0) return -1;
@@ -62,6 +62,17 @@ darwin_read_serial(void *opaque, char *buf, size_t cap)
 	return rc;
 }
 #endif
+
+static int
+disable_packages(struct ann_daemon_ctx *ctx)
+{
+	struct ann_jb_state state;
+	ann_jb_query_state(&ctx->jb_paths, ctx->boot_safemode, false, &state);
+	int rc = ann_jb_set_enabled(&ctx->jb_paths, false, false);
+	if (rc || state.layout < ANN_JB_ROOTLESS) return rc;
+	if (!ctx->ops.manage_packages || ctx->ops.manage_packages(ctx->ops.opaque, "stop-irisin")) return EBUSY;
+	return 0;
+}
 
 static int
 set_next_safemode(struct ann_daemon_ctx *ctx, const char *value)
@@ -200,6 +211,8 @@ ann_settingsd_handle_ext_request(struct ann_daemon_ctx *ctx, int argc, char **ar
 		    "jb_conflict=%d\n"
 		    "jb_directory=%d\n"
 		    "jb_installer=%d\n"
+		    "jb_layout=%d\n"
+		    "irisin_installer=1\n"
 		    "injector_installed=%d\n"
 		    "tweaks_enabled=%d\n"
 		    "tweaks_effective=%d\n"
@@ -218,6 +231,7 @@ ann_settingsd_handle_ext_request(struct ann_daemon_ctx *ctx, int argc, char **ar
 		    jb.jb_conflict ? 1 : 0,
 		    (int)jb.directory,
 		    ctx->ops.manage_packages != NULL && access("/annibale/bin/annibale-bootstrap", X_OK) == 0,
+		    (int)jb.layout,
 		    jb.injector_installed ? 1 : 0,
 		    jb.tweaks_enabled ? 1 : 0,
 		    jb.tweaks_effective ? 1 : 0,
@@ -326,8 +340,19 @@ ann_settingsd_handle_ext_request(struct ann_daemon_ctx *ctx, int argc, char **ar
 		return true;
 	}
 
+	const char *install = NULL;
+	if (argc == 1) {
+		if (!strcmp(argv[0], "INSTALL_JB")) install = "install";
+		if (!strcmp(argv[0], "INSTALL_IRISIN_ROOTLESS")) install = "irisin-rootless";
+		if (!strcmp(argv[0], "INSTALL_IRISIN_ROOTHIDE")) install = "irisin-roothide";
+		if (!strcmp(argv[0], "INSTALL_OWNGOAL")) {
+			int rc = ctx->ops.manage_packages ? ctx->ops.manage_packages(ctx->ops.opaque, "owngoal") : -1;
+			snprintf(resp, resp_cap, "%s", rc == 0 ? "OK installed=1\n" : "ERR 5 owngoal_failed\n");
+			return true;
+		}
+	}
 	bool empty_directory = false;
-	if (argc == 1 && (!strcmp(argv[0], "INSTALL_JB") || !strcmp(argv[0], "WIPE_JB"))) {
+	if (install || (argc == 1 && !strcmp(argv[0], "WIPE_JB"))) {
 		struct ann_jb_state jb;
 		ann_jb_query_state(&ctx->jb_paths, ctx->boot_safemode, false, &jb);
 		empty_directory = jb.directory == ANN_JB_DIR_EMPTY;
@@ -337,7 +362,7 @@ ann_settingsd_handle_ext_request(struct ann_daemon_ctx *ctx, int argc, char **ar
 		}
 	}
 
-	if (strcmp(argv[0], "INSTALL_JB") == 0 && argc == 1) {
+	if (install) {
 		if (ctx->boot_safemode || ann_sm_read_active(ctx->sm_active_path, NULL)) {
 			snprintf(resp, resp_cap, "ERR %d safemode_active\n", EPERM);
 			return true;
@@ -347,7 +372,7 @@ ann_settingsd_handle_ext_request(struct ann_daemon_ctx *ctx, int argc, char **ar
 			snprintf(resp, resp_cap, "ERR %d jb_conflict\n", EEXIST);
 			return true;
 		}
-		int result = ctx->ops.manage_packages ? ctx->ops.manage_packages(ctx->ops.opaque, true) : -1;
+		int result = ctx->ops.manage_packages ? ctx->ops.manage_packages(ctx->ops.opaque, install) : -1;
 		if (result != 0) {
 			snprintf(resp, resp_cap, "ERR %d package_install_failed stage=%d\n", EIO, result);
 			return true;
@@ -367,7 +392,7 @@ ann_settingsd_handle_ext_request(struct ann_daemon_ctx *ctx, int argc, char **ar
 			snprintf(resp, resp_cap, "ERR %d invalid_value\n", EINVAL);
 			return true;
 		}
-		int rc = ann_jb_set_enabled(&ctx->jb_paths, v != 0, ctx->boot_safemode);
+		int rc = v ? ann_jb_set_enabled(&ctx->jb_paths, true, ctx->boot_safemode) : disable_packages(ctx);
 		if (rc != 0) {
 			const char *reason = "jb_toggle_failed";
 			if (v && rc == ENOENT) reason = "jb_missing";
@@ -426,8 +451,8 @@ ann_settingsd_handle_ext_request(struct ann_daemon_ctx *ctx, int argc, char **ar
 	if (strcmp(argv[0], "WIPE_JB") == 0 && argc == 1) {
 		ann_jbd_stop_all(&ctx->jbd);
 		(void)unlink(ctx->jbd.allow_file);
-		int rc = ann_jb_set_enabled(&ctx->jb_paths, false, false);
-		if (rc == 0 && (!ctx->ops.manage_packages || ctx->ops.manage_packages(ctx->ops.opaque, false) != 0)) {
+		int rc = disable_packages(ctx);
+		if (rc == 0 && (!ctx->ops.manage_packages || ctx->ops.manage_packages(ctx->ops.opaque, "remove") != 0)) {
 			snprintf(resp, resp_cap, "ERR %d package_remove_failed\n", EIO);
 			return true;
 		}

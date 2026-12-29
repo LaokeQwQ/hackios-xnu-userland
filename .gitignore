@@ -36,6 +36,7 @@ __pycache__/
 !/userland/weights.list
 !/userland/jobs/
 !/userland/com.annibale.*.plist
+!/userland/wiki.qaq.irisind.plist
 !/userland/src/
 !/userland/libmini/
 !/userland/var/

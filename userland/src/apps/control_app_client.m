@@ -46,30 +46,30 @@
 {
 	/* Direct SOH is not an inferred capacity ratio or Apple's health verdict. */
 	NSString *cycles = self.cycles >= 0
-	    ? [NSString stringWithFormat:@"%d 次", self.cycles] : @"--";
+	    ? [NSString stringWithFormat:NSLocalizedString(@"%d 次", nil), self.cycles] : @"--";
 	NSString *soh = self.gaugeSohPct >= 0
 	    ? [NSString stringWithFormat:@"%d%%", self.gaugeSohPct] : @"--";
-	return [NSString stringWithFormat:@"循环 %@ · SOH %@", cycles, soh];
+	return [NSString stringWithFormat:NSLocalizedString(@"循环 %@ · SOH %@", nil), cycles, soh];
 }
 
 - (NSString *)powerBadgeText
 {
 	if (!self.batteryPresent) {
-		return @"无电池读数";
+		return NSLocalizedString(@"无电池读数", nil);
 	}
 	if (self.batteryOnly) {
-		return @"仅电池供电";
+		return NSLocalizedString(@"仅电池供电", nil);
 	}
 	if (self.charging) {
-		return @"充电中";
+		return NSLocalizedString(@"充电中", nil);
 	}
 	if (self.chargerPresent && self.chargerAction == 4 /* POWER_SUPPLY_STATUS_FULL */) {
-		return @"已充满";
+		return NSLocalizedString(@"已充满", nil);
 	}
 	if (self.chargerPresent) {
-		return @"已接电源";
+		return NSLocalizedString(@"已接电源", nil);
 	}
-	return @"电池供电";
+	return NSLocalizedString(@"电池供电", nil);
 }
 
 @end
@@ -157,6 +157,8 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 @end
 
 @implementation AnnibaleJBState
+- (BOOL)usesIrisin { return _layout == 2 || _layout == 3; }
+- (BOOL)active { return _jbPresent && _jbEnabled && !_prefixInUse && (_jbLinked || _layout == 3); }
 @end
 
 @implementation AnnibaleDeviceInfo
@@ -280,6 +282,8 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 	__block AnnibaleJBState *copy;
 	dispatch_sync(_ioQueue, ^{
 		AnnibaleJBState *j = [[AnnibaleJBState alloc] init];
+		j.layout = self->_jbState.layout;
+		j.irisinInstaller = self->_jbState.irisinInstaller;
 		j.jbEnabled = self->_jbState.jbEnabled;
 		j.jbPresent = self->_jbState.jbPresent;
 		j.jbLinked = self->_jbState.jbLinked;
@@ -428,7 +432,7 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 {
 	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
 	if (fd < 0) {
-		if (errOut != NULL) *errOut = [NSString stringWithFormat:@"套接字创建失败 (%d)", errno];
+		if (errOut != NULL) *errOut = [NSString stringWithFormat:NSLocalizedString(@"套接字创建失败 (%d)", nil), errno];
 		return nil;
 	}
 	int noPipe = 1;
@@ -447,7 +451,7 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 	if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
 		int e = errno;
 		close(fd);
-		if (errOut != NULL) *errOut = [NSString stringWithFormat:@"未连接到控制服务 (%d)", e];
+		if (errOut != NULL) *errOut = [NSString stringWithFormat:NSLocalizedString(@"未连接到控制服务 (%d)", nil), e];
 		return nil;
 	}
 
@@ -460,7 +464,7 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 		if (w <= 0) {
 			int e = errno;
 			close(fd);
-			if (errOut != NULL) *errOut = [NSString stringWithFormat:@"发送失败 (%d)", e];
+			if (errOut != NULL) *errOut = [NSString stringWithFormat:NSLocalizedString(@"发送失败 (%d)", nil), e];
 			return nil;
 		}
 		off += (size_t)w;
@@ -474,7 +478,7 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 			if (errno == EINTR) continue;
 			int e = errno;
 			close(fd);
-			if (errOut != NULL) *errOut = [NSString stringWithFormat:@"读取响应失败 (%d)", e];
+			if (errOut != NULL) *errOut = [NSString stringWithFormat:NSLocalizedString(@"读取响应失败 (%d)", nil), e];
 			return nil;
 		}
 		if (r == 0) {
@@ -564,7 +568,7 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 		}
 	}
 	[self syncBootargsLocked];
-	self->_lastError = err ?: @"控制服务返回异常响应";
+	self->_lastError = err ?: NSLocalizedString(@"控制服务返回异常响应", nil);
 	return NO;
 }
 
@@ -587,7 +591,7 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 	const struct ann_setting_desc *desc = ann_settings_desc(settingID);
 	if (desc == NULL) {
 		if (completion != nil) {
-			completion(NO, NO, NO, @"无效配置项");
+			completion(NO, NO, NO, NSLocalizedString(@"无效配置项", nil));
 		}
 		return;
 	}
@@ -611,12 +615,12 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 		} else {
 			self->_lastError = err ?: resp;
 		}
-		NSString *msg = ok ? nil : (self->_lastError ?: @"写入失败");
+		NSString *msg = ok ? nil : (self->_lastError ?: NSLocalizedString(@"写入失败", nil));
 		if (ok && !applied && !reboot && (rc == ENOENT || rc == ENOTSUP || rc == EOPNOTSUPP)) {
-			msg = @"已保存配置，当前内核版本暂不支持即时生效";
+			msg = NSLocalizedString(@"已保存配置，当前内核版本暂不支持即时生效", nil);
 		} else if (ok && !applied && rc != 0) {
 			ok = NO;
-			msg = [NSString stringWithFormat:@"内核应用失败 (%d)", rc];
+			msg = [NSString stringWithFormat:NSLocalizedString(@"内核应用失败 (%d)", nil), rc];
 		}
 		if (completion != nil) {
 			dispatch_async(dispatch_get_main_queue(), ^{
@@ -646,12 +650,12 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 		} else {
 			self->_lastError = err ?: resp;
 		}
-		NSString *msg = ok ? nil : (self->_lastError ?: @"更新遮罩失败");
+		NSString *msg = ok ? nil : (self->_lastError ?: NSLocalizedString(@"更新遮罩失败", nil));
 		if (ok && !applied && (rc == ENOENT || rc == ENOTSUP || rc == EOPNOTSUPP)) {
-			msg = @"已保存坐标，升级支持运行时岛遮罩的内核后立即生效";
+			msg = NSLocalizedString(@"已保存坐标，升级支持运行时岛遮罩的内核后立即生效", nil);
 		} else if (ok && !applied && rc != 0) {
 			ok = NO;
-			msg = [NSString stringWithFormat:@"遮罩应用失败 (%d)", rc];
+			msg = [NSString stringWithFormat:NSLocalizedString(@"遮罩应用失败 (%d)", nil), rc];
 		}
 		if (completion != nil) {
 			dispatch_async(dispatch_get_main_queue(), ^{
@@ -678,7 +682,7 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 		} else {
 			self->_lastError = err ?: resp;
 		}
-		NSString *msg = ok ? nil : (self->_lastError ?: @"更新样式失败");
+		NSString *msg = ok ? nil : (self->_lastError ?: NSLocalizedString(@"更新样式失败", nil));
 		if (completion != nil) {
 			dispatch_async(dispatch_get_main_queue(), ^{
 				completion(ok, applied != 0, NO, msg);
@@ -690,7 +694,7 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 - (void)resetGroup:(enum ann_setting_group)group completion:(AnnibaleActionCompletion)completion
 {
 	if (group >= ANN_GROUP_COUNT || ann_group_name(group) == NULL) {
-		if (completion) completion(NO, NO, NO, @"无效分组");
+		if (completion) completion(NO, NO, NO, NSLocalizedString(@"无效分组", nil));
 		return;
 	}
 	[self resetSettings:group completion:completion];
@@ -718,14 +722,14 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 			[self syncBootargsLocked];
 			if (hadStaged && ann_group_has_bootargs(group)) self->_bootargsEditedInSession = YES;
 			if (parse_kv_int(resp.UTF8String, "skipped=", &skipped) && skipped > 0) {
-				msg = @"默认设置已保存。当前固件不支持的选项已跳过。";
+				msg = NSLocalizedString(@"默认设置已保存。当前固件不支持的选项已跳过。", nil);
 			}
 			self->_lastError = nil;
 		} else {
 			if (resp && parse_kv_int(resp.UTF8String, "rollback_errors=", &rollbackErrors) && rollbackErrors) {
-				msg = @"未保存默认设置。部分运行时选项无法恢复，请重启后核对。";
+				msg = NSLocalizedString(@"未保存默认设置。部分运行时选项无法恢复，请重启后核对。", nil);
 			} else {
-				msg = err ?: @"未能恢复默认设置，已保留原配置。";
+				msg = err ?: NSLocalizedString(@"未能恢复默认设置，已保留原配置。", nil);
 			}
 			self->_lastError = msg;
 		}
@@ -779,12 +783,12 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 			}
 			res.ok = (res.content != nil);
 			if (!res.ok && res.errorMessage == nil) {
-				res.errorMessage = @"无法读取脱敏诊断文件";
+				res.errorMessage = NSLocalizedString(@"无法读取脱敏诊断文件", nil);
 			}
 			self->_lastError = res.ok ? nil : res.errorMessage;
 		} else {
 			res.ok = NO;
-			res.errorMessage = err ?: (resp ?: @"导出诊断报告失败");
+			res.errorMessage = err ?: (resp ?: NSLocalizedString(@"导出诊断报告失败", nil));
 			self->_lastError = res.errorMessage;
 		}
 		if (completion != nil) {
@@ -822,6 +826,8 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 		else if ([k isEqualToString:@"jb_conflict"]) jb.prefixInUse = (v.intValue != 0);
 		else if ([k isEqualToString:@"jb_directory"] && v.length == 1 && v.intValue >= 1 && v.intValue <= 3)
 			jb.directory = (AnnibaleJBDirectory)v.intValue;
+		else if ([k isEqualToString:@"jb_layout"]) jb.layout = v.integerValue;
+		else if ([k isEqualToString:@"irisin_installer"]) jb.irisinInstaller = [v isEqualToString:@"1"];
 		else if ([k isEqualToString:@"jb_installer"]) jb.installerAvailable = (v.intValue != 0);
 		else if ([k isEqualToString:@"injector_installed"]) jb.injectorInstalled = (v.intValue != 0);
 		else if ([k isEqualToString:@"tweaks_enabled"]) jb.tweaksEnabled = (v.intValue != 0);
@@ -867,7 +873,7 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 		NSString *err = nil;
 		NSString *resp = [self sendCommandLocked:cmd errorOut:&err];
 		BOOL ok = (resp != nil && [resp hasPrefix:@"OK "]);
-		NSString *msg = ok ? nil : (err ?: (resp ?: @"写入安全模式标记失败"));
+		NSString *msg = ok ? nil : (err ?: (resp ?: NSLocalizedString(@"写入安全模式标记失败", nil)));
 		if (completion != nil) {
 			dispatch_async(dispatch_get_main_queue(), ^{
 				completion(ok, ok, level > 0, msg);
@@ -885,7 +891,7 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 		if (ok) {
 			(void)[self parseExtendedStateLocked:[self sendCommandLocked:@"GET_STATE" errorOut:nil]];
 		}
-		NSString *msg = ok ? nil : (err ?: (resp ?: @"清除安全模式状态失败"));
+		NSString *msg = ok ? nil : (err ?: (resp ?: NSLocalizedString(@"清除安全模式状态失败", nil)));
 		if (completion != nil) {
 			dispatch_async(dispatch_get_main_queue(), ^{
 				completion(ok, ok, NO, msg);
@@ -906,10 +912,10 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 		}
 		NSString *msg = nil;
 		if (!ok) {
-			if ([resp containsString:@"jb_missing"]) msg = @"尚未安装无根环境，开关保持关闭。";
-			else if ([resp containsString:@"safemode_active"]) msg = @"请在正常启动后开启无根环境。";
-			else if ([resp containsString:@"jb_conflict"]) msg = @"目标位置已有内容，原有文件已保留。请刷新后查看目录状态。";
-			else msg = err ?: @"切换无根环境失败";
+			if ([resp containsString:@"jb_missing"]) msg = NSLocalizedString(@"尚未安装无根环境，开关保持关闭。", nil);
+			else if ([resp containsString:@"safemode_active"]) msg = NSLocalizedString(@"请在正常启动后开启无根环境。", nil);
+			else if ([resp containsString:@"jb_conflict"]) msg = NSLocalizedString(@"目标位置已有内容，原有文件已保留。请刷新后查看目录状态。", nil);
+			else msg = err ?: NSLocalizedString(@"切换无根环境失败", nil);
 		}
 		if (completion != nil) {
 			dispatch_async(dispatch_get_main_queue(), ^{
@@ -932,13 +938,13 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 		NSString *msg = nil;
 		if (!ok) {
 			if ([resp containsString:@"safemode_active"]) {
-				msg = @"请先退出安全模式。";
+				msg = NSLocalizedString(@"请先退出安全模式。", nil);
 			} else if (resp != nil && [resp rangeOfString:@"jb_not_enabled"].location != NSNotFound) {
-				msg = @"请先开启无根环境 (/var/jb)";
+				msg = NSLocalizedString(@"请先开启无根环境 (/var/jb)", nil);
 			} else if (resp != nil && [resp rangeOfString:@"injector_missing"].location != NSNotFound) {
-				msg = @"未检测到 ElleKit 挂钩库 (/var/jb/usr/lib/libellekit.dylib)";
+				msg = NSLocalizedString(@"未检测到 ElleKit 挂钩库 (/var/jb/usr/lib/libellekit.dylib)", nil);
 			} else {
-				msg = err ?: (resp ?: @"切换插件注入失败");
+				msg = err ?: (resp ?: NSLocalizedString(@"切换插件注入失败", nil));
 			}
 		}
 		if (completion != nil) {
@@ -951,33 +957,44 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 
 - (void)managePackages:(NSString *)command completion:(AnnibaleActionCompletion)completion
 {
-	// Keep the settings queue free while the service validates and expands the two archives.
+	// Keep the settings queue free while the service validates and expands the selected packages.
 	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
 		NSString *err = nil;
-		NSString *resp = [AnnibaleSettingsClient request:command timeout:300 errorOut:&err];
+		NSString *resp = [AnnibaleSettingsClient request:command timeout:([command isEqual:@"INSTALL_OWNGOAL"] ? 960 : 300) errorOut:&err];
 		BOOL ok = [resp hasPrefix:@"OK "];
 		NSString *msg = nil;
 		if (!ok) {
-			if ([resp containsString:@"package_busy"]) msg = @"另一项维护操作正在进行，请稍后重试。";
-			else if ([resp containsString:@"directory_busy"]) msg = @"目录正在使用或位置已变化。请刷新后确认目录状态。";
-			else if ([resp containsString:@"directory_failed"]) msg = @"未能移动旧目录。请刷新后检查原目录和备份的状态。";
-			else if ([resp containsString:@"safemode_active"]) msg = @"请在正常启动后重试。";
-			else if ([resp containsString:@"permission_denied"]) msg = @"控制服务无法确认请求来自本应用。";
-			else if ([resp containsString:@"package_activation_failed"]) msg = @"文件已安装，开启失败。请检查目录状态。";
-			else if ([resp containsString:@"stage=10"]) msg = @"可用空间不足，请腾出空间后重试。";
-			else if ([resp containsString:@"stage=11"] || [resp containsString:@"jb_conflict"]) msg = @"目标目录已被占用，原有内容已保留。";
-			else if ([resp containsString:@"stage=12"]) msg = @"下载文件未通过校验，请重新下载。";
-			else if ([resp containsString:@"stage=13"]) msg = @"软件包的用户数据库初始化失败。";
-			else if ([resp containsString:@"stage=14"]) msg = @"Sileo 安装失败，请检查应用安装服务。";
-			else if ([resp containsString:@"unknown_command"]) msg = @"请更新固件后再使用此功能。";
-			else if ([command isEqualToString:@"INSTALL_JB"]) msg = err ?: @"安装未完成，请检查可用空间和固件版本。";
-			else if ([command isEqualToString:@"WIPE_JB"]) msg = err ?: @"清除未完成，请检查应用和目录状态。";
-			else msg = err ?: @"未能确认目录操作结果，请刷新后查看。";
+			if ([resp containsString:@"package_busy"]) msg = NSLocalizedString(@"另一项维护操作正在进行，请稍后重试。", nil);
+			else if ([resp containsString:@"directory_busy"]) msg = NSLocalizedString(@"目录正在使用或位置已变化。请刷新后确认目录状态。", nil);
+			else if ([resp containsString:@"directory_failed"]) msg = NSLocalizedString(@"未能移动旧目录。请刷新后检查原目录和备份的状态。", nil);
+			else if ([resp containsString:@"safemode_active"]) msg = NSLocalizedString(@"请在正常启动后重试。", nil);
+			else if ([resp containsString:@"permission_denied"]) msg = NSLocalizedString(@"控制服务无法确认请求来自本应用。", nil);
+			else if ([resp containsString:@"package_activation_failed"]) msg = NSLocalizedString(@"文件已安装，开启失败。请检查目录状态。", nil);
+			else if ([resp containsString:@"stage=10"]) msg = NSLocalizedString(@"可用空间不足，请腾出空间后重试。", nil);
+			else if ([resp containsString:@"stage=11"] || [resp containsString:@"jb_conflict"]) msg = NSLocalizedString(@"目标目录已被占用，原有内容已保留。", nil);
+			else if ([resp containsString:@"stage=12"]) msg = NSLocalizedString(@"下载文件未通过校验，请重新下载。", nil);
+			else if ([resp containsString:@"stage=13"]) msg = NSLocalizedString(@"软件包的用户数据库初始化失败。", nil);
+			else if ([resp containsString:@"stage=14"]) msg = NSLocalizedString(@"软件包管理器注册失败，请检查应用安装服务。", nil);
+			else if ([resp containsString:@"unknown_command"]) msg = NSLocalizedString(@"请更新固件后再使用此功能。", nil);
+			else if ([command isEqual:@"INSTALL_OWNGOAL"]) msg = err ?: NSLocalizedString(@"基础包安装未完成，请检查软件源和可用空间。", nil);
+			else if ([command hasPrefix:@"INSTALL_"]) msg = err ?: NSLocalizedString(@"安装未完成，请检查可用空间和固件版本。", nil);
+			else if ([command isEqualToString:@"WIPE_JB"]) msg = err ?: NSLocalizedString(@"清除未完成，请检查应用和目录状态。", nil);
+			else msg = err ?: NSLocalizedString(@"未能确认目录操作结果，请刷新后查看。", nil);
 		}
 		[self refreshExtendedStateWithCompletion:^(__unused BOOL refreshed) {
 			if (completion != nil) completion(ok, ok, NO, msg);
 		}];
 	});
+}
+
+- (void)installIrisinRootless:(BOOL)rootless completion:(AnnibaleActionCompletion)completion
+{
+	[self managePackages:rootless ? @"INSTALL_IRISIN_ROOTLESS" : @"INSTALL_IRISIN_ROOTHIDE" completion:completion];
+}
+
+- (void)installOwnGoalWithCompletion:(AnnibaleActionCompletion)completion
+{
+	[self managePackages:@"INSTALL_OWNGOAL" completion:completion];
 }
 
 - (void)installJBWithCompletion:(AnnibaleActionCompletion)completion
@@ -1038,7 +1055,7 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 		NSString *err = nil;
 		NSString *resp = [self sendCommandLocked:cmd errorOut:&err];
 		BOOL ok = (resp != nil && [resp hasPrefix:@"OK "]);
-		NSString *msg = ok ? nil : (err ?: (resp ?: @"更新后台服务状态失败"));
+		NSString *msg = ok ? nil : (err ?: (resp ?: NSLocalizedString(@"更新后台服务状态失败", nil)));
 		if (completion != nil) {
 			dispatch_async(dispatch_get_main_queue(), ^{
 				completion(ok, ok, NO, msg);
@@ -1053,7 +1070,7 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 		NSString *err = nil;
 		NSString *resp = [self sendCommandLocked:@"RESPRING" errorOut:&err];
 		BOOL ok = (resp != nil && [resp hasPrefix:@"OK "]);
-		NSString *msg = ok ? nil : (err ?: (resp ?: @"重新载入主屏幕失败"));
+		NSString *msg = ok ? nil : (err ?: (resp ?: NSLocalizedString(@"重新载入主屏幕失败", nil)));
 		if (completion != nil) {
 			dispatch_async(dispatch_get_main_queue(), ^{
 				completion(ok, ok, NO, msg);
@@ -1145,7 +1162,7 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 			ok = YES;
 			err = nil;
 		} else {
-			err = err ?: (resp ?: @"无法读取崩溃报告");
+			err = err ?: (resp ?: NSLocalizedString(@"无法读取崩溃报告", nil));
 		}
 		if (completion != nil) {
 			dispatch_async(dispatch_get_main_queue(), ^{

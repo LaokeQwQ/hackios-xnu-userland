@@ -7,6 +7,7 @@
 
 #import <UIKit/UIKit.h>
 
+#import "control_app_l10n.h"
 #include "annibale_settings_core.h"
 #include "annibale_usbc_parse.h"
 
@@ -72,6 +73,10 @@ typedef NS_ENUM(NSInteger, AnnibaleJBDirectory) {
 };
 
 @interface AnnibaleJBState : NSObject
+@property (nonatomic) NSInteger layout;
+@property (nonatomic) BOOL irisinInstaller;
+@property (nonatomic, readonly) BOOL usesIrisin;
+@property (nonatomic, readonly) BOOL active;
 @property (nonatomic, assign) BOOL jbEnabled;
 @property (nonatomic, assign) BOOL jbPresent;
 @property (nonatomic, assign) BOOL jbLinked;
@@ -151,6 +156,8 @@ typedef void (^AnnibaleJBDaemonListCompletion)(NSArray<AnnibaleJBDaemonEntry *> 
 - (void)setSafeModeLevel:(int)level completion:(nullable AnnibaleActionCompletion)completion;
 - (void)clearSafeModeWithCompletion:(nullable AnnibaleActionCompletion)completion;
 - (void)setJBEnabled:(BOOL)enabled completion:(nullable AnnibaleActionCompletion)completion;
+- (void)installIrisinRootless:(BOOL)rootless completion:(AnnibaleActionCompletion)completion;
+- (void)installOwnGoalWithCompletion:(AnnibaleActionCompletion)completion;
 - (void)installJBWithCompletion:(nullable AnnibaleActionCompletion)completion;
 - (void)setTweaksEnabled:(BOOL)enabled completion:(nullable AnnibaleActionCompletion)completion;
 - (void)wipeJBWithCompletion:(nullable AnnibaleActionCompletion)completion;

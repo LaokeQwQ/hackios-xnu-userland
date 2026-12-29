@@ -135,6 +135,7 @@ struct rwa_texture {
    struct rwa_texture_shape shape;
    unsigned first_level, first_layer;
    const char *format_name;
+   bool pending_zero;
 };
 
 struct rwa_draw {
@@ -171,6 +172,10 @@ static void texture_written(struct rwa_texture *t) {
    g_last_written = t;
 }
 
+enum { ML_PASS };
+static void memoryless_trace(struct rwa_texture *t, unsigned event) {
+   assert(!t->pending_zero && event == ML_PASS);
+}
 __FUNCS__
 
 int
@@ -190,13 +195,14 @@ main(void)
    struct pipe_context pipe = { .clear = mock_clear, .blit = mock_blit };
    struct rwa_device dev = { .pipe = &pipe };
    struct rwa_texture c0 = { .shape.pixel_format = 80 };
-   struct rwa_texture c1 = { .shape.pixel_format = 115 };
+   struct rwa_texture c1 = { .shape.pixel_format = 115, .pending_zero = true };
    struct rwa_texture c2 = { .shape.pixel_format = 542 };
    struct rwa_texture *colors[3] = { &c0, &c1, &c2 };
    struct rwa_draw d = { .color = colors, .color_count = 3 };
 
    g_clear_count = 0;
    clear_fbfetch_dontcare_attachments(&pipe, &d, 0x6u);
+   assert(!c1.pending_zero);
    assert(g_clear_count == 2);
    assert(g_clears[0].buffers == (PIPE_CLEAR_COLOR0 << 1) && g_clears[0].mask == 0xf0u);
    assert(g_clears[0].color.f[0] == 0.0f && g_clears[0].color.f[3] == 0.0f);
@@ -260,6 +266,7 @@ def main() -> int:
     src = CLEAR_INC.read_text()
     funcs = "\n\n".join([
         cut_func(src, r"static bool\nresolve_formats_compatible\("),
+        cut_func(src, r"static void\nmemoryless_pass_cleared\("),
         cut_func(src, r"static void\nclear_fbfetch_dontcare_attachments\("),
         cut_func(src, r"int\nrwa_texture_copy_stencil\("),
     ])

@@ -9,6 +9,14 @@ struct rwa_color_clear {
 	float rgba[4];
 };
 
+/* Legacy single-target callers supply a colour without setting a discard bit. */
+static inline unsigned
+rwa_explicit_clear_mask(unsigned discard, int has_clear_color)
+{
+	unsigned mask = (discard >> 8) & 0xffu;
+	return has_clear_color ? (mask ? mask : 1u) : 0u;
+}
+
 static inline unsigned
 rwa_color_clear_plan(unsigned color_count, unsigned discard, const float *clear_colors,
 		     struct rwa_color_clear out[RWA_MAX_COLOR_ATTACHMENTS])
@@ -20,10 +28,7 @@ rwa_color_clear_plan(unsigned color_count, unsigned discard, const float *clear_
 		color_count = RWA_MAX_COLOR_ATTACHMENTS;
 	}
 
-	unsigned mask = (discard >> 8) & 0xffu;
-	if (mask == 0) {
-		mask = 1;
-	}
+	unsigned mask = rwa_explicit_clear_mask(discard, clear_colors != 0);
 
 	unsigned count = 0;
 	for (unsigned i = 0; i < color_count; i++) {
@@ -59,13 +64,7 @@ rwa_fbfetch_dontcare_mask(unsigned color_count, unsigned discard, int has_clear_
 	}
 	unsigned bound = color_count == RWA_MAX_COLOR_ATTACHMENTS ? 0xffu : ((1u << color_count) - 1u);
 	unsigned dontcare = discard & bound;
-	unsigned explicit_clear = 0;
-	if (has_clear_color) {
-		explicit_clear = (discard >> 8) & 0xffu;
-		if (explicit_clear == 0) {
-			explicit_clear = 1u;
-		}
-	}
+	unsigned explicit_clear = rwa_explicit_clear_mask(discard, has_clear_color);
 	return dontcare & fbfetch_targets & ~explicit_clear;
 }
 

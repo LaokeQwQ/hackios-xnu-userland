@@ -1,17 +1,28 @@
+--- a/src/gallium/include/pipe/p_defines.h
++++ b/src/gallium/include/pipe/p_defines.h
+@@ -521,2 +521,3 @@
+ #define PIPE_RESOURCE_FLAG_DRV_PRIV              (1 << 12) /* driver/winsys private */
++#define PIPE_RESOURCE_FLAG_FD_PADDED_IOSURFACE   (PIPE_RESOURCE_FLAG_DRV_PRIV << 11)
+ #define PIPE_RESOURCE_FLAG_FRONTEND_PRIV         (1 << 24) /* gallium frontend private */
 --- a/src/gallium/drivers/freedreno/a6xx/fd6_resource.cc
 +++ b/src/gallium/drivers/freedreno/a6xx/fd6_resource.cc
-@@ -325,6 +325,16 @@ layout_resource_for_handle(struct fd_resource *rsc, struct winsys_handle *handle
+@@ -325,6 +325,21 @@ layout_resource_for_handle(struct fd_resource *rsc, struct winsys_handle *handle
        return false;
     }
  
-+   /* HackiOS: an imported linear texture (e.g., over a larger MTLBuffer or a
-+    * multi-plane IOSurface) has no 4-row vertical padding after its last row
-+    * even when the underlying BO extends further. Draw it in sysmem so GMEM
-+    * 16x4 BLIT events never read or write past its rows.
++   /* Only a complete IOSurface can grant its own page tail to GMEM.
++    * A large BO alone gives no permission to touch an adjacent plane.
++    * The layout-vs-BO size check above still applies to padded imports.
 +    */
++   bool tail_owned = (prsc->flags & PIPE_RESOURCE_FLAG_FD_PADDED_IOSURFACE) &&
++                     handle->type == WINSYS_HANDLE_TYPE_FD && !handle->offset &&
++                     !handle->plane && prsc->target == PIPE_TEXTURE_2D &&
++                     prsc->array_size == 1 && prsc->depth0 == 1 &&
++                     prsc->nr_samples <= 1 && rsc->layout.cpp == 4 &&
++                     (prsc->bind & PIPE_BIND_RENDER_TARGET);
 +   if (rsc->layout.tile_mode == TILE6_LINEAR && !rsc->layout.ubwc &&
 +       (prsc->last_level > 0 ||
-+        util_format_get_nblocksy(prsc->format, prsc->height0) % 4 != 0))
++        (!tail_owned && util_format_get_nblocksy(prsc->format, prsc->height0) % 4 != 0)))
 +      rsc->sysmem_only = true;
 +
     return true;

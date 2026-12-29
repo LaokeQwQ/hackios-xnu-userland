@@ -1,4 +1,5 @@
 /* Stage CSO creation, blend tables, and render pipeline lifecycle, included into air_metal.c. */
+#include "air_metal_coverage.inc"
 
 /* Clone, finalise and compile one stage, handing the driver a copy it may steal. The
  * clone is not freed on failure, for compute_state_for's reason: a driver that refused
@@ -293,8 +294,7 @@ _Static_assert(sizeof(struct rwa_stitch_node) == sizeof(struct air_stitch_node) 
  * takes a slot nothing else uses, since a shared slot would hand it another varying's
  * value where Metal says the read is undefined.
  *
- * The fragment nir this rewrites is private to the pipeline -- a cache hit deserializes
- * a new copy -- and the rewrite runs before prepare_stage_nir clones it and
+ * Each pipeline owns its fragment NIR. Linking runs before prepare_stage_nir clones it and
  * nir_lower_io bakes the locations into intrinsics, so the cache stores the canonical
  * translation and every pipeline links its own way.
  */
@@ -487,7 +487,8 @@ render_create_gallium_states(struct rwa_device *device, struct rwa_render *rende
                                                            vertex_entry, render->vs_cso,
                                                            render->vs_window_cso,
                                                            &render->vinfo, render->vert_slots,
-                                                           render->vert_compare_sampler, fetched);
+                                                           render->vert_compare_sampler, fetched,
+                                                           render->fullscreen_triangle);
       }
    }
 
@@ -794,7 +795,7 @@ rwa_render_create_linked(struct rwa_device *device,
          .linked = (const struct air_linked_function *)fragment_linked,
          .num_linked = num_fragment_linked,
       };
-      fs = rwa_air_to_nir_cached(render->mem_ctx, fragment_bitcode, fragment_size,
+      fs = rwa_air_to_nir_cached(device->nir_cache, render->mem_ctx, fragment_bitcode, fragment_size,
                                  fragment_entry, &fopts, device->nir_options,
                                  device->software, &render->finfo, &error);
       if (!fs) {
@@ -865,14 +866,16 @@ rwa_render_create_linked(struct rwa_device *device,
          memcpy(render->vert_compare_sampler, vcso_cached->vert_compare_sampler,
                 sizeof(render->vert_compare_sampler));
          fetched = vcso_cached->fetched_count;
+         render->fullscreen_triangle = vcso_cached->fullscreen_triangle;
       }
       if (!vcso_cached) {
          struct air_constant_value *vfc;
          unsigned num_vfc =
             air_module_function_constants(render->mem_ctx, vertex_bitcode, vertex_size, &vfc);
          const struct air_to_nir_options vopts = { .constants = vfc, .num_constants = num_vfc };
-         vs = rwa_air_to_nir_cached(render->mem_ctx, vertex_bitcode, vertex_size, vertex_entry, &vopts,
-                                    device->nir_options, device->software, &render->vinfo, &error);
+         vs = rwa_air_to_nir_cached(device->nir_cache, render->mem_ctx, vertex_bitcode, vertex_size,
+                                    vertex_entry, &vopts, device->nir_options, device->software,
+                                    &render->vinfo, &error);
          if (!vs) {
             say(why, why_size, "the vertex module: %s",
                 error ? error : "could not be translated");
@@ -956,6 +959,12 @@ rwa_render_create_linked(struct rwa_device *device,
       ralloc_free(fs_prep); ralloc_free(vs_prep); ralloc_free(vs_window_prep);
       goto fail;
    }
+   if (!device->software && !render->generated_vertex) {
+      if (vs_prep && !fetched && !render->vinfo.clip_distances)
+         render->fullscreen_triangle = coverage_triangle(vs_prep);
+      if (render->fullscreen_triangle && fragment_bitcode)
+         render->replaces_color = coverage_replaces_color(shape, fs_prep, render->finfo.fbfetch_targets);
+   }
    /* CPU reflection/blend validation stays lock-free; hardware CSO creation takes cso_create_lock
     * instead of rwa_lock so background prewarm cannot block rwa_render_draw or dealloc. */
    if (fetched) {
@@ -984,6 +993,7 @@ rwa_render_create_linked(struct rwa_device *device,
       out.blend_enabled_mask = 0;
       out.color_write_masks = 0;
    }
+   render->color_write_masks = out.color_write_masks;
 
    out.vertex_attribute_count = render->vstate.count;
    for (unsigned i = 0; i < render->vstate.count &&

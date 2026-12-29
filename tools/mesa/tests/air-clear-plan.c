@@ -68,7 +68,7 @@ struct rwa_texture {
  struct rwa_texture_shape shape;
  const char *format_name;
  unsigned first_level, first_layer, written;
- bool rgb2p_pass_open;
+ bool rgb2p_pass_open, pending_zero;
 };
 static void say(char *why, size_t n, const char *fmt, ...) {
  va_list ap; va_start(ap, fmt); vsnprintf(why, n, fmt, ap); va_end(ap);
@@ -79,8 +79,25 @@ static bool rgb2p_format(unsigned format) { assert(format == 80 || format == 260
 static unsigned rgb2p_clear_code(unsigned format, float value) {
  (void)format; (void)value; assert(false); return 0;
 }
-static bool texture_require_backing(const struct rwa_texture *t, const char *op, char *why, size_t n) {
+static bool texture_check_backing(const struct rwa_texture *t, const char *op, char *why, size_t n) {
  (void)op; (void)why; (void)n; return t->res != NULL;
+}
+enum { ML_PASS };
+static unsigned folded, standalone;
+static void memoryless_trace(struct rwa_texture *t, unsigned event) {
+ assert(!t->pending_zero && event == ML_PASS);
+ folded++;
+}
+static void texture_finish_zero(struct rwa_texture *t) {
+ if (!t->pending_zero) return;
+ memset(t->res->pixel, 0, sizeof(t->res->pixel));
+ t->pending_zero = false;
+ standalone++;
+}
+static bool texture_require_backing(struct rwa_texture *t, const char *op, char *why, size_t n) {
+ if (!texture_check_backing(t, op, why, n)) return false;
+ texture_finish_zero(t);
+ return true;
 }
 static void rwa_deferred_drain_locked(struct rwa_device *d) { assert(d->pipe); }
 static bool format_has_depth(unsigned f) { return f == 260; }
@@ -189,7 +206,10 @@ static void test_pass_without_draw(void) {
  struct rwa_draw pass = {.color=colors, .color_count=2, .clear_color=rgba, .discard=3u<<8};
  char why[128];
  g_alias_sync_calls = 0;
+ textures[1].pending_zero = true;
+ folded = standalone = 0;
  assert(rwa_render_clear(&device, &pass, why, sizeof(why)) == 0);
+ assert(!textures[1].pending_zero && folded == 1 && !standalone);
  assert(g_alias_sync_calls == 2);
  assert(pipe.calls == 2 && !memcmp(resources[0].pixel, rgba, 4*sizeof(float)));
  assert(!memcmp(resources[1].pixel, rgba+4, 4*sizeof(float)));
@@ -202,8 +222,10 @@ static void test_pass_without_draw(void) {
  assert(rwa_render_clear(&device, &pass, why, sizeof(why)) == 0 && pipe.calls == calls);
  assert(textures[0].written == written);
  resources[1].nr_samples = 4; textures[1].shape.type = 4;
+ textures[0].pending_zero = true;
  pass.clear_color = rgba;
  assert(rwa_render_clear(&device, &pass, why, sizeof(why)) == -1 && pipe.calls == calls);
+ assert(textures[0].pending_zero && folded == 1 && !standalone);
  resources[1].nr_samples = 1; textures[1].shape.type = 2;
  struct rwa_device foreign = { .pipe = &pipe };
  textures[1].device = &foreign;
@@ -314,12 +336,44 @@ test_fbfetch_dontcare_zero_clear(void)
  state_framebuffer(&device, &fb);
  pipe_resource_reference(&fb.cbufs[0].texture, NULL);
  pipe_resource_reference(&fb.cbufs[1].texture, NULL);
- struct rwa_draw pass = { .color = colors, .color_count = 2 };
- clear_fbfetch_dontcare_attachments(&pipe, &pass, 1u << 1);
- assert(pipe.calls == 1);
+ struct rwa_draw pass = { .color = colors, .color_count = 2, .discard = 3 };
+ folded = standalone = 0;
+ tex[1].pending_zero = true;
+ assert(!prepare_memoryless_color(&pass, 0, 4, 4, 0xf, 0));
+ assert(!prepare_memoryless_color(&pass, 1, 4, 4, 0xf, 0));
+ assert(!prepare_memoryless_color(&pass, 1, 3, 4, 0xf, 0));
+ assert(tex[1].pending_zero && !standalone);
+ assert(prepare_memoryless_color(&pass, 1, 4, 4, 0xf, 2) == 2);
+ unsigned initial = prepare_memoryless_color(&pass, 1, 4, 4, 0xf0, 0);
+ assert(initial == 2 && tex[1].pending_zero);
+ clear_fbfetch_dontcare_attachments(&pipe, &pass,
+   initial | rwa_fbfetch_dontcare_mask(2, pass.discard, false, 2));
+ assert(pipe.calls == 1 && folded == 1 && !standalone && !tex[1].pending_zero);
  assert(res[0].pixel[0] == 9.0f && res[0].pixel[3] == 6.0f);
  assert(res[1].pixel[0] == 0.0f && res[1].pixel[1] == 0.0f &&
         res[1].pixel[2] == 0.0f && res[1].pixel[3] == 0.0f);
+ /* A continuation after a batch split must see the previous draw. */
+ pass.discard = 0;
+ res[1].pixel[0] = 0.75f;
+ assert(!prepare_memoryless_color(&pass, 1, 4, 4, 0xf0, 0));
+ assert(!standalone && res[1].pixel[0] == 0.75f);
+ /* An initial Load, a smaller framebuffer and a flipped pass require backing. */
+ tex[1].pending_zero = true;
+ assert(!prepare_memoryless_color(&pass, 1, 4, 4, 0xf0, 0));
+ assert(standalone == 1 && res[1].pixel[0] == 0);
+ tex[1].pending_zero = true;
+ pass.discard = 2;
+ assert(!prepare_memoryless_color(&pass, 1, 3, 4, 0xf0, 0) && standalone == 2);
+ tex[1].pending_zero = true;
+ pass.output_yinvert_mask = 2;
+ assert(!prepare_memoryless_color(&pass, 1, 4, 4, 0, 0) && standalone == 3);
+ struct rwa_texture *resolves[] = { NULL, &tex[0] };
+ pass.output_yinvert_mask = 0;
+ pass.resolve = resolves;
+ tex[0].pending_zero = tex[1].pending_zero = true;
+ assert(!prepare_memoryless_color(&pass, 1, 4, 4, 0, 0) && standalone == 4);
+ char why[128];
+ assert(!resolve_color_attachments(&pipe, &pass, 0, why, sizeof(why)) && standalone == 5);
  state_framebuffer(&device, &(struct pipe_framebuffer_state){0});
  assert(res[0].refs == 1 && res[1].refs == 1);
 }

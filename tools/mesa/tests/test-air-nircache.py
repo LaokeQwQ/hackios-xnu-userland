@@ -14,17 +14,12 @@ via xcrun metal/metallib, and verifies:
   4. RWA_NIR_CACHE=0 bypasses both cache reads and writes.
   5. Distinct software flags, function constants, entry names, and linked graphs
      produce distinct cache keys.
+  6. Concurrent prewarm and lookup return private NIR and reflection trees,
+     respect both LRU limits and avoid repeated disk deserialization.
 """
 from __future__ import annotations
 
-import pathlib
-import subprocess
-import tempfile
-
-from air_replay_inputs import brew_file, replay_dirs
-
-USERLAND = pathlib.Path(__file__).resolve().parents[3]
-AIR_DIR = USERLAND / "tools/mesa/air"
+from air_replay import run_shader_test
 
 METAL_SRC = r"""
 #include <metal_stdlib>
@@ -90,6 +85,7 @@ C_HARNESS = r"""
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #define MUST(cond) do { \
@@ -101,7 +97,11 @@ C_HARNESS = r"""
 
 #include "nir.h"
 #include "nir_air.h"
+#include "nir_serialize.h"
+static unsigned deserializations;
+#define nir_deserialize(...) (__atomic_add_fetch(&deserializations, 1, __ATOMIC_RELAXED), nir_deserialize(__VA_ARGS__))
 #include "air_metal_nircache.inc"
+#undef nir_deserialize
 #include "util/ralloc.h"
 
 void rwa_copy_rect_guard(const void *src, long stride, unsigned rows, unsigned len);
@@ -313,6 +313,98 @@ slurp(const char *path, size_t *out_sz)
    return buf;
 }
 
+struct lookup {
+   const struct air_metallib_function *fn;
+   const struct air_to_nir_options *options;
+   const struct air_shader_info *reference;
+   struct nircache *cache;
+};
+
+static nir_shader *
+lookup_shader(const struct lookup *q, struct nircache *cache, void *ctx,
+              struct air_shader_info *info)
+{
+   const char *err = NULL;
+   nir_shader *nir = rwa_air_to_nir_cached(cache, ctx, q->fn->bitcode, q->fn->bitcode_size,
+                                          q->fn->name, q->options, &test_nir_options,
+                                          false, info, &err);
+   MUST(nir && !err);
+   return nir;
+}
+
+static void *
+repeat_lookup(void *arg)
+{
+   const struct lookup *q = arg;
+   for (unsigned i = 0; i < 128; i++) {
+      void *ctx = ralloc_context(NULL);
+      struct air_shader_info info;
+      nir_shader *nir = lookup_shader(q, q->cache, ctx, &info);
+      assert_info_eq(q->reference, &info);
+      if (info.num_varyings)
+         info.varyings[0].slot++;
+      if (info.reflection)
+         info.reflection->argument_count = 0;
+      nir_foreach_shader_in_variable(var, nir)
+         var->data.location++;
+      ralloc_free(ctx);
+   }
+   return NULL;
+}
+
+static void
+check_reuse(struct lookup *q, const char *path, const nir_shader *source)
+{
+   uint64_t ns[2] = {0};
+   const unsigned runs = 512;
+   const unsigned order[] = {0, 1, 1, 0};
+   for (unsigned k = 0; k < 4; k++) {
+      unsigned hot = order[k];
+      unsigned before = deserializations;
+      uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+      for (unsigned i = 0; i < runs; i++) {
+         void *ctx = ralloc_context(NULL);
+         struct air_shader_info info;
+         lookup_shader(q, hot ? q->cache : NULL, ctx, &info);
+         ralloc_free(ctx);
+      }
+      ns[hot] += clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - start;
+      MUST(deserializations - before == (hot ? 0 : runs));
+   }
+   printf("%s: %u lookups per mode, disk/hot deserializations %u/0, mean %.2f/%.2f us\n",
+          q->fn->name, 2 * runs, 2 * runs, ns[0] / (2000. * runs), ns[1] / (2000. * runs));
+
+   struct blob meta;
+   blob_init(&meta);
+   MUST(nircache_write_info(&meta, q->reference));
+   struct stat st;
+   MUST(!stat(path, &st));
+   pthread_t threads[4];
+   for (unsigned i = 0; i < 4; i++)
+      MUST(!pthread_create(&threads[i], NULL, repeat_lookup, q));
+   for (unsigned i = 0; i < 128; i++)
+      nircache_remember(q->cache, path, &st, source, meta.data, meta.size);
+   for (unsigned i = 0; i < 4; i++)
+      MUST(!pthread_join(threads[i], NULL));
+   MUST(q->cache->count == 1 && q->cache->bytes == (size_t)st.st_size);
+
+   /* Charge representative input lengths without compiling hundreds of shaders. */
+   for (unsigned pass = 0; pass < 2; pass++) {
+      st.st_size = pass ? NIRC_HOT_SINGLE : 1024;
+      for (unsigned i = 0; i < NIRC_HOT_COUNT + 1; i++) {
+         char name[32];
+         snprintf(name, sizeof(name), "fixture-%u", i);
+         nircache_remember(q->cache, name, &st, source, meta.data, meta.size);
+      }
+      unsigned expected = pass ? NIRC_HOT_BYTES / NIRC_HOT_SINGLE : NIRC_HOT_COUNT;
+      MUST(q->cache->count == expected && q->cache->bytes == expected * (size_t)st.st_size);
+   }
+   st.st_size = NIRC_HOT_SINGLE + 1;
+   nircache_remember(q->cache, path, &st, source, meta.data, meta.size);
+   MUST(q->cache->bytes == NIRC_HOT_BYTES && strcmp(q->cache->items[0]->path, path));
+   blob_finish(&meta);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -334,6 +426,8 @@ main(int argc, char **argv)
 
    /* 1. Round-trip equivalence for all 3 functions (vertex, fragment, compute). */
    char first_file[PATH_MAX] = {0};
+   struct nircache *cache = nircache_create();
+   MUST(cache);
    for (unsigned i = 0; i < lib.num_functions; i++) {
       const struct air_metallib_function *fn = &lib.functions[i];
       void *c_live = ralloc_context(NULL);
@@ -362,20 +456,32 @@ main(int argc, char **argv)
       /* Miss populates disk cache with 0777 dirs and 0666 file mode. */
       struct stat st;
       MUST(stat(file_path, &st) != 0);
-      nir_shader *n_miss = rwa_air_to_nir_cached(c_miss, fn->bitcode, fn->bitcode_size,
-                                                 fn->name, &opts, &test_nir_options,
-                                                 false, &info_miss, &err);
+      struct lookup q = {fn, &opts, &info_live, cache};
+      nir_shader *n_miss = lookup_shader(&q, cache, c_miss, &info_miss);
       MUST(n_miss && stat(file_path, &st) == 0);
       MUST((st.st_mode & 0777) == 0666);
       MUST(stat(bucket_dir, &st) == 0 && (st.st_mode & 0777) == 0777);
       MUST(stat(uuid_dir, &st) == 0 && (st.st_mode & 0777) == 0777);
 
-      /* Hit reads disk cache and matches air_shader_info + lowered NIR key identically. */
-      nir_shader *n_hit = rwa_air_to_nir_cached(c_hit, fn->bitcode, fn->bitcode_size,
-                                                fn->name, &opts, &test_nir_options,
-                                                false, &info_hit, &err);
-      MUST(n_hit);
       assert_info_eq(&info_live, &info_miss);
+      MUST(cache->count == 1);
+      unsigned before = deserializations;
+      struct air_shader_info first;
+      nir_shader *private_nir = lookup_shader(&q, cache, c_hit, &first);
+      MUST(private_nir != n_miss && deserializations == before);
+      assert_info_eq(&info_live, &first);
+      if (first.num_varyings)
+         first.varyings[0].slot++;
+      lower_like_air_metal(private_nir);
+      nir_shader *n_hot = lookup_shader(&q, cache, c_hit, &first);
+      assert_info_eq(&info_live, &first);
+      nircache_destroy(cache);
+
+      /* The next device starts with the persisted shader and warms its own cache. */
+      q.cache = cache = nircache_create();
+      MUST(cache);
+      nir_shader *n_hit = lookup_shader(&q, cache, c_hit, &info_hit);
+      MUST(deserializations == before + 1);
       assert_info_eq(&info_live, &info_hit);
       if (strcmp(fn->name, "comp_main") == 0) {
          if (!info_hit.reflection)
@@ -384,13 +490,20 @@ main(int argc, char **argv)
          MUST(info_hit.reflection && info_hit.reflection->argument_count >= 3);
       }
 
+      check_reuse(&q, file_path, n_hit);
+      nircache_destroy(cache);
+      cache = nircache_create();
+      MUST(cache);
       lower_like_air_metal(n_live);
       lower_like_air_metal(n_hit);
-      blake3_hash k_live, k_hit;
-      size_t s_live = 0, s_hit = 0;
+      lower_like_air_metal(n_hot);
+      blake3_hash k_live, k_hit, k_hot;
+      size_t s_live = 0, s_hit = 0, s_hot = 0;
       ir3_style_key(n_live, k_live, &s_live);
       ir3_style_key(n_hit, k_hit, &s_hit);
+      ir3_style_key(n_hot, k_hot, &s_hot);
       MUST(s_live == s_hit && memcmp(k_live, k_hit, sizeof(k_live)) == 0);
+      MUST(s_live == s_hot && memcmp(k_live, k_hot, sizeof(k_live)) == 0);
 
       ralloc_free(c_live);
       ralloc_free(c_miss);
@@ -425,7 +538,7 @@ main(int argc, char **argv)
 
    void *c_rec = ralloc_context(NULL);
    struct air_shader_info info_rec;
-   nir_shader *n_rec = rwa_air_to_nir_cached(c_rec, lib.functions[0].bitcode,
+   nir_shader *n_rec = rwa_air_to_nir_cached(cache, c_rec, lib.functions[0].bitcode,
                                              lib.functions[0].bitcode_size,
                                              lib.functions[0].name, NULL,
                                              &test_nir_options, false, &info_rec, &err);
@@ -434,7 +547,7 @@ main(int argc, char **argv)
    MUST(stat(first_file, &st_rec) == 0);
 
    MUST(truncate(first_file, 8) == 0);
-   nir_shader *n_rec2 = rwa_air_to_nir_cached(c_rec, lib.functions[0].bitcode,
+   nir_shader *n_rec2 = rwa_air_to_nir_cached(cache, c_rec, lib.functions[0].bitcode,
                                               lib.functions[0].bitcode_size,
                                               lib.functions[0].name, NULL,
                                               &test_nir_options, false, &info_rec, &err);
@@ -448,13 +561,14 @@ main(int argc, char **argv)
    setenv("RWA_NIR_CACHE", "0", 1);
    void *c_dis = ralloc_context(NULL);
    struct air_shader_info info_dis;
-   nir_shader *n_dis = rwa_air_to_nir_cached(c_dis, lib.functions[0].bitcode,
+   nir_shader *n_dis = rwa_air_to_nir_cached(cache, c_dis, lib.functions[0].bitcode,
                                              lib.functions[0].bitcode_size,
                                              lib.functions[0].name, NULL,
                                              &test_nir_options, false, &info_dis, &err);
    MUST(n_dis && count_files_recursive(disabled_dir) == 0);
    ralloc_free(c_dis);
 
+   nircache_destroy(cache);
    ralloc_free(ctx);
    free(lib_data);
    glsl_type_singleton_decref();
@@ -464,58 +578,5 @@ main(int argc, char **argv)
 """
 
 
-def find_replay_dirs():
-    return replay_dirs()
-
-
-def main():
-    mesa_src, mesa_bld = find_replay_dirs()
-    with tempfile.TemporaryDirectory(prefix="air-nircache-") as td:
-        tdir = pathlib.Path(td)
-        metal_file = tdir / "shaders.metal"
-        air_file = tdir / "shaders.air"
-        lib_file = tdir / "shaders.metallib"
-        c_file = tdir / "nircache_test.c"
-        exe_file = tdir / "nircache_test"
-        cache_dir = tdir / "cache"
-
-        metal_file.write_text(METAL_SRC)
-        subprocess.run(["xcrun", "-sdk", "iphoneos", "metal", "-c", str(metal_file), "-o", str(air_file)], check=True)
-        subprocess.run(["xcrun", "-sdk", "iphoneos", "metallib", str(air_file), "-o", str(lib_file)], check=True)
-
-        c_file.write_text(C_HARNESS)
-        subprocess.run([
-            "xcrun", "clang++", "-std=c11", "-Wall", "-Wextra", "-Werror",
-            "-Wno-unused-function", "-Wno-unused-parameter",
-            "-g", "-O1", "-DNDEBUG",
-            "-DHAVE_FUNC_ATTRIBUTE_UNUSED",
-            "-DHAVE_STRUCT_TIMESPEC", "-DHAVE_PTHREAD", "-DHAVE_DLADDR",
-            "-DHAVE_ZLIB", "-DHAVE_ZSTD", "-DHAVE_COMPRESSION",
-            "-D__STDC_CONSTANT_MACROS", "-D__STDC_FORMAT_MACROS", "-D__STDC_LIMIT_MACROS",
-            "-x", "c", str(c_file), "-x", "none",
-            f"-I{AIR_DIR}",
-            f"-I{mesa_src}/include",
-            f"-I{mesa_src}/src",
-            f"-I{mesa_src}/src/util",
-            f"-I{mesa_src}/src/compiler",
-            f"-I{mesa_src}/src/compiler/nir",
-            f"-I{mesa_bld}/include",
-            f"-I{mesa_bld}/src",
-            f"-I{mesa_bld}/src/util",
-            f"-I{mesa_bld}/src/compiler",
-            f"-I{mesa_bld}/src/compiler/nir",
-            str(mesa_bld / "src/compiler/air/libair.a"),
-            str(mesa_bld / "src/compiler/nir/libnir.a"),
-            str(mesa_bld / "src/compiler/libcompiler.a"),
-            str(mesa_bld / "src/util/libmesa_util.a"),
-            str(mesa_bld / "src/util/libmesa_util_simd.a"),
-            str(mesa_bld / "src/util/blake3/libblake3.a"),
-            str(mesa_bld / "src/c11/impl/libmesa_util_c11.a"),
-            "-lm", "-lz", brew_file("zstd", "lib/libzstd.dylib"),
-            "-o", str(exe_file),
-        ], check=True)
-        subprocess.run([str(exe_file), str(lib_file), str(cache_dir)], check=True)
-
-
 if __name__ == "__main__":
-    main()
+    run_shader_test(METAL_SRC, C_HARNESS)

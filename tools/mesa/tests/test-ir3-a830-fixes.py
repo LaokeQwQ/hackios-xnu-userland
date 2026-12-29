@@ -95,7 +95,7 @@ FD6_CASES = [
     ("fd6", "rasterizer-quirk", "a830-fill: vpc=3 pc=3 gras=3",
      "a830-fill: vpc=3 pc=2 gras=3"),
     ("fd6", "linear-import-sysmem", "odd-height-in-large-bo: ok=1 sysmem_only=0",
-     "odd-height-in-large-bo: ok=1 sysmem_only=1"),
+     "owned-page-tail: ok=1 sysmem_only=0"),
 ]
 
 

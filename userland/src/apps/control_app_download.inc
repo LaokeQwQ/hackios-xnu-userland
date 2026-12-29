@@ -1,4 +1,4 @@
-/* Only the two release artifacts in the app's bundled manifest may enter the staging directory. */
+/* Only release artifacts in the app's bundled manifests may enter the staging directory. */
 #import <CommonCrypto/CommonDigest.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -40,6 +40,32 @@ static NSArray<NSDictionary *> *AnnPackageManifest(void)
 	return ordered.count == 2 ? ordered : nil;
 }
 
+static NSDictionary *AnnIrisinPackage(BOOL rootless)
+{
+	static NSDictionary *manifest;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		NSURL *url = [[NSBundle mainBundle] URLForResource:@"irisin" withExtension:@"json"];
+		NSData *data = url ? [NSData dataWithContentsOfURL:url] : nil;
+		id value = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+		if ([value isKindOfClass:NSDictionary.class]) manifest = value;
+	});
+	NSString *version = manifest[@"version"];
+	NSDictionary *row = manifest[rootless ? @"Rootless" : @"RootHide"];
+	NSString *arch = rootless ? @"iphoneos-arm64" : @"iphoneos-arm64e";
+	if (![row isKindOfClass:NSDictionary.class] || ![arch isEqual:row[@"architecture"]] ||
+	    ![version isKindOfClass:NSString.class] || !version.length || version.length > 32 ||
+	    [version rangeOfString:@"^[0-9]+[.][0-9]+[.][0-9]+$" options:NSRegularExpressionSearch].length != version.length) return nil;
+	NSNumber *size = row[@"size"];
+	NSString *hash = row[@"sha256"];
+	if (![size isKindOfClass:NSNumber.class] || size.longLongValue <= 0 || size.longLongValue > 64 * 1024 * 1024 ||
+	    ![hash isKindOfClass:NSString.class] || hash.length != 64 ||
+	    [hash rangeOfString:@"^[0-9a-f]{64}$" options:NSRegularExpressionSearch].length != 64) return nil;
+	NSString *name = [NSString stringWithFormat:@"wiki.qaq.irisin_%@_%@.deb", version, arch];
+	NSString *url = [NSString stringWithFormat:@"https://github.com/Lakr233/Irisin/releases/download/v%@/%@", version, name];
+	return @{@"version": version, @"name": name, @"url": url, @"size": size, @"sha256": hash};
+}
+
 static int AnnOpenStage(BOOL create)
 {
 	if (create && mkdir(AnnStagePath, 0700) != 0 && errno != EEXIST) return -1;
@@ -74,6 +100,10 @@ static BOOL AnnClearDownloads(void)
 	for (NSString *source in @[AnnPackageSources[0], AnnPackageSources[1]]) {
 		if (!AnnRemoveStageFile(dir, source.lastPathComponent.fileSystemRepresentation)) ok = NO;
 	}
+	for (int rootless = 0; rootless <= 1; ++rootless) {
+		NSString *name = AnnIrisinPackage(rootless)[@"name"];
+		if (name && !AnnRemoveStageFile(dir, name.fileSystemRepresentation)) ok = NO;
+	}
 	close(dir);
 	return ok;
 }
@@ -104,6 +134,7 @@ static BOOL AnnVerifyPackage(int fd, NSDictionary *package)
 
 @interface AnnibalePackageDownload : NSObject <NSURLSessionDataDelegate>
 @property (atomic, assign) BOOL cancelled;
+- (instancetype)initForIrisinRootless:(BOOL)rootless;
 - (void)startWithProgress:(void (^)(NSString *, NSUInteger))progress
                completion:(void (^)(BOOL, NSString *))completion;
 - (void)cancel;
@@ -117,9 +148,19 @@ static BOOL AnnVerifyPackage(int fd, NSDictionary *package)
 	int _dir, _fd;
 	int64_t _received, _size, _verified, _total;
 	NSInteger _lastPercent;
-	BOOL _redirected, _usingMirror;
+	BOOL _redirected, _usingMirror, _irisin, _rootless;
 	void (^_progress)(NSString *, NSUInteger);
 	void (^_completion)(BOOL, NSString *);
+}
+
+- (instancetype)initForIrisinRootless:(BOOL)rootless
+{
+	self = [super init];
+	if (self) {
+		_irisin = YES;
+		_rootless = rootless;
+	}
+	return self;
 }
 
 - (void)finish:(NSString *)failure
@@ -151,7 +192,7 @@ static BOOL AnnVerifyPackage(int fd, NSDictionary *package)
 	NSInteger percent = (NSInteger)((_verified + _received) * 100 / _total);
 	if (_lastPercent == percent) return;
 	_lastPercent = percent;
-	NSString *name = _index == 0 ? @"Procursus" : @"Sileo";
+	NSString *name = _irisin ? @"Irisin" : _index == 0 ? @"Procursus" : @"Sileo";
 	void (^update)(NSString *, NSUInteger) = _progress;
 	dispatch_async(dispatch_get_main_queue(), ^{
 		if (!self.cancelled) update(name, (NSUInteger)percent);
@@ -182,7 +223,7 @@ static BOOL AnnVerifyPackage(int fd, NSDictionary *package)
 			BOOL valid = safe && AnnVerifyPackage(existing, package);
 			close(existing);
 			if (!safe) {
-				[self finish:@"已有文件类型或权限异常。请检查下载目录。"];
+				[self finish:NSLocalizedString(@"已有文件类型或权限异常。请检查下载目录。", nil)];
 				return;
 			}
 			if (valid) {
@@ -191,13 +232,13 @@ static BOOL AnnVerifyPackage(int fd, NSDictionary *package)
 				continue;
 			}
 		} else if (errno != ENOENT) {
-			[self finish:@"无法读取已有下载。请检查存储权限。"];
+			[self finish:NSLocalizedString(@"无法读取已有下载。请检查存储权限。", nil)];
 			return;
 		}
 		if (self.cancelled) break;
 		_fd = openat(_dir, AnnStagePartial, O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC | O_RDWR, 0600);
 		if (_fd < 0) {
-			[self finish:@"无法创建下载文件。请检查可用空间和存储权限。"];
+			[self finish:NSLocalizedString(@"无法创建下载文件。请检查可用空间和存储权限。", nil)];
 			return;
 		}
 		[self requestPackage:package[@"url"]];
@@ -215,15 +256,20 @@ static BOOL AnnVerifyPackage(int fd, NSDictionary *package)
 	_queue = [[NSOperationQueue alloc] init];
 	_queue.maxConcurrentOperationCount = 1;
 	[_queue addOperationWithBlock:^{
-		self->_packages = AnnPackageManifest();
+		if (self->_irisin) {
+			NSDictionary *item = AnnIrisinPackage(self->_rootless);
+			if (item) self->_packages = @[item];
+		} else {
+			self->_packages = AnnPackageManifest();
+		}
 		if (!self->_packages) {
-			[self finish:@"组件清单缺失或无效。请检查控制应用版本。"];
+			[self finish:NSLocalizedString(@"组件清单缺失或无效。请检查控制应用版本。", nil)];
 			return;
 		}
 		for (NSDictionary *entry in self->_packages) self->_total += [entry[@"size"] longLongValue];
 		self->_dir = AnnOpenStage(YES);
 		if (self->_dir < 0 || !AnnRemoveStageFile(self->_dir, AnnStagePartial)) {
-			[self finish:@"无法安全使用下载目录。请检查存储权限。"];
+			[self finish:NSLocalizedString(@"无法安全使用下载目录。请检查存储权限。", nil)];
 			return;
 		}
 		NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
@@ -243,12 +289,12 @@ static BOOL AnnVerifyPackage(int fd, NSDictionary *package)
     completionHandler:(void (^)(NSURLRequest *))completion
 {
 	NSURL *url = request.URL;
-	if (!_completion || self.cancelled || _index != 1 || _redirected || _usingMirror || response.statusCode != 302 ||
-	    ![response.URL.absoluteString isEqualToString:AnnPackageSources[1]] ||
+	if (!_completion || self.cancelled || (!_irisin && _index != 1) || _redirected || _usingMirror || response.statusCode != 302 ||
+	    ![response.URL.absoluteString isEqualToString:_packages[_index][@"url"]] ||
 	    ![url.scheme isEqualToString:@"https"] || ![url.host isEqualToString:@"release-assets.githubusercontent.com"] ||
 	    url.user || url.password || url.port || ![request.HTTPMethod isEqualToString:@"GET"]) {
 		completion(nil);
-		[self finish:@"下载地址发生未经允许的跳转。"];
+		[self finish:NSLocalizedString(@"下载地址发生未经允许的跳转。", nil)];
 		return;
 	}
 	_redirected = YES;
@@ -272,7 +318,7 @@ static BOOL AnnVerifyPackage(int fd, NSDictionary *package)
 	if (!_completion || self.cancelled || status != 200 ||
 	    (response.expectedContentLength >= 0 && response.expectedContentLength != _size)) {
 		completion(NSURLSessionResponseCancel);
-		[self finish:status != 200 ? [NSString stringWithFormat:@"下载请求失败（HTTP %ld）。", (long)status] : @"文件大小与清单不符。"];
+		[self finish:status != 200 ? [NSString stringWithFormat:NSLocalizedString(@"下载请求失败（HTTP %ld）。", nil), (long)status] : NSLocalizedString(@"文件大小与清单不符。", nil)];
 		return;
 	}
 	completion(NSURLSessionResponseAllow);
@@ -282,7 +328,7 @@ static BOOL AnnVerifyPackage(int fd, NSDictionary *package)
 {
 	if (!_completion || self.cancelled) return;
 	if (data.length > (NSUInteger)(_size - _received)) {
-		[self finish:@"下载内容超出清单大小。"];
+		[self finish:NSLocalizedString(@"下载内容超出清单大小。", nil)];
 		return;
 	}
 	const uint8_t *source = data.bytes;
@@ -290,7 +336,7 @@ static BOOL AnnVerifyPackage(int fd, NSDictionary *package)
 		ssize_t n = write(_fd, source, left);
 		if (n < 0 && errno == EINTR) continue;
 		if (n <= 0) {
-			[self finish:@"写入失败。请检查设备的可用空间。"];
+			[self finish:NSLocalizedString(@"写入失败。请检查设备的可用空间。", nil)];
 			return;
 		}
 		source += n;
@@ -306,7 +352,7 @@ static BOOL AnnVerifyPackage(int fd, NSDictionary *package)
 	if (!_completion) return;
 	/* Retry the identical distribution file only for connection failures before
 	 * receiving bytes. A TLS, redirect or integrity failure is final. */
-	if (!self.cancelled && _index == 1 && !_usingMirror && !_received && [error.domain isEqual:NSURLErrorDomain] &&
+	if (!self.cancelled && !_irisin && _index == 1 && !_usingMirror && !_received && [error.domain isEqual:NSURLErrorDomain] &&
 	    (error.code == NSURLErrorTimedOut || error.code == NSURLErrorCannotFindHost ||
 	     error.code == NSURLErrorCannotConnectToHost || error.code == NSURLErrorDNSLookupFailed)) {
 		_usingMirror = YES;
@@ -314,17 +360,17 @@ static BOOL AnnVerifyPackage(int fd, NSDictionary *package)
 		return;
 	}
 	if (self.cancelled || error) {
-		[self finish:error.code == NSURLErrorTimedOut ? @"下载超时。" : @"下载中断。请检查网络连接。"];
+		[self finish:error.code == NSURLErrorTimedOut ? NSLocalizedString(@"下载超时。", nil) : NSLocalizedString(@"下载中断。请检查网络连接。", nil)];
 		return;
 	}
 	NSDictionary *package = _packages[_index];
 	if (_received != _size || !AnnVerifyPackage(_fd, package)) {
-		[self finish:@"文件大小或 SHA-256 校验失败。"];
+		[self finish:NSLocalizedString(@"文件大小或 SHA-256 校验失败。", nil)];
 		return;
 	}
 	if (self.cancelled || fsync(_fd) != 0 || renameat(_dir, AnnStagePartial, _dir,
 	    [package[@"name"] fileSystemRepresentation]) != 0) {
-		[self finish:@"无法保存已校验的文件。请检查设备的可用空间。"];
+		[self finish:NSLocalizedString(@"无法保存已校验的文件。请检查设备的可用空间。", nil)];
 		return;
 	}
 	close(_fd);

@@ -584,6 +584,7 @@ ann_jb_paths_init_default(struct ann_jb_paths *paths)
 	}
 	memset(paths, 0, sizeof(*paths));
 	snprintf(paths->store_dir, sizeof(paths->store_dir), "%s", ANN_JB_STORE_DIR_DEFAULT);
+	snprintf(paths->roothide_parent, sizeof(paths->roothide_parent), "%s", ANN_JB_ROOTHIDE_PARENT_DEFAULT);
 	snprintf(paths->jb_link, sizeof(paths->jb_link), "%s", ANN_JB_LINK_DEFAULT);
 	snprintf(paths->jb_flag, sizeof(paths->jb_flag), "%s", ANN_JB_FLAG_DEFAULT);
 	snprintf(paths->tweaks_flag, sizeof(paths->tweaks_flag), "%s", ANN_TWEAKS_FLAG_DEFAULT);
@@ -612,45 +613,12 @@ open_store_parent(const struct ann_jb_paths *paths, const char **name)
 	return open(parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
 }
 
-/* Only the importer publishes the version marker. A pre-existing dpkg database
- * alone cannot establish ownership for activation or removal. */
-static int
-open_managed_prefix(const struct ann_jb_paths *paths, bool staging)
-{
-	const char *name;
-	int parent = open_store_parent(paths, &name);
-	if (parent < 0) return -1;
-	struct stat st;
-	if (fstat(parent, &st) || st.st_uid != geteuid() || (st.st_mode & 0022)) {
-		close(parent);
-		errno = EACCES;
-		return -1;
-	}
-	int fd = openat(parent, staging ? "procursus.new" : name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-	int err = errno;
-	close(parent);
-	if (fd < 0) {
-		errno = err;
-		return -1;
-	}
-	int marker = openat(fd, ".annibale-bootstrap", O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
-	char version[3];
-	bool managed = marker >= 0 && !fstat(fd, &st) && st.st_uid == geteuid() && !(st.st_mode & 0022) &&
-	    !fstat(marker, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() && !(st.st_mode & 0022) &&
-	    st.st_nlink == 1 && read(marker, version, sizeof(version)) == 2 && !memcmp(version, "1\n", 2);
-	if (marker >= 0) close(marker);
-	if (!managed) {
-		close(fd);
-		errno = EEXIST;
-		return -1;
-	}
-	return fd;
-}
+#include "annibale_roothide.inc"
 
 static int
-jb_store_status(const struct ann_jb_paths *paths)
+jb_store_status(const struct ann_jb_paths *paths, enum ann_jb_layout *layout)
 {
-	int fd = open_managed_prefix(paths, false);
+	int fd = open_managed_prefix(paths, false, layout);
 	if (fd < 0) return errno;
 	struct stat st;
 	const char *const dirs[] = { "Library", "dpkg" };
@@ -752,15 +720,40 @@ count_installed_tweaks(const struct ann_jb_paths *paths)
 	return count;
 }
 
+/* System /bin links must never resolve through an unrelated /var/jb. */
+static int
+sileo_commands(const struct ann_jb_paths *paths, bool enable)
+{
+	const char *name;
+	int fd = open_store_parent(paths, &name);
+	if (fd < 0) return !enable && errno == ENOENT ? 0 : errno;
+	struct stat st;
+	int rc = 0;
+	const char link[] = "sileo-bin", target[] = "procursus/usr/bin";
+	char buf[sizeof(target)];
+	if (fstat(fd, &st) || st.st_uid != geteuid() || (st.st_mode & 0022)) rc = EACCES;
+	else {
+		ssize_t n = readlinkat(fd, link, buf, sizeof(buf));
+		if (n < 0 && errno == ENOENT) {
+			if (enable && symlinkat(target, fd, link)) rc = errno;
+		} else if (n != sizeof(target) - 1 || memcmp(buf, target, sizeof(target) - 1)) rc = EEXIST;
+		else if (!enable && unlinkat(fd, link, 0)) rc = errno;
+	}
+	close(fd);
+	return rc;
+}
+
 static int
 unlink_jb_symlink_only(const struct ann_jb_paths *paths)
 {
+	int undo = sileo_commands(paths, false);
+	if (undo) return undo;
 	/* A pre-existing installation owns its own prefix, even on a normal boot. */
 	int rc = jb_link_status(paths);
 	if (rc != 0) {
 		return (rc == ENOENT || rc == EEXIST) ? 0 : rc;
 	}
-	int fd = open_managed_prefix(paths, false);
+	int fd = open_managed_prefix(paths, false, NULL);
 	if (fd < 0) return EEXIST;
 	close(fd);
 	return unlink(paths->jb_link) == 0 ? 0 : errno;
@@ -769,17 +762,17 @@ unlink_jb_symlink_only(const struct ann_jb_paths *paths)
 static int
 link_jb_symlink(const struct ann_jb_paths *paths, bool *created)
 {
+	enum ann_jb_layout layout;
+	int status = jb_store_status(paths, &layout);
+	if (status) return status;
 	int rc = jb_link_status(paths);
-	if (rc != ENOENT) {
-		return rc;
-	}
-	if (symlink(paths->store_dir, paths->jb_link) != 0) {
-		return errno;
-	}
-	if (created != NULL) {
-		*created = true;
-	}
-	return 0;
+	if (layout == ANN_JB_ROOTHIDE) return rc == ENOENT ? sileo_commands(paths, false) : EEXIST;
+	if (rc != 0 && rc != ENOENT) return rc;
+	if (rc == ENOENT && symlink(paths->store_dir, paths->jb_link)) return errno;
+	int err = sileo_commands(paths, layout == ANN_JB_SILEO);
+	if (rc == ENOENT && err) (void)unlink_jb_symlink_only(paths);
+	if (created) *created = rc == ENOENT;
+	return err;
 }
 
 #include "annibale_directory.inc"
@@ -796,14 +789,14 @@ ann_jb_query_state(const struct ann_jb_paths *paths, bool boot_safemode,
 		return;
 	}
 	out->jb_enabled = is_regular_file(paths->jb_flag);
-	int status = jb_store_status(paths);
+	int status = jb_store_status(paths, &out->layout);
 	out->jb_present = status == 0;
 	int link_status = jb_link_status(paths);
-	out->jb_linked = out->jb_present && link_status == 0;
+	out->jb_linked = out->jb_present && out->layout != ANN_JB_ROOTHIDE && link_status == 0;
 	out->jb_conflict = (link_status != ENOENT && !out->jb_linked) || (status != 0 && status != ENOENT);
 	out->directory = directory_state(paths);
 	if (out->directory == ANN_JB_DIR_EMPTY) out->jb_conflict = false;
-	out->injector_installed = out->jb_present && injector_readable(paths);
+	out->injector_installed = out->jb_present && out->layout != ANN_JB_ROOTHIDE && injector_readable(paths);
 	out->tweaks_enabled = out->jb_enabled && is_regular_file(paths->tweaks_flag);
 	out->tweaks_effective = out->jb_linked && out->tweaks_enabled &&
 	    out->injector_installed && !boot_safemode && !crash_safemode;
@@ -824,7 +817,7 @@ ann_jb_reconcile_boot(const struct ann_jb_paths *paths, bool boot_safemode)
 	ssize_t n = readlink(paths->jb_link, target, sizeof(target));
 	size_t len = strlen(paths->store_dir);
 	if (n == (ssize_t)(len + 4) && !memcmp(target, paths->store_dir, len) && !memcmp(target + len, ".new", 4)) {
-		int fd = open_managed_prefix(paths, true);
+		int fd = open_managed_prefix(paths, true, NULL);
 		if (fd < 0) return EEXIST;
 		close(fd);
 		if (unlink(paths->jb_link) != 0) return errno;
@@ -832,7 +825,7 @@ ann_jb_reconcile_boot(const struct ann_jb_paths *paths, bool boot_safemode)
 	if (boot_safemode || !enabled) {
 		return unlink_jb_symlink_only(paths);
 	}
-	int status = jb_store_status(paths);
+	int status = jb_store_status(paths, NULL);
 	if (status != 0) {
 		int rc = unlink_jb_symlink_only(paths);
 		return rc != 0 ? rc : status;
@@ -859,8 +852,6 @@ ann_jb_set_enabled(const struct ann_jb_paths *paths, bool enabled, bool boot_saf
 	if (boot_safemode) {
 		return EPERM;
 	}
-	int status = jb_store_status(paths);
-	if (status) return status;
 	bool created = false;
 	int rc = link_jb_symlink(paths, &created);
 	if (rc != 0) {
@@ -891,7 +882,7 @@ ann_jb_set_tweaks_enabled(const struct ann_jb_paths *paths, bool enabled)
 	if (!is_regular_file(paths->jb_flag)) {
 		return EPERM;
 	}
-	if (jb_store_status(paths) || jb_link_status(paths) || !injector_readable(paths)) {
+	if (jb_store_status(paths, NULL) || jb_link_status(paths) || !injector_readable(paths)) {
 		return ENOENT;
 	}
 	const char body[] = "enabled\n";
@@ -941,8 +932,15 @@ ann_jb_wipe(const struct ann_jb_paths *paths)
 	if (is_regular_file(paths->jb_flag) || is_regular_file(paths->tweaks_flag) || jb_link_status(paths) != ENOENT) {
 		return EBUSY;
 	}
-	int status = jb_store_status(paths);
+	int status = jb_store_status(paths, NULL);
 	if (status) return status == ENOENT ? 0 : status;
+	int rh_parent = -1;
+	char rh_name[32];
+	if (scan_roothide_parent(paths, &rh_parent, rh_name) == 0) {
+		int rc = rm_tree_nofollow(rh_parent, rh_name, 0);
+		close(rh_parent);
+		return rc;
+	}
 	const char *name;
 	int fd = open_store_parent(paths, &name);
 	if (fd < 0) return errno == ENOENT ? 0 : errno;

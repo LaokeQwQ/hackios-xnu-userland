@@ -133,9 +133,9 @@ static int m_read_serial(void *op, char *buf, size_t cap) {
 	return 0;
 }
 
-static int m_packages(void *op, bool install) {
+static int m_packages(void *op, const char *action) {
 	struct mock_env *m = op;
-	if (install) m->installs++;
+	if (strcmp(action, "remove")) m->installs++;
 	else m->removals++;
 	return m->package_rc;
 }
@@ -304,6 +304,24 @@ static void test_safemode_boot_and_rpc(const char *tmp) {
 	close(sockets[0]); close(sockets[1]);
 	assert(ann_jb_set_enabled(&ctx.jb_paths, false, false) == 0);
 
+	/* Layout selection controls both the prefix and Sileo's system command links. */
+	char command_dir[640], target_dir[640];
+	snprintf(command_dir, sizeof(command_dir), "%s/annibale-jb/sileo-bin", tmp);
+	struct stat link_stat;
+	assert(lstat(command_dir, &link_stat) < 0 && errno == ENOENT);
+	for (int version = 2; version <= 3; ++version) {
+		write_file(fpath, version == 2 ? "2\n" : "3\n");
+		assert(ann_jb_set_enabled(&ctx.jb_paths, true, false) == 0);
+		assert(ann_jb_reconcile_boot(&ctx.jb_paths, false) == 0);
+		ann_settingsd_handle_request(&ctx, "GET_STATE", resp, sizeof(resp));
+		assert(strstr(resp, version == 2 ? "jb_layout=2" : "jb_layout=3"));
+		assert(strstr(resp, version == 2 ? "jb_linked=1" : "jb_linked=0"));
+		assert(strstr(resp, "jb_conflict=0") && strstr(resp, "jb_enabled=1"));
+		assert(lstat(command_dir, &link_stat) < 0 && errno == ENOENT);
+		assert(ann_jb_set_enabled(&ctx.jb_paths, false, false) == 0);
+	}
+	write_file(fpath, "1\n");
+
 	/* 1. Normal boot: zero NVRAM clear, replays custom sysctl, jb defaults OFF. */
 	snprintf(env.bootargs, sizeof(env.bootargs), "pcie=10 wifi_awdl=1");
 	assert(ann_settingsd_load_and_apply_boot(&ctx) == 0);
@@ -317,6 +335,9 @@ static void test_safemode_boot_and_rpc(const char *tmp) {
 
 	ann_settingsd_handle_request(&ctx, "SET_JB 1", resp, sizeof(resp));
 	assert(strstr(resp, "OK jb_enabled=1 jb_present=1 jb_linked=1") != NULL);
+	ssize_t link_bytes = readlink(command_dir, target_dir, sizeof(target_dir));
+	assert(link_bytes == (ssize_t)strlen("procursus/usr/bin"));
+	assert(!memcmp(target_dir, "procursus/usr/bin", (size_t)link_bytes));
 
 	ann_settingsd_handle_request(&ctx, "SET_TWEAKS 1", resp, sizeof(resp));
 	assert(strstr(resp, "injector_missing") != NULL);
@@ -492,6 +513,7 @@ static void test_safemode_boot_and_rpc(const char *tmp) {
 	/* Disable /var/jb preserves user packages, disables tweaks, and strips dynamic targets. */
 	ann_settingsd_handle_request(&ctx, "SET_JB 0", resp, sizeof(resp));
 	assert(strstr(resp, "OK jb_enabled=0 jb_present=1 jb_linked=0 tweaks_enabled=0") != NULL);
+	assert(lstat(command_dir, &link_stat) < 0 && errno == ENOENT);
 	assert(strstr(env.exec_inject, "libannibale-tweaks.dylib") == NULL);
 	snprintf(fpath, sizeof(fpath), "%s/user-pkg.txt", ctx.jb_paths.store_dir);
 	assert(access(fpath, F_OK) == 0);
@@ -641,6 +663,70 @@ static void test_legacy_directory(const char *tmp) {
 }
 #endif
 
+static void test_roothide_managed_root(const char *tmp) {
+	struct ann_daemon_ctx ctx;
+	struct mock_env env;
+	memset(&env, 0, sizeof(env));
+	ann_daemon_ctx_init(&ctx);
+	snprintf(ctx.plist_path, sizeof(ctx.plist_path), "%s/rh-settings.plist", tmp);
+	snprintf(ctx.sm_state_path, sizeof(ctx.sm_state_path), "%s/rh-sb.state", tmp);
+	snprintf(ctx.sm_active_path, sizeof(ctx.sm_active_path), "%s/rh-sm.active", tmp);
+	snprintf(ctx.jb_paths.store_dir, sizeof(ctx.jb_paths.store_dir), "%s/rh-jb/procursus", tmp);
+	snprintf(ctx.jb_paths.roothide_parent, sizeof(ctx.jb_paths.roothide_parent), "%s/rh-containers", tmp);
+	snprintf(ctx.jb_paths.jb_link, sizeof(ctx.jb_paths.jb_link), "%s/rh-var-jb", tmp);
+	snprintf(ctx.jb_paths.jb_flag, sizeof(ctx.jb_paths.jb_flag), "%s/rh-jb.enabled", tmp);
+	snprintf(ctx.jb_paths.tweaks_flag, sizeof(ctx.jb_paths.tweaks_flag), "%s/rh-tweaks.enabled", tmp);
+	snprintf(ctx.jbd.allow_file, sizeof(ctx.jbd.allow_file), "%s/rh-jbd.allow", tmp);
+	ctx.ops.opaque = &env;
+	ctx.ops.manage_packages = m_packages;
+
+	char dir[640], rh[640], uuid_app[640], fpath[768], resp[1024];
+	snprintf(dir, sizeof(dir), "%s/rh-jb", tmp); assert(mkdir(dir, 0755) == 0);
+	assert(mkdir(ctx.jb_paths.roothide_parent, 0755) == 0);
+	/* Unrelated UUID app container must never be treated as RootHide or wiped. */
+	snprintf(uuid_app, sizeof(uuid_app), "%s/D1BE64F9-CCD1-415A-A55A-B693BEB15CFA", ctx.jb_paths.roothide_parent);
+	assert(mkdir(uuid_app, 0755) == 0);
+	snprintf(fpath, sizeof(fpath), "%s/keep.txt", uuid_app);
+	write_file(fpath, "user app");
+
+	ann_settingsd_handle_request(&ctx, "GET_STATE", resp, sizeof(resp));
+	assert(strstr(resp, "jb_present=0") && strstr(resp, "jb_conflict=0") && strstr(resp, "jb_layout=0"));
+
+	/* Unmanaged .jbroot-<16HEX> (no .annibale-bootstrap) must report conflict. */
+	snprintf(rh, sizeof(rh), "%s/.jbroot-000114514191980C", ctx.jb_paths.roothide_parent);
+	assert(mkdir(rh, 0755) == 0);
+	ann_settingsd_handle_request(&ctx, "GET_STATE", resp, sizeof(resp));
+	assert(strstr(resp, "jb_present=0") && strstr(resp, "jb_conflict=1"));
+
+	/* Managed RootHide root (.annibale-bootstrap=3 + Library/dpkg/status). */
+	snprintf(fpath, sizeof(fpath), "%s/.annibale-bootstrap", rh);
+	write_file(fpath, "3\n");
+	snprintf(dir, sizeof(dir), "%s/Library", rh); assert(mkdir(dir, 0755) == 0);
+	snprintf(dir, sizeof(dir), "%s/Library/dpkg", rh); assert(mkdir(dir, 0755) == 0);
+	snprintf(fpath, sizeof(fpath), "%s/Library/dpkg/status", rh);
+	write_file(fpath, "Package: wiki.qaq.irisin\nStatus: install ok installed\n\n");
+
+	ann_settingsd_handle_request(&ctx, "GET_STATE", resp, sizeof(resp));
+	assert(strstr(resp, "jb_present=1") && strstr(resp, "jb_layout=3") && strstr(resp, "jb_linked=0") && strstr(resp, "jb_conflict=0"));
+	assert(ann_jb_set_enabled(&ctx.jb_paths, true, false) == 0);
+	assert(ann_jb_reconcile_boot(&ctx.jb_paths, false) == 0);
+	assert(access(ctx.jb_paths.jb_link, F_OK) < 0 && errno == ENOENT);
+
+	/* Both procursus and .jbroot- present simultaneously must report conflict. */
+	assert(mkdir(ctx.jb_paths.store_dir, 0755) == 0);
+	ann_settingsd_handle_request(&ctx, "GET_STATE", resp, sizeof(resp));
+	assert(strstr(resp, "jb_conflict=1"));
+	assert(rmdir(ctx.jb_paths.store_dir) == 0);
+
+	/* WIPE_JB removes only the managed .jbroot- dir and preserves UUID app container. */
+	ann_settingsd_handle_request(&ctx, "WIPE_JB", resp, sizeof(resp));
+	assert(strstr(resp, "OK wiped=1") != NULL);
+	assert(access(rh, F_OK) < 0 && errno == ENOENT);
+	snprintf(fpath, sizeof(fpath), "%s/keep.txt", uuid_app);
+	assert(access(fpath, F_OK) == 0);
+	puts("  [PASS] managed RootHide .jbroot-<16HEX> lifecycle, conflict checks, and safe wipe");
+}
+
 int main(int argc, char **argv) {
 	assert(argc == 2);
 	(void)ann_settingsd_bind_socket;
@@ -650,6 +736,7 @@ int main(int argc, char **argv) {
 #ifdef __APPLE__
 	test_legacy_directory(argv[1]);
 #endif
+	test_roothide_managed_root(argv[1]);
 	return 0;
 }
 '''

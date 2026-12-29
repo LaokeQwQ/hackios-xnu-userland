@@ -31,12 +31,13 @@ enum scenario_id {
     THREE_CONTAINERS,
     MISSING_CRYPTEX,
     BIND_FAILURE,
+    XPC_FAILURE,
     SWITCH_FAILURE,
     ROOT_FAILURE,
     HELPER_FAILURE,
     GROUP_FAILURE,
     SCENARIO_COUNT,
-    STAGE_MOUNT, STAGE_BIND, STAGE_EXEC
+    STAGE_MOUNT, STAGE_BIND, STAGE_FLASH, STAGE_RAM_MISSING, STAGE_EXEC
 };
 static int scenario, switches, binds, xpc_bound, synths, cryptexes;
 static char created[12][128];
@@ -52,6 +53,11 @@ static void expect(int index, const char *stage, int number) {
 static int fake_lstat(const char *p, struct stat *s) {
     memset(s, 0, sizeof(*s));
     s->st_mode = S_IFDIR;
+    if (((scenario == STAGE_FLASH || scenario == STAGE_RAM_MISSING) && !strcmp(p, "/System/Library/xpc")) ||
+        (scenario == STAGE_RAM_MISSING && !strcmp(p, "/flash"))) {
+        errno = ENOENT;
+        return -1;
+    }
     if (scenario == GROUP_FAILURE && !strcmp(p, "/flash/private/preboot")) s->st_mode = S_IFREG;
     if (!strcmp(p, "/fw") || !strcmp(p, "/jb-bin") || strstr(p, "AnnibaleMetal.bundle")) {
         errno = ENOENT;
@@ -73,6 +79,13 @@ static int fake_lstat(const char *p, struct stat *s) {
 static int fake_mount(const char *type, const char *to, int flags, void *data) {
     (void)flags;
     if (scenario >= STAGE_MOUNT) {
+        if (!strcmp(to, "/System/Library/xpc")) {
+            xpc_bound++;
+            if (scenario == STAGE_FLASH || scenario == STAGE_RAM_MISSING) {
+                errno = ENOENT;
+                return -1;
+            }
+        }
         int fail = !strcmp(type, "apfs") ? scenario == STAGE_MOUNT : scenario == STAGE_BIND;
         errno = fail ? EACCES : 0;
         return fail ? -1 : 0;
@@ -95,6 +108,10 @@ static int fake_mount(const char *type, const char *to, int flags, void *data) {
     binds++;
     if (strstr(to, "/xpc"))
         xpc_bound++;
+    if (scenario == XPC_FAILURE && !strcmp(to, "/flash/System/Library/xpc")) {
+        errno = ENOENT;
+        return -1;
+    }
     if ((scenario == BIND_FAILURE && strstr(to, "NanoLaunchDaemons")) ||
         (scenario == GROUP_FAILURE && (strstr(to, "LaunchDaemons") || strstr(to, "VideoEncoders")))) {
         errno = EIO;
@@ -148,7 +165,11 @@ static ssize_t fake_read(int fd, void *buf, size_t n) {
     script += len;
     return len;
 }
-static int fake_exec(void) { ++execs; errno = ENOEXEC; return -1; }
+static int fake_exec(void) {
+    ++execs;
+    errno = scenario == STAGE_FLASH ? EACCES : ENOEXEC;
+    return -1;
+}
 static int fake_halt(int flags) { assert(flags == 8); ++halts; return -1; }
 static ssize_t fake_entries(int f, char *b, size_t n, off_t *p) {
     (void)f;
@@ -197,16 +218,22 @@ int main(void) {
     assert(errno == EIO);
     expect(0, "test errno", EIO);
     for (scenario = STAGE_MOUNT; scenario <= STAGE_EXEC; ++scenario) {
-        reported = execs = halts = 0;
+        reported = execs = halts = xpc_bound = 0;
         assert(stage0(0, NULL, NULL) == 1 && halts == 1);
         assert(execs == (scenario != STAGE_MOUNT));
-        assert(reported == (scenario == STAGE_BIND ? 3 : 1));
+        assert(xpc_bound == (scenario != STAGE_MOUNT && scenario != STAGE_FLASH));
         if (scenario == STAGE_BIND) {
+            assert(reported == 3);
             expect(0, "stage0.jobs errno", EACCES);
             expect(1, "stage0.xpc errno", EACCES);
+        } else if (scenario == STAGE_RAM_MISSING) {
+            assert(reported == 2);
+            expect(0, "stage0.xpc errno", ENOENT);
+        } else {
+            assert(reported == 1);
         }
         if (scenario == STAGE_MOUNT) expect(0, "stage0.mount errno", EACCES);
-        else expect(reported-1, "stage0.exec errno", ENOEXEC);
+        else expect(reported-1, "stage0.exec errno", scenario == STAGE_FLASH ? EACCES : ENOEXEC);
     }
     base = "/annibale";
     for (scenario = SINGLE_CONTAINER; scenario < SCENARIO_COUNT; scenario++) {
@@ -226,7 +253,10 @@ int main(void) {
         }
         assert(reported == expected);
         if (scenario == ROOT_FAILURE) expect(0, "init.flash.mount errno", EIO);
-        if (scenario == BIND_FAILURE) expect(0, "init.flash.jobs failures", 1);
+        if (scenario == BIND_FAILURE || scenario == XPC_FAILURE) {
+            expect(0, "init.flash.jobs failures", 1);
+            assert(!switches);
+        }
         if (scenario == SWITCH_FAILURE) expect(0, "init.flash.switch errno", EIO);
         if (scenario == MISSING_CRYPTEX) {
             expect(0, "init.flash.cryptex.os errno", EINVAL);
@@ -239,7 +269,7 @@ int main(void) {
             assert(synths == 2);
         if (scenario == THREE_CONTAINERS)
             assert(cryptexes == 2);
-        if (scenario == BIND_FAILURE || scenario == ROOT_FAILURE)
+        if (scenario == ROOT_FAILURE)
             assert(switches == 0);
     }
     reported = 0;
@@ -262,7 +292,7 @@ int main(void) {
     pid = 2; script = "exec /test-job\n";
     run_rc("/test-rc");
     assert(execs == 3 && !reported);
-    puts("PASS: stage0, eight flash_root scenarios and bounded PID 1 failure reports");
+    puts("PASS: stage0, nine flash_root scenarios and bounded PID 1 failure reports");
 }
 '''
 

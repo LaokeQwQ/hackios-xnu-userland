@@ -19,7 +19,7 @@
 - (void)viewDidLoad
 {
 	[super viewDidLoad];
-	self.title = GroupTitles[ANN_GROUP_POWER_HUD];
+	self.title = GroupTitle(ANN_GROUP_POWER_HUD);
 	self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
 	_telemetry = [[AnnibaleSettingsClient sharedClient] readLiveTelemetry];
 }
@@ -55,9 +55,9 @@
 		(void)reboot;
 		if (!ok && msg.length > 0) {
 			sw.on = !sw.isOn;
-			UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"无法切换供电模式"
+			UIAlertController *ac = [UIAlertController alertControllerWithTitle:NSLocalizedString(@"无法切换供电模式", nil)
 			    message:msg preferredStyle:UIAlertControllerStyleAlert];
-			[ac addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+			[ac addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"好", nil) style:UIAlertActionStyleDefault handler:nil]];
 			[self presentViewController:ac animated:YES completion:nil];
 		} else {
 			[self pollTelemetry];
@@ -73,12 +73,12 @@
 
 - (NSString *)tableView:(__unused UITableView *)tableView titleForHeaderInSection:(NSInteger)section
 {
-	return section == 0 ? @"充电控制" : @"电池与供电状态";
+	return section == 0 ? NSLocalizedString(@"充电控制", nil) : NSLocalizedString(@"电池与供电状态", nil);
 }
 
 - (NSString *)tableView:(__unused UITableView *)tableView titleForFooterInSection:(NSInteger)section
 {
-	return section == 0 ? @"仅电池供电会暂停 USB 充电，重启后自动恢复。" : nil;
+	return section == 0 ? NSLocalizedString(@"仅电池供电会暂停 USB 充电，重启后自动恢复。", nil) : nil;
 }
 
 - (NSInteger)tableView:(__unused UITableView *)tableView numberOfRowsInSection:(NSInteger)section
@@ -98,8 +98,8 @@
 		    ? _telemetry.batteryOnly
 		    : ([client valueForID:ANN_SET_BATTERY_ONLY] != 0);
 		UIListContentConfiguration *cfg = [cell defaultContentConfiguration];
-		cfg.text = @"仅电池供电（暂停充电）";
-		cfg.secondaryText = liveBatOnly ? @"已暂停 USB 充电" : @"允许 USB 充电";
+		cfg.text = NSLocalizedString(@"仅电池供电（暂停充电）", nil);
+		cfg.secondaryText = liveBatOnly ? NSLocalizedString(@"已暂停 USB 充电", nil) : NSLocalizedString(@"允许 USB 充电", nil);
 		cfg.secondaryTextProperties.color = UIColor.secondaryLabelColor;
 		cell.contentConfiguration = cfg;
 		UISwitch *sw = [[UISwitch alloc] init];
@@ -116,13 +116,13 @@
 
 	switch (indexPath.row) {
 	case 0:
-		cfg.text = @"供电状态与电量";
+		cfg.text = NSLocalizedString(@"供电状态与电量", nil);
 		cfg.secondaryText = (_telemetry.batteryPresent && _telemetry.socPct >= 0)
 		    ? [NSString stringWithFormat:@"%@ · %d%%", [_telemetry powerBadgeText], _telemetry.socPct]
-		    : @"暂无读数";
+		    : NSLocalizedString(@"暂无读数", nil);
 		break;
 	case 1: {
-		cfg.text = @"电池净功率 / 电流";
+		cfg.text = NSLocalizedString(@"电池净功率 / 电流", nil);
 		double watts = [_telemetry netPowerWatts];
 		cfg.secondaryText = (_telemetry.currentValid && _telemetry.voltageMv > 0)
 		    ? [NSString stringWithFormat:@"%+.2f W (%+d mA)", watts, _telemetry.currentMa]
@@ -130,22 +130,22 @@
 		break;
 	}
 	case 2:
-		cfg.text = @"电池电压 / 温度";
+		cfg.text = NSLocalizedString(@"电池电压 / 温度", nil);
 		cfg.secondaryText = (_telemetry.voltageMv > 0 && _telemetry.tempC > -273)
 		    ? [NSString stringWithFormat:@"%.3f V · %d°C", (double)_telemetry.voltageMv / 1000.0, _telemetry.tempC]
 		    : @"--";
 		break;
 	case 3: {
-		cfg.text = @"电量计健康度";
+		cfg.text = NSLocalizedString(@"电量计健康度", nil);
 		cfg.secondaryText = [_telemetry batteryGaugeText];
 		break;
 	}
 	case 4:
-		cfg.text = @"背光温控上限";
-		cfg.secondaryText = _telemetry.backlightCapText.length > 0 ? _telemetry.backlightCapText : @"未限幅";
+		cfg.text = NSLocalizedString(@"背光温控上限", nil);
+		cfg.secondaryText = _telemetry.backlightCapText.length > 0 ? _telemetry.backlightCapText : NSLocalizedString(@"未限幅", nil);
 		break;
 	default:
-		cfg.text = @"充电器详情";
+		cfg.text = NSLocalizedString(@"充电器详情", nil);
 		cfg.secondaryText = _telemetry.chargerStateText;
 		break;
 	}

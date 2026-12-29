@@ -85,6 +85,7 @@ pixel_format_refusal(unsigned f)
 struct rwa_surface_import {
    int id;
    unsigned offset, row_bytes, kms_handle;
+   bool padded;
 };
 
 /*
@@ -151,7 +152,7 @@ texture_make(struct rwa_device *device, const struct rwa_texture_shape *shape,
              const struct rwa_surface_import *import, char *why, size_t why_size);
 
 static struct rwa_texture *
-texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shape,
+texture_allocate(struct rwa_device *device, const struct rwa_texture_shape *shape,
                  const struct rwa_surface_import *import, char *why, size_t why_size)
 {
    char reason[1024] = "", described[256];
@@ -714,6 +715,10 @@ texture_make(struct rwa_device *device, const struct rwa_texture_shape *shape,
          return NULL;
       }
 
+#ifdef PIPE_RESOURCE_FLAG_FD_PADDED_IOSURFACE
+      if (import->padded)
+         templ.flags |= PIPE_RESOURCE_FLAG_FD_PADDED_IOSURFACE;
+#endif
       texture->res = device->screen->resource_from_handle(device->screen, &templ, &whandle,
                                                           PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE);
       if (!texture->res) {
@@ -741,7 +746,15 @@ texture_make(struct rwa_device *device, const struct rwa_texture_shape *shape,
       free(texture);
       return NULL;
    }
-   return texture_start_zeroed(device, texture);
+   return texture;
+}
+
+static struct rwa_texture *
+texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shape,
+                 const struct rwa_surface_import *import, char *why, size_t why_size)
+{
+   struct rwa_texture *t = texture_allocate(device, shape, import, why, why_size);
+   return t && !import ? texture_start_zeroed(device, t) : t;
 }
 
 struct rwa_texture *
@@ -749,6 +762,53 @@ rwa_texture_create(struct rwa_device *device, const struct rwa_texture_shape *sh
                    char *why, size_t why_size)
 {
    return texture_of_shape(device, shape, NULL, why, why_size);
+}
+
+/* Count logical colour bytes. Compression, padding and actual bus traffic are not measured here. */
+enum memoryless_event { ML_DEFER, ML_EAGER, ML_PASS, ML_FALLBACK };
+
+static void
+memoryless_trace(const struct rwa_texture *t, enum memoryless_event event)
+{
+   if (!t->trace_zero)
+      return;
+   static const char *const names[] = { "defer", "eager", "pass", "fallback" };
+   static struct { uint64_t count, bytes; } events[4];
+   RWA_LOCKED;
+   uint64_t count = ++events[event].count;
+   events[event].bytes += (uint64_t)t->res->width0 * t->res->height0 *
+                          util_format_get_blocksize(t->res->format);
+   if (count <= 8 || count % 64 == 0)
+      printf("rwa memoryless: %s count=%llu bytes=%llu at=%llu\n", names[event],
+             (unsigned long long)count, (unsigned long long)events[event].bytes,
+             (unsigned long long)device_us());
+}
+
+struct rwa_texture *
+rwa_texture_create_memoryless(struct rwa_device *device, const struct rwa_texture_shape *shape,
+                              char *why, size_t why_size)
+{
+   struct rwa_texture *t = texture_allocate(device, shape, NULL, why, why_size);
+   if (!t)
+      return NULL;
+   if (device->software || !device->pipe->clear_texture || !device->pipe->clear ||
+       !(t->res->bind & PIPE_BIND_RENDER_TARGET) || shape->type != RWA_TYPE_2D ||
+       util_format_get_nr_components(t->res->format) != 4 ||
+       shape->sample_count != 1 || shape->mip_levels != 1 || shape->array_length != 1 ||
+       (shape->usage != RWA_USAGE_RENDER_TARGET &&
+        shape->usage != (RWA_USAGE_RENDER_TARGET | RWA_USAGE_SHADER_READ)))
+      return texture_start_zeroed(device, t);
+
+   const char *mode = getenv("RWA_MEMORYLESS_TRACE");
+   bool eager = mode && !strcmp(mode, "eager");
+   t->trace_zero = eager || (mode && !strcmp(mode, "1"));
+   if (eager) {
+      memoryless_trace(t, ML_EAGER);
+      return texture_start_zeroed(device, t);
+   }
+   t->pending_zero = true;
+   memoryless_trace(t, ML_DEFER);
+   return t;
 }
 
 struct rwa_texture *
@@ -771,5 +831,17 @@ rwa_texture_from_surface(struct rwa_device *device, const struct rwa_texture_sha
    const struct rwa_surface_import import = {
       .id = surface_id, .offset = offset, .row_bytes = row_bytes };
 
+   return texture_of_shape(device, shape, &import, why, why_size);
+}
+
+struct rwa_texture *
+rwa_texture_from_padded_surface(struct rwa_device *device, const struct rwa_texture_shape *shape,
+                                int surface_id, unsigned offset, unsigned row_bytes, char *why,
+                                size_t why_size)
+{
+   if (surface_id <= 0 || offset || (row_bytes % 64))
+      return rwa_texture_from_surface(device, shape, surface_id, offset, row_bytes, why, why_size);
+   const struct rwa_surface_import import = {
+      .id = surface_id, .row_bytes = row_bytes, .padded = true };
    return texture_of_shape(device, shape, &import, why, why_size);
 }
