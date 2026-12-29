@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.annibale.mtpd</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/annibale/bin/annibale_mtpd</string>
+	</array>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>ANNIBALE_MTP_FULL_MOBILE</key>
+		<string>1</string>
+	</dict>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>PathState</key>
+		<dict>
+			<key>/dev/annibale-mtp</key>
+			<true/>
+		</dict>
+	</dict>
+	<key>ProcessType</key>
+	<string>Adaptive</string>
+	<key>StandardErrorPath</key>
+	<string>/private/var/log/annibale_mtpd.log</string>
+</dict>
+</plist>

@@ -269,6 +269,24 @@ TARGETS = [
         "sources": ["src/apps/annibale_remoted.c"],
         "flags": ["-O1", "-Wall", "-Wextra", "-Werror", "-framework", "CoreFoundation", "-framework", "IOKit", "-lz"],
     },
+    {
+        "name": "annibale_mtpd",
+        "type": "exe",
+        "sources": ["src/services/annibale_mtpd.c"],
+        "flags": ["-Os", "-Wall", "-Wextra", "-Werror", f"-iquote{IRIS_SYS_DIR.parent / 'dev' / 'annibale'}"],
+    },
+    {
+        "name": "annibale_accountctl",
+        "type": "exe",
+        "sources": ["src/services/annibale_accountctl.c"],
+        "flags": ["-Os", "-Wall", "-Wextra", "-Werror"],
+    },
+    {
+        "name": "annibale_fpdec",
+        "type": "exe",
+        "sources": ["src/services/annibale_fpdec.c"],
+        "flags": ["-O2", "-Wall", "-Wextra", "-Werror"],
+    },
     {"name": "svcprobe", "type": "exe", "sources": ["src/tests/svcprobe.c"], "flags": ["-O1"]},
     {
         "name": "keychain_test",
@@ -384,6 +402,20 @@ TARGETS = [
         "install_name": "/annibale/lib/libannibale-fairplay.dylib",
         "sources": ["src/inject/inject_fairplay.c"],
         "flags": ["-O2", "-framework", "CoreFoundation", "-framework", "IOKit", "-framework", "Security", "-lMobileGestalt"],
+    },
+    {
+        "name": "libannibale-store26.dylib",
+        "type": "dylib",
+        "install_name": "/annibale/lib/libannibale-store26.dylib",
+        "sources": ["src/inject/inject_store26.m"],
+        "flags": ["-Os", "-fobjc-arc", "-fblocks", "-Wall", "-Wextra", "-Werror", "-framework", "Foundation", "-framework", "CoreFoundation", "-framework", "Security", "-lobjc"],
+    },
+    {
+        "name": "libannibale-fp26.dylib",
+        "type": "dylib",
+        "install_name": "/annibale/lib/libannibale-fp26.dylib",
+        "sources": ["src/inject/inject_fp26.c"],
+        "flags": ["-Os", "-Wall", "-Wextra", "-Werror", "-lobjc"],
     },
     {
         "name": "libBKDM1.dylib",

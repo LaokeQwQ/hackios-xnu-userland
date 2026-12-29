@@ -29,6 +29,15 @@ and the remaining startup triggers are removed. Left out: jobs without Mach serv
 ever start them), jobs whose program will not be there at run time, and those in DENY, which
 drive hardware that is not there or do things nobody wants here.
 
+POWERLOG_TRIAL=1 lets --rest retain 23G90 battery source and service notifications plus
+the full PowerLog service's conditional path. The light service stays Mach-on-demand;
+the packager excludes it when the trial is off. No new periodic jobs are scheduled.
+
+ACCOUNT_EVENTS=1 keeps the original local lock state, first unlock, media
+account change and return-from-airplane-mode notifications on 23G90. ALLOW
+containing bluetooth keeps the local Bluetooth daemon start subscriptions.
+Neither option synthesizes events, adds discovery or starts login requests.
+
 SCREEN_TIME_EVENTS=1 is an opt-in experiment for --rest. Keep the stock Screen Time and
 Managed Settings post-install migrations and managed-settings changes, plus native activity registration and clock-change notifications.
 It does not admit any extra jobs: dmd still needs ALLOW=com.apple.dmd (as in the K90 packager).
@@ -170,7 +179,7 @@ DENY = ('watchdog', 'wifi', 'WiFi', 'bluetooth', 'BTServer', 'softwareupdate',
         'obliterat', 'storage_mounter', 'com.apple.fud', 'sepd', 'seputil', 'ReportCrash',
         'lockdown', 'audio', 'jetsamproperties',
         'purplebuddy', 'restore', 'usb', 'dockaccessoryd',
-        'bird',
+        # bird is enabled on-demand for native iCloud Drive / FPFS.
         # these start, crash and are asked for again, over and over. (aggregated, which was among them, is where
         # iOS 16 keeps its power log -- com.apple.powerlog.plxpclogger.xpc and the rest -- that Settings > Battery
         # waits for; it now runs through a session.)
@@ -246,6 +255,8 @@ if '--root-volume' in args:
 args = [a for a in args if a != '--rest']
 src_root, dest, labels = args[0], args[1], args[2:]
 oslog = os.environ.get('OSLOG', '').split()
+account_events = os.environ.get('ACCOUNT_EVENTS') == '1'
+powerlog_trial = os.environ.get('POWERLOG_TRIAL') == '1'
 screen_time_events = os.environ.get('SCREEN_TIME_EVENTS') == '1'
 usb_device_events = os.environ.get('USB_DEVICE_EVENTS') == '1'
 src = f'{src_root}/System/Library/LaunchDaemons'
@@ -383,6 +394,66 @@ def usb_host_event(job):
             or match.get('IOPropertyMatch') != {'AppleUSBCableType': 'USBHost'}):
         raise ValueError('unexpected USBHost matching criteria')
     return {topic: {name: match}}
+
+
+# Use only battery source/health notifications declared by these two jobs on
+# 23G90. Do not restore generic user activity, setup or analytics triggers.
+POWER_NOTIFICATIONS = {
+    'com.apple.PowerUIAgent': ('com.apple.powerlog.batteryServiceNotification',
+                               'com.apple.system.powersources.source',
+                               'com.apple.system.powermanagement.poweradapter'),
+    'com.apple.batteryintelligenced': ('com.apple.system.powersources.source',
+                                      'com.apple.system.powersources.chargingiconography'),
+}
+
+
+# Keep local wakeups, not remote discovery, background sync or login state.
+# Each name must have already been declared by its owner in the stock job.
+ACCOUNT_NOTIFICATIONS = {
+    'com.apple.akd': ('com.apple.springboard.lockstate', 'com.apple.mobile.keybagd.lock_status'),
+    'com.apple.appleaccountd': ('com.apple.mobile.keybagd.first_unlock',),
+    'com.apple.amsaccountsd': ('com.apple.AppleMediaServices.accountCachedData.dataUpdated',
+                               'com.apple.AppleMediaServices.activeicloudaccountchanged'),
+}
+
+
+def matched_notifications(events, names):
+    topic = 'com.apple.notifyd.matching'
+    source = events.get(topic)
+    if not isinstance(source, dict):
+        return {}
+    found = {name: source[name] for name in names if source.get(name) == {'Notification': name}}
+    return {topic: found} if found else {}
+
+
+def account_triggers(label, events):
+    """Retain only the stock local lifecycle and clock wakeups for the current job."""
+    if label != 'com.apple.timed':
+        return matched_notifications(events, ACCOUNT_NOTIFICATIONS.get(label, ()))
+    topic, name = 'com.apple.systemconfiguration', 'airplane mode changed'
+    entries = events.get(topic)
+    event = entries.get(name) if isinstance(entries, dict) else None
+    if (isinstance(event, dict) and event.get('Value') is False
+            and event == {'Identifier': 'com.apple.radios.plist', 'KeyPath': 'AirplaneMode', 'Value': False}):
+        return {topic: {name: event}}
+    return {}
+
+
+def bluetooth_start_triggers(label, job, events):
+    """Let the two stock local clients reconnect when bluetoothd starts on 23G90."""
+    clients = {
+        'com.apple.bluetoothuserd': ('/usr/libexec/bluetoothuserd', 'com.apple.bluetoothuser.xpc'),
+        'com.apple.cloudpaird': ('/usr/libexec/audioaccessoryd', 'com.apple.AudioAccessoryServices'),
+    }
+    if label not in clients or job.get('Label') != label:
+        return {}
+    program, service = clients[label]
+    services = job.get('MachServices')
+    if (job.get('Program') != program or job.get('ProgramArguments') != [program]
+            or not isinstance(services, dict) or services.get(service) is not True):
+        return {}
+    # Do not subscribe to nearby BLE discovery, iCloud, KVS or hostname changes.
+    return matched_notifications(events, ('com.apple.bluetooth.daemonStarted',))
 
 
 def screen_time_triggers(label, events):
@@ -531,6 +602,12 @@ if rest:
         retained = {}
         if events.get('com.apple.xpc.activity'):
             retained['com.apple.xpc.activity'] = events['com.apple.xpc.activity']
+        if powerlog_trial and label in POWER_NOTIFICATIONS and job.get('Label') == label:
+            retained.update(matched_notifications(events, POWER_NOTIFICATIONS[label]))
+        if account_events and job.get('Label') == label:
+            retained.update(account_triggers(label, events))
+        if 'bluetooth' not in DENY:
+            retained.update(bluetooth_start_triggers(label, job, events))
         if screen_time_events and job.get('Label') == label:
             retained.update(screen_time_triggers(label, events))
         # On 23G90 accessoryd owns the iAP2 transport. Leave USB and NFC
@@ -568,7 +645,18 @@ if rest:
                         if 'FastPassTask' in task.get('NonRepeatingTask', {})}
             if fastpass:
                 retained['com.apple.bg.system.task'] = fastpass
-        if usb_device_events and label == 'com.apple.configd':
+        if powerlog_trial and label == 'com.apple.PerfPowerServicesExtended':
+            # Let iOS itself request full collection. Never create the marker,
+            # broaden the path, or turn this into unconditional KeepAlive.
+            policy = job.get('KeepAlive')
+            state = policy.get('PathState') if isinstance(policy, dict) else None
+            marker = '/var/mobile/Library/Caches/powerlogd.launchd'
+            if (job.get('Label') != label or not isinstance(state, dict)
+                    or set(policy) != {'PathState'} or set(state) != {marker}
+                    or state[marker] is not True):
+                raise ValueError('unexpected full PowerLog service path criteria')
+            retained_keepalive = True
+        elif usb_device_events and label == 'com.apple.configd':
             if (job.get('Label') != label or job.get('KeepAlive') is not True
                     or job['MachServices'].get('com.apple.SystemConfiguration.USBDeviceConfig') is not True):
                 raise ValueError('unexpected configd USB service or launch policy')

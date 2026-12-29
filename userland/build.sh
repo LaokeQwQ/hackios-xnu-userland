@@ -232,7 +232,7 @@ for d in $EXTRA_SHARE; do
 done
 
 if [ -d $IOS/rootfs/usr/lib ]; then
-	for t in hello_dyn bbfw_extract svc_test svcprobe surf_test drawable_test anntouch annsh annibale-remoted gnsslog irtool nfctool fptool exthidtool aks-migrate annsig framewatch lsprobe mg_test \
+	for t in hello_dyn bbfw_extract svc_test svcprobe surf_test drawable_test anntouch annsh annibale-remoted annibale_mtpd annibale_accountctl annibale_fpdec annibale_anisetted annibale_nacd gnsslog irtool nfctool fptool exthidtool aks-migrate annsig framewatch lsprobe mg_test \
 		cpu_test cow_test cg_test metal_dev metal_stubdev metal_drv_test ubo_test metal_caps metal_props orientd annibale-settingsd annibale-jpegd \
 		shm_test apfs_mmap_test dpw_test fhw_test vol_ls snap_test font_test metal_test net_test store_test \
 		battery_test keychain_test attn_test wifipw_test a80211_test sound_test torch_test camera_test camera_avtest \
@@ -384,6 +384,7 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 	fi
 	for l in libannibale.dylib libannibale-sb26.dylib libannibale-sbmetal-experiment.dylib \
 		libannibale-media.dylib libannibale-vt.dylib libannibale-store.dylib \
+		libannibale-store26.dylib libannibale-fp26.dylib \
 		libannibale-fairplay.dylib libannibale-app.dylib libannibale-tweaks.dylib \
 		libannibalemetal.dylib libannibale-bb.dylib libBKDM1.dylib; do
 		[ -f obj/$l ] && cp obj/$l root/lib/
@@ -501,6 +502,9 @@ PY
 	[ -n "$QUIET" ] && : > root/etc/quiet
 
 	cp com.annibale.demo.plist com.annibale.wifi.plist com.annibale.trollstore.plist com.annibale.orientd.plist com.annibale.settingsd.plist com.annibale.jpegd.plist com.annibale.remoted.plist root/LaunchDaemons/
+	[ -f root/bin/annibale_mtpd ] && cp src/services/com.annibale.mtpd.plist root/LaunchDaemons/
+	[ -f root/bin/annibale_anisetted ] && cp src/services/com.annibale.anisetted.plist root/LaunchDaemons/
+	[ -f root/bin/annibale_nacd ] && cp src/services/com.annibale.nacd.plist root/LaunchDaemons/
 	VOLUME=""
 	[ -n "$FLASHBOOT" ] && [ -f $IOS/rootfs.slt ] && VOLUME="--root-volume $IOS/rootfs.slt"
 	[ "${THERMALMONITORD:-0}" = "1" ] && IOS_JOBS="${IOS_JOBS:+$IOS_JOBS }com.apple.thermalmonitord"
