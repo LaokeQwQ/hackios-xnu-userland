@@ -472,7 +472,7 @@ st_read(SSLConnectionRef conn, void *data, size_t *len)
 		else if (errno == EINTR) continue;
 		else if (errno == EAGAIN || errno == EWOULDBLOCK) {
 			*len = got;
-			return got > 0 ? noErr : errSSLClosedAbort;
+			return got > 0 ? (OSStatus)noErr : (OSStatus)errSSLClosedAbort;
 		}
 		else { *len = got; return errSSLClosedAbort; }
 	}

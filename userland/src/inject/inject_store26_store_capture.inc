@@ -49,7 +49,7 @@
               task:(NSURLSessionTask *)task
 willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         newRequest:(NSURLRequest *)request
- completionHandler:(void (^)(NSURLRequest * _Nullable))completionHandler
+ completionHandler:(void (^)(NSURLRequest *))completionHandler
 {
 	(void)session;
 	(void)task;
@@ -681,7 +681,6 @@ rw_dd_session(void)
 		cfg.HTTPCookieStorage = nil;
 		cfg.URLCredentialStorage = nil;
 		cfg.URLCache = nil;
-		cfg.HTTPShouldUsePipelining = NO;
 		cfg.HTTPMaximumConnectionsPerHost = 4;
 		delegate = [[RWDDNoRedirectDelegate alloc] init];
 		session = [NSURLSession sessionWithConfiguration:cfg delegate:delegate delegateQueue:nil];

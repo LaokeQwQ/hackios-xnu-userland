@@ -224,7 +224,7 @@ static int mtpd_init_ctx_ex(struct mtpd_ctx *ctx, const struct mtpd_transport *i
 	return 0;
 }
 
-static int mtpd_init_ctx(struct mtpd_ctx *ctx, const struct mtpd_transport *io,
+static __attribute__((unused)) int mtpd_init_ctx(struct mtpd_ctx *ctx, const struct mtpd_transport *io,
                          const char *dcim_root, const char *dl_root,
                          const char *friendly_name)
 {
