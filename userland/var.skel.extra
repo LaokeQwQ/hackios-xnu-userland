@@ -29,3 +29,8 @@ d	777	0	0	/private/var/db/annibale-pipeharvest
 d	755	25	25	/private/var/wireless/Library/Preferences
 d	755	25	25	/private/var/wireless/Library/Preferences/ByHost
 f	600	25	25	/private/var/wireless/Library/Preferences/ByHost/com.apple.AppleBasebandManager..plist	/etc/com.apple.AppleBasebandManager.plist
+d	755	0	0	/private/var/hakios
+d	700	0	0	/private/var/hakios/adi
+d	700	0	0	/private/var/hakios/fairplay
+d	700	0	0	/private/var/hakios/nac
+d	700	0	0	/private/var/hakios/goodix
