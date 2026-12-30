@@ -49,11 +49,20 @@ SRC_INC="-Isrc/boot -Isrc/inject -Isrc/gfx -Isrc/services -Isrc/apps -Isrc/tests
 
 sign_adhoc() {
 	target="$1"
+	ent="${2:-}"
 	[ -f "$target" ] || return 0
 	if [ "$(uname)" = Darwin ]; then
-		/usr/bin/codesign --force --sign - "$target" 2>/dev/null || codesign --force --sign - "$target"
+		if [ -n "$ent" ]; then
+			/usr/bin/codesign --force --sign - --entitlements "$ent" "$target" 2>/dev/null || codesign --force --sign - --entitlements "$ent" "$target"
+		else
+			/usr/bin/codesign --force --sign - "$target" 2>/dev/null || codesign --force --sign - "$target"
+		fi
 	else
-		${LDID:-ldid} -S "$target"
+		if [ -n "$ent" ]; then
+			${LDID:-ldid} "-S$ent" "$target"
+		else
+			${LDID:-ldid} -S "$target"
+		fi
 	fi
 }
 
@@ -247,7 +256,7 @@ for d in $EXTRA_SHARE; do
 done
 
 if [ -d $IOS/rootfs/usr/lib ]; then
-	for t in hello_dyn bbfw_extract svc_test svcprobe surf_test drawable_test anntouch annsh annibale-remoted annibale_mtpd annibale_accountctl annibale_fpdec annibale_anisetted annibale_nacd gnsslog irtool nfctool fptool exthidtool aks-migrate annsig framewatch lsprobe mg_test \
+	for t in hello_dyn bbfw_extract svc_test svcprobe surf_test drawable_test anntouch annsh annibale-remoted annibale_mtpd annibale_accountctl annibale_fpdec annibale_anisetted annibale_nacd annibale_nfcd gnsslog irtool nfctool fptool exthidtool aks-migrate annsig framewatch lsprobe mg_test \
 		cpu_test cow_test cg_test metal_dev metal_stubdev metal_drv_test ubo_test metal_caps metal_props orientd annibale-settingsd annibale-jpegd \
 		shm_test apfs_mmap_test dpw_test fhw_test vol_ls snap_test font_test metal_test net_test store_test \
 		battery_test keychain_test attn_test wifipw_test a80211_test sound_test torch_test camera_test camera_avtest \
@@ -523,6 +532,7 @@ PY
 	[ -f root/bin/annibale_mtpd ] && cp src/services/com.annibale.mtpd.plist root/LaunchDaemons/
 	[ -f root/bin/annibale_anisetted ] && cp src/services/com.annibale.anisetted.plist root/LaunchDaemons/
 	[ -f root/bin/annibale_nacd ] && cp src/services/com.annibale.nacd.plist root/LaunchDaemons/
+	[ -f root/bin/annibale_nfcd ] && cp src/services/com.annibale.nfcd.plist root/LaunchDaemons/
 	VOLUME=""
 	[ -n "$FLASHBOOT" ] && [ -f $IOS/rootfs.slt ] && VOLUME="--root-volume $IOS/rootfs.slt"
 	[ "${THERMALMONITORD:-0}" = "1" ] && IOS_JOBS="${IOS_JOBS:+$IOS_JOBS }com.apple.thermalmonitord"
@@ -660,7 +670,57 @@ for f in root/sbin/* root/bin/* root/lib/* root/lib/*/*; do
 		fi
 	fi
 done
+if [ -f root/bin/annibale_nacd ] && [ -f src/services/annibale_nacd.entitlements ]; then
+	sign_adhoc root/bin/annibale_nacd src/services/annibale_nacd.entitlements
+fi
+
+# Normalize staged root/ permissions so non-root daemons (e.g. audiomxd uid 501)
+# can read bundles, plists, preferences, and firmware even if source files were
+# unpacked under a restrictive host umask. Preserve private SSH keys under .ssh.
+chmod -R u+rwX,go+rX,go-w root
+if [ -d root/var/root/.ssh ]; then
+	chmod 0700 root/var/root/.ssh
+	find root/var/root/.ssh -mindepth 1 -type f -exec chmod 0600 {} +
+fi
 [ -d root/lib/AnnibaleAudio.driver ] && ln -sf /annibale/lib/AnnibaleAudio.driver root/hal/AnnibaleAudio.driver
+
+python3 - <<'PYPERM'
+import os, stat, sys
+from pathlib import Path
+
+root = Path("root")
+private_prefixes = (
+    Path("var/root/.ssh"),
+)
+bad = []
+for dirpath, _dirnames, filenames in os.walk(root, followlinks=False):
+    dp = Path(dirpath)
+    rel_d = dp.relative_to(root)
+    if any(rel_d == p or p in rel_d.parents for p in private_prefixes):
+        continue
+    st_d = os.lstat(dp)
+    if not stat.S_ISLNK(st_d.st_mode):
+        mode_d = stat.S_IMODE(st_d.st_mode)
+        if (mode_d & 0o005) != 0o005:
+            bad.append((f"{mode_d:04o}", str(dp) + "/"))
+    for name in filenames:
+        fp = dp / name
+        rel_f = fp.relative_to(root)
+        if any(rel_f == p or p in rel_f.parents for p in private_prefixes):
+            continue
+        st_f = os.lstat(fp)
+        if stat.S_ISLNK(st_f.st_mode):
+            continue
+        mode_f = stat.S_IMODE(st_f.st_mode)
+        if stat.S_ISREG(st_f.st_mode) and (mode_f & 0o004) != 0o004:
+            bad.append((f"{mode_f:04o}", str(fp)))
+
+if bad:
+    print(f"build.sh: ERROR: {len(bad)} staged path(s) under root/ lack world-read/traverse permissions:", file=sys.stderr)
+    for mode, path in sorted(bad):
+        print(f"  {mode}  {path}", file=sys.stderr)
+    raise SystemExit(1)
+PYPERM
 
 if [ -n "$COMPILE_ONLY" ]; then
 	echo "build.sh: COMPILE_ONLY=1, stopping before the images: obj/ is built, root/ is staged, no apfs was written"

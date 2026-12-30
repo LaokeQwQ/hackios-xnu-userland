@@ -450,8 +450,15 @@ isp_awb(struct isp *isp, const struct isp_stats *s)
 	}
 	r = r < 0.5f ? 0.5f : r > 4 ? 4 : r;
 	b = b < 0.5f ? 0.5f : b > 4 ? 4 : b;
-	isp->wb[0] = isp->wb[0] * 0.9f + r * 0.1f;
-	isp->wb[2] = isp->wb[2] * 0.9f + b * 0.1f;
+	/* Converge immediately (alpha = 1.0) on Frame 1 / sensor switch (signaled via wb <= 0)
+	 * or fresh unseeded unity gains; otherwise smooth smoothly with 0.9 / 0.1 EMA. */
+	if (isp->wb[0] <= 0.0f || isp->wb[2] <= 0.0f || (isp->wb[0] == 1.0f && isp->wb[2] == 1.0f)) {
+		isp->wb[0] = r;
+		isp->wb[2] = b;
+	} else {
+		isp->wb[0] = isp->wb[0] * 0.9f + r * 0.1f;
+		isp->wb[2] = isp->wb[2] * 0.9f + b * 0.1f;
+	}
 }
 
 /* the part of the sensor's cells the picture shows: its middle, in the picture's proportions, 1/zoom of it each way */

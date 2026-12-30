@@ -636,16 +636,30 @@ worker(void *context)
 		struct annibale_camera_command c;
 
 		uint64_t mark[5];
+		bool sensor_changed = (f->sensor != tuned_for);
 
-		worker_stamp(timing, METER_BEGIN, 0);
-		isp_measure(&isp, f, raw, &st);
-		isp_awb(&isp, &st);
-		mark[0] = mach_absolute_time();
-		worker_stamp(timing, METER_DONE, mark[0]);
-		if (f->sensor != tuned_for) {
+		if (sensor_changed) {
 			tuned_for = f->sensor;
 			load_tuning(&isp, f->sensor);
+			lux = -1;
+			cct = -1;
 		}
+		worker_stamp(timing, METER_BEGIN, 0);
+		isp_measure(&isp, f, raw, &st);
+		if (sensor_changed) {
+			float seed_r = isp.wb[0], seed_b = isp.wb[2];
+			isp.wb[0] = 0;
+			isp.wb[2] = 0;
+			isp_awb(&isp, &st);
+			if (isp.wb[0] <= 0 || isp.wb[2] <= 0) {
+				isp.wb[0] = seed_r;
+				isp.wb[2] = seed_b;
+			}
+		} else {
+			isp_awb(&isp, &st);
+		}
+		mark[0] = mach_absolute_time();
+		worker_stamp(timing, METER_DONE, mark[0]);
 		/*
 		 * Slowly, a second or so: the colour temperature is guessed from the white balance, the tuning it
 		 * picks changes what the white balance sees, and the colour matrix makes every swing of it plain.

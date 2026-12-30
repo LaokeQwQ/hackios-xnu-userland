@@ -28,11 +28,17 @@ if not (USERLAND_DIR / IRIS_SYS_DIR).is_dir():
 
 if sys.platform == "darwin":
     CLANG_CMD = ["/usr/bin/xcrun", "-sdk", "iphoneos", "clang"]
+    CLANGXX_CMD = ["/usr/bin/xcrun", "-sdk", "iphoneos", "clang++"]
     BASE_FLAGS = ["-arch", "arm64e", "-miphoneos-version-min=26.0"]
 else:
     sdk_path = USERLAND_DIR.parent / "xnu-deps" / "26" / "sdk" / "iPhoneOS.sdk"
     CLANG_CMD = ["xnu-clang"]
+    CLANGXX_CMD = ["xnu-clang++"]
     BASE_FLAGS = ["-arch", "arm64e", "-isysroot", str(sdk_path), "-miphoneos-version-min=26.0"]
+
+ANI_DEPS = Path(os.environ.get("ANI_DEPS", "/opt/k90/deps"))
+NAC_DEPS = Path(os.environ.get("NAC_DEPS", str(ANI_DEPS / "arm64")))
+NAC_IOSSTORE_CPP = Path(os.environ.get("NAC_IOSSTORE_CPP", str(NAC_DEPS / "iOSStore/app/src/main/cpp")))
 
 XCRUN_CLANG = CLANG_CMD
 INC_FLAGS = [
@@ -112,6 +118,13 @@ TARGETS = [
     },
     {"name": "irtool", "type": "exe", "sources": ["src/apps/irtool.c"], "flags": ["-O1", "-Wall", "-Wextra", "-Werror"]},
     {"name": "nfctool", "type": "exe", "sources": ["src/apps/nfctool.c"], "flags": ["-O1", "-Wall", "-Wextra", "-Werror"]},
+    {
+        "name": "annibale_nfcd",
+        "type": "exe",
+        "cxx": True,
+        "sources": ["src/services/annibale_nfcd.mm"],
+        "flags": ["-Os", "-std=c++20", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-framework", "Foundation", "-lobjc"],
+    },
     {"name": "fptool", "type": "exe", "sources": ["src/apps/fptool.c"], "flags": ["-O1", "-Wall", "-Wextra", "-Werror"]},
     {
         "name": "exthidtool",
@@ -286,6 +299,30 @@ TARGETS = [
         "type": "exe",
         "sources": ["src/services/annibale_fpdec.c"],
         "flags": ["-O2", "-Wall", "-Wextra", "-Werror"],
+    },
+    {
+        "name": "annibale_nacd",
+        "type": "exe",
+        "arch": "arm64",
+        "cxx": True,
+        "optional_deps": [
+            NAC_DEPS / "lib" / "libipa_nac_ios.a",
+            NAC_DEPS / "lib" / "libunicorn_arm64.a",
+            NAC_IOSSTORE_CPP,
+        ],
+        "sources": ["src/services/annibale_nacd.mm"],
+        "flags": [
+            "-std=c++20", "-O2", "-fobjc-arc",
+            "-Wall", "-Wextra", "-Werror", "-Wno-deprecated-declarations",
+            f"-I{NAC_IOSSTORE_CPP}",
+            "-isystem", str(NAC_DEPS / "include"),
+            str(NAC_DEPS / "lib" / "libipa_nac_ios.a"),
+            str(NAC_DEPS / "lib" / "libunicorn_arm64.a"),
+            "-framework", "Foundation", "-framework", "Security",
+            "-lz", "-lpthread",
+        ],
+        "entitlements": "src/services/annibale_nacd.entitlements",
+        "check_jit": True,
     },
     {"name": "svcprobe", "type": "exe", "sources": ["src/tests/svcprobe.c"], "flags": ["-O1"]},
     {
@@ -509,6 +546,51 @@ def verify_hid_entitlement(path: Path) -> None:
         raise SystemExit(f"compile_targets.py: {path.name} requires the HID event-dispatch entitlement")
 
 
+def verify_jit_entitlement(path: Path) -> None:
+    """Ensure JIT daemons carry dynamic-codesigning and no-container entitlements."""
+    if sys.platform == "darwin":
+        subprocess.run(["/usr/bin/codesign", "--verify", "--strict", str(path)], check=True)
+        res = subprocess.run(
+            ["/usr/bin/codesign", "-d", "--entitlements", ":-", str(path)],
+            capture_output=True,
+            check=True,
+        )
+    else:
+        ldid = os.environ.get("LDID", "ldid")
+        res = subprocess.run(
+            [ldid, "-e", str(path)],
+            capture_output=True,
+            check=True,
+        )
+    entitlements = plistlib.loads(res.stdout)
+    if entitlements.get("dynamic-codesigning") is not True:
+        raise SystemExit(f"compile_targets.py: {path.name} requires the dynamic-codesigning entitlement")
+    if entitlements.get("com.apple.private.security.no-container") is not True:
+        raise SystemExit(f"compile_targets.py: {path.name} requires the no-container entitlement")
+
+
+def target_deps_present(target: dict) -> bool:
+    """Return True when all optional external static/header dependencies exist."""
+    for dep in target.get("optional_deps", []):
+        p = Path(dep)
+        if not (p.is_file() or p.is_dir()):
+            return False
+    return True
+
+
+def base_flags_for(target: dict) -> list[str]:
+    """Return BASE_FLAGS with per-target -arch override when specified."""
+    arch = target.get("arch")
+    if not arch:
+        return list(BASE_FLAGS)
+    flags = list(BASE_FLAGS)
+    for idx in range(len(flags) - 1):
+        if flags[idx] == "-arch":
+            flags[idx + 1] = arch
+            break
+    return flags
+
+
 def sign_binary(path: Path, ent_path: Path = None) -> None:
     """Sign a Mach-O binary with ad-hoc signature and optional entitlements."""
     if sys.platform == "darwin":
@@ -569,11 +651,12 @@ def ensure_boot_binaries_signed(obj_dir: Path) -> None:
 
 
 def verify_arm64e_arch(obj_dir: Path) -> None:
-    """PYARCH check: ensure all dynamic binaries are thin arm64e with LIB64 bit."""
+    """PYARCH check: ensure all dynamic binaries are thin arm64e (or declared pure arm64)."""
     MH_MAGIC_64, FAT_MAGIC, FAT_CIGAM = 0xfeedfacf, 0xcafebabe, 0xbebafeca
-    CPU_TYPE_ARM64, ARM64E, LIB64 = 0x0100000c, 2, 0x80000000
+    CPU_TYPE_ARM64, ARM64_ALL, ARM64E, LIB64 = 0x0100000c, 0, 2, 0x80000000
     MH_EXECUTE, MH_DYLIB, MH_BUNDLE, LC_LOAD_DYLINKER = 2, 6, 8, 0xe
     WANT = ARM64E | LIB64
+    pure_arm64_targets = {t["name"] for t in TARGETS if t.get("arch") == "arm64"}
     bad = []
 
     for item in sorted(obj_dir.iterdir()):
@@ -611,6 +694,9 @@ def verify_arm64e_arch(obj_dir: Path) -> None:
             continue
         if cputype != CPU_TYPE_ARM64:
             bad.append((item.name, f"is cputype 0x{cputype:x}, expected 0x{CPU_TYPE_ARM64:x}"))
+        elif item.name in pure_arm64_targets:
+            if cpusubtype not in (ARM64_ALL, WANT):
+                bad.append((item.name, f"is cpusubtype 0x{cpusubtype:x}, expected 0x{ARM64_ALL:x} or 0x{WANT:x}"))
         elif cpusubtype != WANT:
             bad.append((item.name, f"is cpusubtype 0x{cpusubtype:x}, expected 0x{WANT:x}"))
 
@@ -666,10 +752,12 @@ def build_target(target: dict, obj_dir: Path, drv_dir: Path, cache: dict, force:
             raise FileNotFoundError(f"Info.plist file not found for {name}: {info_plist_path}")
 
     # Build command line(s) and dependency file list
+    compiler_cmd = list(CLANGXX_CMD if target.get("cxx") else CLANG_CMD)
+    target_base_flags = base_flags_for(target)
     dep_files = []
     if len(sources) == 1:
         dep_files = [dep_file]
-        cmd = list(CLANG_CMD) + list(BASE_FLAGS)
+        cmd = list(compiler_cmd) + list(target_base_flags)
         for inc in INC_FLAGS:
             cmd.append(inc)
         cmd.append(f"-I{drv_dir}")
@@ -693,7 +781,7 @@ def build_target(target: dict, obj_dir: Path, drv_dir: Path, cache: dict, force:
             obj_i = dep_dir / f"{name}_{idx}_{src.stem}.o"
             dep_files.append(dep_i)
             obj_files.append(obj_i)
-            cmd_i = list(CLANG_CMD) + list(BASE_FLAGS)
+            cmd_i = list(compiler_cmd) + list(target_base_flags)
             for inc in INC_FLAGS:
                 cmd_i.append(inc)
             cmd_i.append(f"-I{drv_dir}")
@@ -701,7 +789,7 @@ def build_target(target: dict, obj_dir: Path, drv_dir: Path, cache: dict, force:
             cmd_i += ["-Wno-unused-command-line-argument", "-MMD", "-MF", str(dep_i), "-c", str(src), "-o", str(obj_i)]
             compile_cmds.append(cmd_i)
 
-        link_cmd = list(CLANG_CMD) + list(BASE_FLAGS)
+        link_cmd = list(compiler_cmd) + list(target_base_flags)
         for inc in INC_FLAGS:
             link_cmd.append(inc)
         link_cmd.append(f"-I{drv_dir}")
@@ -758,6 +846,8 @@ def build_target(target: dict, obj_dir: Path, drv_dir: Path, cache: dict, force:
 
     if target.get("check_hid"):
         verify_hid_entitlement(out_path)
+    if target.get("check_jit"):
+        verify_jit_entitlement(out_path)
 
     # Record dependency hashes for cache
     header_deps = []
@@ -768,6 +858,10 @@ def build_target(target: dict, obj_dir: Path, drv_dir: Path, cache: dict, force:
         all_dep_paths.add(ent_path)
     if info_plist_path:
         all_dep_paths.add(info_plist_path)
+    for dep in target.get("optional_deps", []):
+        dep_p = Path(dep)
+        if dep_p.is_file():
+            all_dep_paths.add(dep_p.resolve())
 
     dep_hashes = {str(p): sha256_file(p) for p in sorted(all_dep_paths) if p.is_file()}
 
@@ -824,9 +918,25 @@ def main():
     target_list = TARGETS
     if args.target:
         target_list = [t for t in TARGETS if t["name"] == args.target]
+        for t in target_list:
+            if not target_deps_present(t):
+                missing = [str(d) for d in t.get("optional_deps", []) if not (Path(d).is_file() or Path(d).is_dir())]
+                raise SystemExit(
+                    f"compile_targets.py: {t['name']} missing external deps: {', '.join(missing)} "
+                    "(run userland/scripts/build_nacd_deps.sh first)"
+                )
     elif args.minimal:
         core_names = {"input26-service", "libannibale-sb26.dylib", "libannibale-sbmetal-experiment.dylib"}
         target_list = [t for t in TARGETS if t["name"] in core_names]
+    else:
+        filtered = []
+        for t in TARGETS:
+            if t.get("optional_deps") and not target_deps_present(t):
+                if args.verbose:
+                    print(f"  [skipped]  {t['name']} (optional external deps not built)")
+                continue
+            filtered.append(t)
+        target_list = filtered
 
     total_targets = len(target_list)
     compiled_count = 0

@@ -408,31 +408,44 @@ start_motion_services(IOHIDEventSystemClientRef client, IOHIDServiceClientRef pr
 	input26_pedometer_reset();
 	uint64_t prox_registry_id = 0;
 	spu_registry_id(prox_service, &prox_registry_id);
-	/* The event system assigns consecutive registry IDs on one connection. The
-	 * provider has to answer the accelerometer's ID before the service is added:
-	 * backboardd asks for its plugin as soon as the service appears. */
+	/* The event system assigns consecutive registry IDs on one connection. Each
+	 * SPU motion service needs its provider bound before registration so backboardd
+	 * and locationd can match AppleSPULib.plugin / IOHIDLib.plugin immediately. */
 	bind_spu_id(prox_registry_id + 1, "accelerometer predicted");
 	motion_accel_service = make_service_ext(client, "Annibale accelerometer",
 	    HID_PAGE_APPLE_VENDOR, HID_USAGE_APPLE_ACCEL, false, false);
-	motion_gyro_service = make_service_ext(client, "Annibale gyroscope",
-	    HID_PAGE_APPLE_VENDOR, HID_USAGE_APPLE_GYRO, false, false);
 	uint64_t accel_registry_id = 0;
 	spu_registry_id(motion_accel_service, &accel_registry_id);
 	if (accel_registry_id != prox_registry_id + 1) {
 		bind_spu_id(accel_registry_id, "accelerometer actual");
 	}
+	uint64_t gyro_pred_id = (accel_registry_id != 0 ? accel_registry_id : prox_registry_id + 1) + 1;
+	bind_spu_id(gyro_pred_id, "gyroscope predicted");
+	motion_gyro_service = make_service_ext(client, "Annibale gyroscope",
+	    HID_PAGE_APPLE_VENDOR, HID_USAGE_APPLE_GYRO, false, false);
 	uint64_t gyro_registry_id = 0;
 	spu_registry_id(motion_gyro_service, &gyro_registry_id);
-	bind_spu_id(gyro_registry_id + 1, "orientation predicted");
-	orientation_service = make_service_ext(client, "Annibale device orientation",
-	    HID_PAGE_SENSOR, HID_USAGE_DEVICE_ORIENTATION, false, false);
-	uint64_t orientation_registry_id = 0;
-	spu_registry_id(orientation_service, &orientation_registry_id);
-	if (orientation_registry_id != gyro_registry_id + 1) {
-		bind_spu_id(orientation_registry_id, "orientation actual");
+	if (gyro_registry_id != 0 && gyro_registry_id != gyro_pred_id) {
+		bind_spu_id(gyro_registry_id, "gyroscope actual");
+	}
+	uint64_t next_registry_id = (gyro_registry_id != 0 ? gyro_registry_id : gyro_pred_id) + 1;
+	/* Keep the legacy 0x20/0x8a orientation HID service off by default so CoreMotion
+	 * CLOrientationNotifier derives device orientation cleanly from accel+gyro+spu6. */
+	const char *enable_orient = getenv("ANNIBALE_ENABLE_ORIENTATION_HID");
+	if (enable_orient != NULL && enable_orient[0] != '\0' && strcmp(enable_orient, "0") != 0) {
+		bind_spu_id(next_registry_id, "orientation predicted");
+		orientation_service = make_service_ext(client, "Annibale device orientation",
+		    HID_PAGE_SENSOR, HID_USAGE_DEVICE_ORIENTATION, false, false);
+		uint64_t orientation_registry_id = 0;
+		spu_registry_id(orientation_service, &orientation_registry_id);
+		if (orientation_registry_id != 0 && orientation_registry_id != next_registry_id) {
+			bind_spu_id(orientation_registry_id, "orientation actual");
+		}
+		next_registry_id = (orientation_registry_id != 0 ? orientation_registry_id : next_registry_id) + 1;
+	} else {
+		orientation_service = NULL;
 	}
 	static const uint16_t spu_usages[] = { 4, 8, 26, 20, 1, 7, 3, 5 };
-	uint64_t next_registry_id = orientation_registry_id + 1;
 	for (uint32_t i = 0; i < sizeof(spu_usages) / sizeof(spu_usages[0]); i++) {
 		char product[48];
 		snprintf(product, sizeof(product), "Annibale SPU motion %u", spu_usages[i]);

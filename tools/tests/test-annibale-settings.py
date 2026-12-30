@@ -338,17 +338,17 @@ static void test_bootargs_allowlist_and_denylist(void) {
     assert(ann_settings_build_bootargs(&st, ba, sizeof(ba)) == 0);
     assert(ba[0] == '\0');
 
-    /* Non-default allowlisted keys emit deterministically (nfc defaults to 0, fb_relbuf defaults to 1) */
-    assert(st.values[ANN_SET_NFC_ENABLED] == 0);
+    /* Non-default allowlisted keys emit deterministically (nfc defaults to 1, fb_relbuf defaults to 1) */
+    assert(st.values[ANN_SET_NFC_ENABLED] == 1);
     assert(st.values[ANN_SET_FB_RELBUF] == 1);
     assert(ann_settings_set_value(&st, ANN_SET_SYSSLEEP, 1));
     assert(ann_settings_set_value(&st, ANN_SET_FB_RELBUF, 0));
     assert(ann_settings_set_value(&st, ANN_SET_TORCH_MAX_S, 300));
-    assert(ann_settings_set_value(&st, ANN_SET_NFC_ENABLED, 1));
+    assert(ann_settings_set_value(&st, ANN_SET_NFC_ENABLED, 0));
     int n = ann_settings_build_bootargs(&st, ba, sizeof(ba));
     assert(n > 0 && n <= (int)ANN_BOOTARGS_MAX_LEN);
     assert(strstr(ba, "torch_max_s=300") != NULL);
-    assert(strstr(ba, "nfc=1") != NULL);
+    assert(strstr(ba, "nfc=0") != NULL);
     assert(strstr(ba, "syssleep=1") != NULL);
     assert(strstr(ba, "fb_relbuf=0") != NULL);
 

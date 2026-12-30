@@ -666,6 +666,10 @@ if rest:
         for key in startup_triggers:
             if key != 'KeepAlive' or not retained_keepalive:
                 job.pop(key, None)
+        if powerlog_trial and label == 'com.apple.PerfPowerServices':
+            # Start Lite PowerLog at boot so CurrentPowerlog.PLSQL records battery
+            # history continuously instead of waiting until Settings > Battery opens.
+            job['RunAtLoad'] = True
         # spaceattributiond gates on DeviceTree filesystems:e-apfs, which cannot be advertised
         # without triggering usermanagerd's e-APFS earlyboot disknode panic on MiniAPFS.
         if label == 'com.apple.spaceattributiond':

@@ -161,6 +161,32 @@ isp_load_tuning(struct isp *isp, const char *path)
 		return false;
 	}
 	isp->tuning = t;
+	/* Seed initial white balance from D50 reference (index 3 in camtuning.py's 10-point table,
+	 * or nearest valid reference to 5000 K) and initialize CCM/LSC so Frame 1's isp_measure()
+	 * neutral gate evaluates pre-balanced ratios instead of untuned unity {1, 1, 1}. */
+	int best = -1;
+	if (t->refs >= 4 && t->ref[3][0] > 0.01f && t->ref[3][1] > 0.01f) {
+		best = 3;
+	} else {
+		float best_dist = INFINITY;
+		for (uint32_t i = 0; i < t->refs; i++) {
+			if (t->ref[i][0] > 0.01f && t->ref[i][1] > 0.01f) {
+				float dist = fabsf(t->ref[i][2] - 5000.0f);
+				if (dist < best_dist) {
+					best_dist = dist;
+					best = (int)i;
+				}
+			}
+		}
+	}
+	if (best >= 0) {
+		float r = 1.0f / t->ref[best][0];
+		float b = 1.0f / t->ref[best][1];
+		isp->wb[0] = r < 0.5f ? 0.5f : r > 4.0f ? 4.0f : r;
+		isp->wb[1] = 1.0f;
+		isp->wb[2] = b < 0.5f ? 0.5f : b > 4.0f ? 4.0f : b;
+		isp_tune(isp, 250.0f, t->ref[best][2] > 0 ? t->ref[best][2] : 5000.0f);
+	}
 	return true;
 }
 

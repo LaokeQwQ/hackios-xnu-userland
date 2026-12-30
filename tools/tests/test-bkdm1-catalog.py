@@ -336,7 +336,10 @@ static void runEnrollmentReadiness(void) {
      * must clear the stale names instead of latching ESTALE across enroll. */
     bootList.count = 0;
     readerReady = true;
-    archived = @[identity];
+    BiometricKitIdentity *staleId = [BiometricKitIdentity new];
+    staleId.userID = 501;
+    staleId.uuid = [NSUUID UUID];
+    archived = @[staleId];
     [catalog removeAllObjects];
     TestMesa *staleBoot = [[TestMesa alloc] initWithDeviceFD:-1];
     assert(staleBoot && [staleBoot prepareMesaCatalog] == 0 && !templatesAtBoot && !catalog.count);

@@ -8,10 +8,13 @@
 
 #ifdef __OBJC__
 #import <Foundation/Foundation.h>
+#import <IOKit/IOKitLib.h>
+#include <dlfcn.h>
 #endif
 #include <dispatch/dispatch.h>
 #include <notify.h>
 #include <os/log.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
@@ -252,6 +255,63 @@ bkdm1_selected_bytes_allow(const uint8_t *bytes, size_t len, uint32_t uid, const
 }
 
 #ifdef __OBJC__
+/* The 23G90 aks_get_device_state output is 66 bytes. Its prefix carries
+ * the same flags as get_lock_state and the remaining passcode delay. */
+struct bkdm1_device_state {
+	uint32_t flags;
+	uint32_t lockState;
+	uint64_t backoff;
+	uint8_t rest[50];
+} __attribute__((packed));
+
+static inline bool
+bkdm1_read_device_state(struct bkdm1_device_state *state)
+{
+	typedef int (*ReadState)(int32_t, struct bkdm1_device_state *);
+	static dispatch_once_t once;
+	static ReadState readState;
+	dispatch_once(&once, ^{
+		void *image = dlopen("/System/Library/PrivateFrameworks/AppleKeyStore.framework/AppleKeyStore",
+		    RTLD_LAZY | RTLD_LOCAL);
+		if (image) {
+			readState = (ReadState)dlsym(image, "aks_get_device_state");
+		}
+	});
+	return readState && readState(0, state) == 0;
+}
+
+static inline uint32_t
+bkdm1_query_aks_flags(bool *out_ok)
+{
+	if (out_ok != NULL) {
+		*out_ok = false;
+	}
+	io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault,
+	    IOServiceMatching("AppleKeyStore"));
+	if (svc == IO_OBJECT_NULL) {
+		return 0;
+	}
+	io_connect_t conn = IO_OBJECT_NULL;
+	kern_return_t kr = IOServiceOpen(svc, mach_task_self(), 0, &conn);
+	IOObjectRelease(svc);
+	if (kr != KERN_SUCCESS || conn == IO_OBJECT_NULL) {
+		return 0;
+	}
+	uint64_t in_scalar = 0;
+	uint64_t out_scalar = 0;
+	uint32_t out_cnt = 1;
+	kr = IOConnectCallScalarMethod(conn, kAKSSelectorGetLockState,
+	    &in_scalar, 1, &out_scalar, &out_cnt);
+	IOServiceClose(conn);
+	if (kr != KERN_SUCCESS || out_cnt < 1) {
+		return 0;
+	}
+	if (out_ok != NULL) {
+		*out_ok = true;
+	}
+	return (uint32_t)out_scalar;
+}
+
 static inline bool
 bkdm1_selected_blob_allows(NSData *blob, uint32_t uid, const uint8_t uuid[16])
 {
@@ -265,17 +325,22 @@ bkdm1_selected_blob_allows(NSData *blob, uint32_t uid, const uint8_t uuid[16])
 static inline uint32_t
 bkdm1_post_fod_hud(uint32_t state)
 {
+	static pthread_mutex_t s_lock = PTHREAD_MUTEX_INITIALIZER;
 	static int s_tok = NOTIFY_TOKEN_INVALID;
+	pthread_mutex_lock(&s_lock);
 	if (s_tok == NOTIFY_TOKEN_INVALID) {
-		uint32_t rc = notify_register_check(ANNIBALE_FOD_HUD_NOTIFY, &s_tok);
+		int tok = NOTIFY_TOKEN_INVALID;
+		uint32_t rc = notify_register_check(ANNIBALE_FOD_HUD_NOTIFY, &tok);
 		if (rc != NOTIFY_STATUS_OK) {
-			s_tok = NOTIFY_TOKEN_INVALID;
+			pthread_mutex_unlock(&s_lock);
 			return rc;
 		}
+		s_tok = tok;
 	}
 	uint64_t packed = ((uint64_t)(uint32_t)getpid() << 32) | (uint64_t)(state & 0xffu);
 	uint32_t set = notify_set_state(s_tok, packed);
 	uint32_t post = notify_post(ANNIBALE_FOD_HUD_NOTIFY);
+	pthread_mutex_unlock(&s_lock);
 	return set == NOTIFY_STATUS_OK ? post : set;
 }
 
