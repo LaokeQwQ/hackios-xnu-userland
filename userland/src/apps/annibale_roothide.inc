@@ -222,3 +222,207 @@ open_managed_prefix(const struct ann_jb_paths *paths, bool staging, enum ann_jb_
 	errno = ENOENT;
 	return -1;
 }
+
+static void
+ann_roothide_gen_name(char out[25])
+{
+	uint8_t b[8] = { 0 };
+	int rfd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+	if (rfd >= 0) {
+		(void)read(rfd, b, 7);
+		close(rfd);
+	}
+	uint64_t mix = ((uint64_t)time(NULL) << 16) ^ (uint64_t)getpid();
+	if ((b[0] | b[1] | b[2] | b[3] | b[4] | b[5] | b[6]) == 0) {
+		for (int i = 0; i < 7; i++) {
+			b[i] = (uint8_t)((mix >> (i * 8)) & 0xffu);
+		}
+		if ((b[0] | b[1] | b[2] | b[3] | b[4] | b[5] | b[6]) == 0) {
+			b[0] = 0x4bu;
+		}
+	}
+	uint8_t chk = 0;
+	for (int i = 0; i < 7; i++) {
+		chk ^= b[i];
+	}
+	b[7] = chk;
+	snprintf(out, 25, ".jbroot-%02X%02X%02X%02X%02X%02X%02X%02X",
+	    b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
+}
+
+static void
+ann_roothide_copy_shim_if_missing(const char *jbroot, const char *shim_src)
+{
+	if (jbroot == NULL || shim_src == NULL || shim_src[0] == '\0') {
+		return;
+	}
+	char usr_dir[PATH_MAX], lib_dir[PATH_MAX], dst[PATH_MAX], tmp[PATH_MAX];
+	if (snprintf(usr_dir, sizeof(usr_dir), "%s/usr", jbroot) >= (int)sizeof(usr_dir) ||
+	    snprintf(lib_dir, sizeof(lib_dir), "%s/usr/lib", jbroot) >= (int)sizeof(lib_dir) ||
+	    snprintf(dst, sizeof(dst), "%s/usr/lib/libroothide.dylib", jbroot) >= (int)sizeof(dst) ||
+	    snprintf(tmp, sizeof(tmp), "%s/usr/lib/.libroothide.dylib.tmp", jbroot) >= (int)sizeof(tmp)) {
+		return;
+	}
+	struct stat st;
+	if (lstat(dst, &st) == 0) {
+		return; /* Never overwrite an existing libroothide.dylib. */
+	}
+	int sfd = open(shim_src, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	if (sfd < 0) {
+		return;
+	}
+	(void)mkdir(usr_dir, 0755);
+	(void)mkdir(lib_dir, 0755);
+	(void)unlink(tmp);
+	int dfd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0755);
+	if (dfd < 0) {
+		close(sfd);
+		return;
+	}
+	uint8_t buf[8192];
+	bool ok = true;
+	for (;;) {
+		ssize_t r = read(sfd, buf, sizeof(buf));
+		if (r < 0) {
+			if (errno == EINTR) continue;
+			ok = false;
+			break;
+		}
+		if (r == 0) break;
+		ssize_t off = 0;
+		while (off < r) {
+			ssize_t w = write(dfd, buf + off, (size_t)(r - off));
+			if (w < 0) {
+				if (errno == EINTR) continue;
+				ok = false;
+				break;
+			}
+			off += w;
+		}
+		if (!ok) break;
+	}
+	if (ok && fchmod(dfd, 0755) != 0) {
+		ok = false;
+	}
+	close(sfd);
+	if (close(dfd) != 0) {
+		ok = false;
+	}
+	if (!ok || rename(tmp, dst) != 0) {
+		(void)unlink(tmp);
+	}
+}
+
+static void
+ann_roothide_ensure_symlink(const char *link_path, const char *target)
+{
+	struct stat st;
+	if (lstat(link_path, &st) == 0) {
+		if (!S_ISLNK(st.st_mode)) {
+			return;
+		}
+		char cur[PATH_MAX];
+		ssize_t n = readlink(link_path, cur, sizeof(cur) - 1);
+		if (n >= 0) {
+			cur[n] = '\0';
+			if (strcmp(cur, target) == 0) {
+				return;
+			}
+		}
+		(void)unlink(link_path);
+	}
+	(void)symlink(target, link_path);
+}
+
+/*
+ * Boot-time self-healing for RootHide Irisin installations:
+ *   1. Migrates legacy v0.3.10 RootHide store (/private/var/annibale-jb/procursus,
+ *      marker "3\n") into <roothide_parent>/.jbroot-<16HEX>.
+ *   2. Stages libroothide.dylib compatibility shim into <jbroot>/usr/lib/ if absent.
+ *   3. Links <UUID>/irisin.app/.jbroot -> <jbroot> so Irisin's JailbreakRoot detects
+ *      RootHide (iphoneos-arm64e) instead of reporting unsupported architecture.
+ */
+int
+ann_roothide_repair_irisin_at(const struct ann_jb_paths *paths, const char *shim_src)
+{
+	if (paths == NULL || paths->roothide_parent[0] == '\0') {
+		return EINVAL;
+	}
+	int rh_parent = -1;
+	char rh_name[32] = "";
+	int rh_rc = scan_roothide_parent(paths, &rh_parent, rh_name);
+	if (rh_rc == ENOENT) {
+		/* Check for legacy v0.3.10 RootHide store at paths->store_dir (marker 3\n). */
+		const char *store_name = NULL;
+		int store_parent = open_store_parent(paths, &store_name);
+		if (store_parent >= 0) {
+			enum ann_jb_layout lay = ANN_JB_NONE;
+			int mfd = open_managed_at(store_parent, store_name, true, &lay);
+			close(store_parent);
+			if (mfd >= 0) {
+				close(mfd);
+				if (lay == ANN_JB_ROOTHIDE) {
+					char gen[25];
+					char dest[PATH_MAX];
+					ann_roothide_gen_name(gen);
+					(void)mkdir(paths->roothide_parent, 0755);
+					if (snprintf(dest, sizeof(dest), "%s/%s", paths->roothide_parent, gen) < (int)sizeof(dest) &&
+					    rename(paths->store_dir, dest) == 0) {
+						rh_rc = scan_roothide_parent(paths, &rh_parent, rh_name);
+					}
+				}
+			}
+		}
+	}
+	if (rh_rc != 0) {
+		return rh_rc == ENOENT ? 0 : rh_rc;
+	}
+	enum ann_jb_layout lay = ANN_JB_NONE;
+	int mfd = open_managed_at(rh_parent, rh_name, true, &lay);
+	close(rh_parent);
+	if (mfd < 0) {
+		return 0;
+	}
+	close(mfd);
+
+	char jbroot[PATH_MAX];
+	if (snprintf(jbroot, sizeof(jbroot), "%s/%s", paths->roothide_parent, rh_name) >= (int)sizeof(jbroot)) {
+		return ENAMETOOLONG;
+	}
+	char root_link[PATH_MAX], lib_link[PATH_MAX];
+	if (snprintf(root_link, sizeof(root_link), "%s/.jbroot", jbroot) < (int)sizeof(root_link)) {
+		ann_roothide_ensure_symlink(root_link, ".");
+	}
+	ann_roothide_copy_shim_if_missing(jbroot, shim_src);
+	if (snprintf(lib_link, sizeof(lib_link), "%s/usr/lib/.jbroot", jbroot) < (int)sizeof(lib_link)) {
+		ann_roothide_ensure_symlink(lib_link, "../../.jbroot");
+	}
+
+	DIR *dir = opendir(paths->roothide_parent);
+	if (dir == NULL) {
+		return 0;
+	}
+	struct dirent *de;
+	while ((de = readdir(dir)) != NULL) {
+		if (de->d_name[0] == '.') {
+			continue;
+		}
+		char plist_path[PATH_MAX], app_link[PATH_MAX];
+		struct stat st;
+		if (snprintf(plist_path, sizeof(plist_path), "%s/%s/irisin.app/Info.plist",
+		        paths->roothide_parent, de->d_name) < (int)sizeof(plist_path) &&
+		    lstat(plist_path, &st) == 0 && S_ISREG(st.st_mode) &&
+		    snprintf(app_link, sizeof(app_link), "%s/%s/irisin.app/.jbroot",
+		        paths->roothide_parent, de->d_name) < (int)sizeof(app_link)) {
+			ann_roothide_ensure_symlink(app_link, jbroot);
+		}
+	}
+	closedir(dir);
+	return 0;
+}
+
+int
+ann_roothide_repair_irisin_boot(const struct ann_jb_paths *paths)
+{
+	return ann_roothide_repair_irisin_at(paths, "/annibale/lib/libannibale-roothide-shim.dylib");
+}

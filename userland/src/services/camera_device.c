@@ -305,6 +305,7 @@ struct output {
 	const char *    name;
 	CFDictionaryRef config;                 /* from VideoOutputConfigurations */
 	bool            enabled;
+	bool            intrinsic_matrix_enabled;
 	void *          handler;                /* a block: ^(CVPixelBufferRef, CMTime) */
 	bool            said_shape;
 	uint32_t        last_w, last_h, last_pf;
@@ -388,6 +389,8 @@ struct stream {
 	CFStringRef     port;
 	bool            af_now;         /* a focus asked for (AutoFocusNow and the like): a search at the next frame */
 	bool            af_locked;      /* LockAFNow: no search but one asked for */
+	bool            multiple_output_enabled;
+	bool            intrinsic_matrix_enabled;
 	int64_t         focus_cmdid;    /* mailbox: the command id a FocusNow collection carried, until the worker takes it */
 	float           af_window[4];   /* AFWindowParams: where to focus, as fractions of the frame (x0, y0, x1, y1) */
 	struct output   out[OUTPUTS];
@@ -592,6 +595,14 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 		value = CFRetain(fm == 1 ? CFSTR("ForceFlashOn") : (fm == 2 ? CFSTR("Auto") : CFSTR("ForceFlashOff")));
 	} else if (key_is(key, "HasAutoFocusPositionSensor") || key_is(key, "DeferAdditionOfAttachments")) {
 		value = CFRetain(kCFBooleanFalse);
+	} else if (key_is(key, "MultipleOutputSupportEnabled")) {
+		pthread_mutex_lock(&s->lock);
+		value = CFRetain(s->multiple_output_enabled ? kCFBooleanTrue : kCFBooleanFalse);
+		pthread_mutex_unlock(&s->lock);
+	} else if (key_is(key, "CameraIntrinsicMatrixDeliveryEnabled")) {
+		pthread_mutex_lock(&s->lock);
+		value = CFRetain(s->intrinsic_matrix_enabled ? kCFBooleanTrue : kCFBooleanFalse);
+		pthread_mutex_unlock(&s->lock);
 	} else if (key_is(key, "GeometricDistortionCorrectedRects")) {
 		pthread_mutex_lock(&s->lock);
 		value = stream_gdc_rects(s);
@@ -781,6 +792,10 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 						CFRelease(out->config);
 					}
 					out->config = merged;
+					if (CFDictionaryContainsKey(merged, CFSTR("CameraIntrinsicMatrixDeliveryEnabled"))) {
+						out->intrinsic_matrix_enabled =
+						    dict_bool(merged, CFSTR("CameraIntrinsicMatrixDeliveryEnabled"));
+					}
 				} else if (out->config != NULL) {
 					CFRelease(out->config);
 					out->config = NULL;
@@ -859,6 +874,28 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		if (prev != cs) {
 			say("stream: color space %d", (int)cs);
 		}
+		return 0;
+	}
+	if (key_is(key, "MultipleOutputSupportEnabled")) {
+		bool en = value != NULL && CFGetTypeID(value) == CFBooleanGetTypeID() && CFBooleanGetValue(value);
+		if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
+			int64_t num = 0;
+			en = CFNumberGetValue((CFNumberRef)value, kCFNumberSInt64Type, &num) && num != 0;
+		}
+		pthread_mutex_lock(&s->lock);
+		s->multiple_output_enabled = en;
+		pthread_mutex_unlock(&s->lock);
+		return 0;
+	}
+	if (key_is(key, "CameraIntrinsicMatrixDeliveryEnabled")) {
+		bool en = value != NULL && CFGetTypeID(value) == CFBooleanGetTypeID() && CFBooleanGetValue(value);
+		if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
+			int64_t num = 0;
+			en = CFNumberGetValue((CFNumberRef)value, kCFNumberSInt64Type, &num) && num != 0;
+		}
+		pthread_mutex_lock(&s->lock);
+		s->intrinsic_matrix_enabled = en;
+		pthread_mutex_unlock(&s->lock);
 		return 0;
 	}
 	if (key_is(key, "StillImageCaptureNow")) {

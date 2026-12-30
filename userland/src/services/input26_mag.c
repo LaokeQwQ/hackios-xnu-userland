@@ -397,6 +397,9 @@ input26_mag_poll(void)
 	return true;
 }
 
+extern CFTypeRef IOHIDServiceClientGetRegistryID(IOHIDServiceClientRef service);
+extern void input26_bind_spu_id(uint64_t registry_id, const char *name);
+
 void
 input26_mag_start(IOHIDEventSystemClientRef client)
 {
@@ -408,5 +411,14 @@ input26_mag_start(IOHIDEventSystemClientRef client)
 	pthread_mutex_unlock(&mag_lock);
 	mag_service = make_service_ext(client, "Annibale magnetometer",
 	    HID_PAGE_APPLE_VENDOR, HID_USAGE_APPLE_MAG, false, false);
+	if (mag_service) {
+		CFTypeRef value = IOHIDServiceClientGetRegistryID(mag_service);
+		long long registry_id = 0;
+		if (value && CFGetTypeID(value) == CFNumberGetTypeID() &&
+		    CFNumberGetValue((CFNumberRef)value, kCFNumberLongLongType, &registry_id) &&
+		    registry_id > 0) {
+			input26_bind_spu_id((uint64_t)registry_id, "magnetometer actual");
+		}
+	}
 	say("input26: motion mag service=%p\n", (void *)mag_service);
 }

@@ -15,7 +15,10 @@ import (
 	"syscall"
 )
 
-const roothideParentDefault = "/private/var/containers/Bundle/Application"
+const (
+	roothideParentDefault = "/private/var/containers/Bundle/Application"
+	roothideShimHostPath  = "/annibale/lib/libannibale-roothide-shim.dylib"
+)
 
 // RootHide's roothideinit.dylib constructor asserts the basename of the jailbreak
 // root is ".jbroot-" followed by 16 hex digits whose low byte is the XOR of the
@@ -352,8 +355,45 @@ func ensureRootHideBase(root *os.Root, rootPath string, run func(string, ...stri
 	return nil
 }
 
+func ensureRootHideShim(root *os.Root, shimPath string) error {
+	if shimPath == "" {
+		return nil
+	}
+	if err := root.MkdirAll("usr/lib", 0755); err != nil {
+		return err
+	}
+	return copyHostFileIfMissing(root, shimPath, "usr/lib/libroothide.dylib", 0755)
+}
+
+// Irisin checks <irisin.app>/.jbroot/usr/lib/libroothide.dylib (jbroot("/"))
+// when its bundle is installed via TrollStore outside .jbroot-<16HEX>.
+func linkIrisinAppJBRoot(appPath, jbRootPath string) error {
+	if appPath == "" || jbRootPath == "" {
+		return nil
+	}
+	linkPath := filepath.Join(appPath, ".jbroot")
+	st, err := os.Lstat(linkPath)
+	if err == nil {
+		if st.Mode()&fs.ModeSymlink == 0 {
+			return fmt.Errorf("irisin .jbroot is not a symlink")
+		}
+		if cur, e := os.Readlink(linkPath); e == nil && cur == jbRootPath {
+			return nil
+		}
+		if err := os.Remove(linkPath); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return os.Symlink(jbRootPath, linkPath)
+}
+
 func repairRootHide(root *os.Root, rootPath string, run func(string, ...string) ([]byte, error)) error {
 	if err := ensureRootHideLinks(root); err != nil {
+		return err
+	}
+	if err := ensureRootHideShim(root, roothideShimHostPath); err != nil {
 		return err
 	}
 	return ensureRootHideBase(root, rootPath, run)

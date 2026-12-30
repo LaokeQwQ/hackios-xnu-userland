@@ -25,6 +25,8 @@
 	</dict>
 	<key>ProcessType</key>
 	<string>Adaptive</string>
+	<key>ExitTimeOut</key>
+	<integer>3</integer>
 	<key>StandardErrorPath</key>
 	<string>/private/var/log/annibale_mtpd.log</string>
 </dict>

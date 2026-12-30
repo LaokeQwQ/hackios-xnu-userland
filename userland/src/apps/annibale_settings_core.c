@@ -629,14 +629,17 @@ ann_settings_serialize_plist(const struct ann_settings_state *st, char *buf, siz
 	size_t pos = 0;
 	buf[0] = '\0';
 
-	if (append_fmt(buf, cap, &pos,
+	char hdr[256];
+	int hn = snprintf(hdr, sizeof(hdr),
 	    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
 	    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
 	    "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
 	    "<plist version=\"1.0\">\n"
 	    "<dict>\n"
 	    "\t<key>schema_version</key>\n"
-	    "\t<integer>2</integer>\n") != 0) {
+	    "\t<integer>%d</integer>\n",
+	    ANN_SETTINGS_SCHEMA_VERSION);
+	if (hn <= 0 || (size_t)hn >= sizeof(hdr) || append_fmt(buf, cap, &pos, hdr) != 0) {
 		return -1;
 	}
 
@@ -674,6 +677,12 @@ is_v1_promoted_zero_default(enum ann_setting_id id)
 	    id == ANN_SET_FB_RELBUF ||
 	    id == ANN_SET_FB_FRAMEPHASE ||
 	    id == ANN_SET_LAUNCH_BOOST;
+}
+
+static bool
+is_v2_promoted_zero_default(enum ann_setting_id id)
+{
+	return id == ANN_SET_ADRENO8_GOVERNOR;
 }
 
 static const char *
@@ -812,12 +821,17 @@ ann_settings_parse_plist_version(const char *xml, size_t len, struct ann_setting
 	}
 
 	bool migrate_v1 = (saw_schema && schema_ver == 1);
+	bool migrate_v2 = (saw_schema && schema_ver <= 2);
 	for (size_t i = 0; i < ANN_SET_COUNT; i++) {
 		if (!present[i]) {
 			continue;
 		}
-		/* Legacy dense v1 plists wrote every default 0 to disk; drop stale promoted v1 defaults. */
+		/* Legacy v1 plists wrote every default 0 to disk; v2 plists may carry a stale
+		 * adreno8_governor=0 that keeps the GPU at 160 MHz under 30 fps camera preview. */
 		if (migrate_v1 && is_v1_promoted_zero_default((enum ann_setting_id)i) && raw_vals[i] == 0) {
+			continue;
+		}
+		if (migrate_v2 && is_v2_promoted_zero_default((enum ann_setting_id)i) && raw_vals[i] == 0) {
 			continue;
 		}
 		parsed.values[i] = raw_vals[i];

@@ -1064,9 +1064,11 @@ main(int argc, char **argv)
 	const char *cmd = (argc >= 2) ? argv[1] : "--daemon";
 
 	if (strcmp(cmd, "--daemon") == 0) {
+		struct sigaction sa = { 0 };
+		sa.sa_handler = on_signal;
 		signal(SIGPIPE, SIG_IGN);
-		signal(SIGTERM, on_signal);
-		signal(SIGINT, on_signal);
+		(void)sigaction(SIGTERM, &sa, NULL);
+		(void)sigaction(SIGINT, &sa, NULL);
 
 		(void)ann_settingsd_load_and_apply_boot(&ctx);
 		fprintf(stderr, "annibale-settingsd: boot-apply ok=%u skipped=%u err=%u\n",

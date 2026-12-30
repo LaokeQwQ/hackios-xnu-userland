@@ -8,6 +8,7 @@
 #include <mach/mach_time.h>
 #include <pthread.h>
 #include <pthread/qos.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -296,6 +297,7 @@ service_store_property(struct service *srv, CFStringRef key, CFTypeRef value)
  * button.)
  */
 static _Atomic int touch_mode;
+static _Atomic int64_t mag_report_interval_cache_us = -1;
 static _Atomic int prox_detection_mode = -1;
 static _Atomic uint32_t prox_mode_generation;
 
@@ -473,6 +475,7 @@ service_set_property(__unused void *target, void *refcon, IOHIDServiceClientRef 
             double asked = -1;
             if (CFNumberGetValue(value, kCFNumberDoubleType, &asked) && asked >= 0 &&
                 asked < 4294967295.0) {
+                atomic_store(&mag_report_interval_cache_us, (int64_t)asked);
                 input26_mag_set_report_interval((int64_t)asked);
                 say("input26: magnetometer report interval us=%.0f\n", asked);
             }
@@ -708,7 +711,8 @@ make_service_ext(IOHIDEventSystemClientRef client, const char *product, int page
 	CFDictionarySetValue(properties, CFSTR("ProductID"), zero);
 	if (page == HID_PAGE_SPU_MOTION ||
 	    (page == HID_PAGE_APPLE_VENDOR &&
-	    (usage == HID_USAGE_APPLE_ACCEL || usage == HID_USAGE_APPLE_GYRO)) ||
+	    (usage == HID_USAGE_APPLE_ACCEL || usage == HID_USAGE_APPLE_GYRO ||
+	    usage == HID_USAGE_APPLE_MAG)) ||
 	    (page == HID_PAGE_SENSOR && usage == HID_USAGE_DEVICE_ORIENTATION)) {
 		plugin_types = CFDictionaryCreateMutable(NULL, 3, &kCFTypeDictionaryKeyCallBacks,
 		    &kCFTypeDictionaryValueCallBacks);
@@ -966,8 +970,11 @@ input_run(void)
         dispatch_release(hid_queue);
         return 1;
     }
-    start_motion_services(client, prox_service);
-    if (mag_enabled) input26_mag_start(client);
+    uint64_t next_spu_id = start_motion_services(client, prox_service);
+    if (mag_enabled) {
+        bind_spu_id(next_spu_id, "magnetometer predicted");
+        input26_mag_start(client);
+    }
     start_thermal_service(client);
     start_sensor_reader(client, prox_service, mag_enabled);
     screen = make_service(client, "Annibale touch screen", HID_PAGE_DIGITIZER, HID_USAGE_TOUCH_SCREEN, true);
@@ -1000,8 +1007,18 @@ _Static_assert(offsetof(struct virtual_service_callbacks, setProperty) == 0x10, 
 _Static_assert(offsetof(struct virtual_service_callbacks, copyProperty) == 0x18, "copyProperty offset");
 _Static_assert(offsetof(struct virtual_service_callbacks, copyMatchingEvent) == 0x30, "copyMatchingEvent offset");
 
+static void
+input26_on_term(__unused int sig)
+{
+    _exit(0);
+}
+
 int main(void)
 {
+    struct sigaction sa = { 0 };
+    sa.sa_handler = input26_on_term;
+    (void)sigaction(SIGTERM, &sa, NULL);
+    (void)sigaction(SIGINT, &sa, NULL);
     say("input26: standalone pid=%d device=%s callbacks=2\n", getpid(), ANNIBALE_TOUCH_DEVICE);
     return input_run();
 }

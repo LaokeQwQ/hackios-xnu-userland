@@ -33,6 +33,12 @@ bind_spu_id(uint64_t registry_id, const char *name)
 	close(fd);
 }
 
+void
+input26_bind_spu_id(uint64_t registry_id, const char *name)
+{
+	bind_spu_id(registry_id, name);
+}
+
 static IOHIDServiceClientRef
 make_spu_motion_service(IOHIDEventSystemClientRef client, const char *product, uint16_t usage,
     uint64_t predicted_id)
@@ -401,7 +407,7 @@ poll_motion(void)
 	return false;
 }
 
-static void
+static uint64_t
 start_motion_services(IOHIDEventSystemClientRef client, IOHIDServiceClientRef prox_service)
 {
 	reset_motion_fusion();
@@ -465,4 +471,5 @@ start_motion_services(IOHIDEventSystemClientRef client, IOHIDServiceClientRef pr
 	    (unsigned long long)spu6_registry_id, (unsigned long long)pedometer_state.registry_id);
 	say("input26: motion services accel=%p gyro=%p\n",
 	    (void *)motion_accel_service, (void *)motion_gyro_service);
+	return next_registry_id;
 }

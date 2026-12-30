@@ -398,17 +398,17 @@ static void test_plist_persistence(const char *tmpdir) {
     assert(ann_settings_parse_plist(ring, strlen(ring), &loaded));
     assert(loaded.values[ANN_SET_FOD_STYLE] == ANN_FOD_STYLE_MINIMAL_RING);
 
-    /* Sparse v2 defaults-only serialization emits only schema_version=2 and parses cleanly. */
+    /* Sparse v3 defaults-only serialization emits only schema_version=3 and parses cleanly. */
     ann_settings_init_defaults(&st);
     char def_xml[2048];
     int def_len = ann_settings_serialize_plist(&st, def_xml, sizeof(def_xml));
     assert(def_len > 0);
-    assert(strstr(def_xml, "<key>schema_version</key>\n\t<integer>2</integer>") != NULL);
+    assert(strstr(def_xml, "<key>schema_version</key>\n\t<integer>3</integer>") != NULL);
     assert(strstr(def_xml, "<key>fb_pcc</key>") == NULL);
     assert(strstr(def_xml, "<key>fb_overlay</key>") == NULL);
     int32_t parsed_ver = 0;
     assert(ann_settings_parse_plist_version(def_xml, (size_t)def_len, &loaded, &parsed_ver));
-    assert(parsed_ver == 2);
+    assert(parsed_ver == 3);
     assert(loaded.values[ANN_SET_FB_PCC] == 1);
 
     ann_settings_init_defaults(&st);
@@ -430,7 +430,7 @@ static void test_plist_persistence(const char *tmpdir) {
 
     assert(ann_settings_save_plist(ppath, &st) == 0);
     assert(ann_settings_load_plist_version(ppath, &loaded, &parsed_ver) == 0);
-    assert(parsed_ver == 2);
+    assert(parsed_ver == 3);
     assert(loaded.values[ANN_SET_FB_OVERLAY] == 2);
     assert(loaded.values[ANN_SET_FB_OVERLAY_ITEMS] == 5);
     assert(loaded.values[ANN_SET_LAUNCH_BOOST] == 0);
@@ -511,23 +511,49 @@ static void test_plist_persistence(const char *tmpdir) {
     assert(mig_ctx.state.values[ANN_SET_ANNIBALE_USB] == 1);
     assert(mig_ctx.state.values[ANN_SET_FOD_STYLE] == ANN_FOD_STYLE_MINIMAL_RING);
     assert(mig_ctx.state.values[ANN_SET_MESCAL_ENABLED] == 0);
-    /* On-disk file was atomically migrated to sparse schema_version=2. */
+    /* On-disk file was atomically migrated to sparse schema_version=3. */
     assert(ann_settings_load_plist_version(v1path, &loaded, &parsed_ver) == 0);
-    assert(parsed_ver == 2);
+    assert(parsed_ver == 3);
     assert(loaded.values[ANN_SET_FB_PCC] == 1);
     assert(loaded.values[ANN_SET_FB_OVERLAY] == 1);
     assert(loaded.values[ANN_SET_ANNIBALE_USB] == 1);
 
-    /* Explicit schema_version=2 opt-out (fb_pcc=0, launch_boost=0) survives reboot and IS applied. */
+    /* Legacy schema_version=2 plist with stale adreno8_governor=0 promotes to 1 while keeping other v2 opt-outs. */
+    char v2path[512];
+    snprintf(v2path, sizeof(v2path), "%s/legacy-v2.plist", tmpdir);
+    FILE *v2f = fopen(v2path, "w");
+    assert(v2f != NULL);
+    fputs("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+          "<plist version=\"1.0\"><dict>\n"
+          "\t<key>schema_version</key><integer>2</integer>\n"
+          "\t<key>adreno8_governor</key><integer>0</integer>\n"
+          "\t<key>fb_pcc</key><false/>\n"
+          "</dict></plist>\n", v2f);
+    fclose(v2f);
+    snprintf(mig_ctx.plist_path, sizeof(mig_ctx.plist_path), "%s", v2path);
+    memset(&mig_mock, 0, sizeof(mig_mock));
+    assert(ann_settingsd_load_and_apply_boot(&mig_ctx) == 0);
+    assert(mig_ctx.state.values[ANN_SET_ADRENO8_GOVERNOR] == 1);
+    assert(mig_mock.governor_writes == 0);
+    assert(mig_ctx.state.values[ANN_SET_FB_PCC] == 0);
+    assert(mig_mock.fb_pcc_writes == 1 && mig_mock.last_fb_pcc == 0);
+    assert(ann_settings_load_plist_version(v2path, &loaded, &parsed_ver) == 0);
+    assert(parsed_ver == 3 && loaded.values[ANN_SET_ADRENO8_GOVERNOR] == 1 && loaded.values[ANN_SET_FB_PCC] == 0);
+    snprintf(mig_ctx.plist_path, sizeof(mig_ctx.plist_path), "%s", v1path);
+
+    /* Explicit schema_version=3 opt-out (fb_pcc=0, launch_boost=0, adreno8_governor=0) survives reboot and IS applied. */
     assert(ann_settings_set_value(&mig_ctx.state, ANN_SET_FB_PCC, 0));
     assert(ann_settings_set_value(&mig_ctx.state, ANN_SET_LAUNCH_BOOST, 0));
+    assert(ann_settings_set_value(&mig_ctx.state, ANN_SET_ADRENO8_GOVERNOR, 0));
     assert(ann_settings_save_plist(v1path, &mig_ctx.state) == 0);
     memset(&mig_mock, 0, sizeof(mig_mock));
     assert(ann_settingsd_load_and_apply_boot(&mig_ctx) == 0);
     assert(mig_ctx.state.values[ANN_SET_FB_PCC] == 0);
     assert(mig_ctx.state.values[ANN_SET_LAUNCH_BOOST] == 0);
+    assert(mig_ctx.state.values[ANN_SET_ADRENO8_GOVERNOR] == 0);
     assert(mig_mock.fb_pcc_writes == 1 && mig_mock.last_fb_pcc == 0);
     assert(mig_mock.launch_boost_writes == 1 && mig_mock.last_launch_boost == 0);
+    assert(mig_mock.governor_writes == 1);
 
     /* Corrupt/truncated plist heals back to factory defaults */
     char badpath[512];
@@ -890,7 +916,7 @@ int main(int argc, char **argv) {
 
 def verify_plist_with_python(plist_path: Path) -> None:
     data = plistlib.loads(plist_path.read_bytes())
-    assert data["schema_version"] == 2
+    assert data["schema_version"] == 3
     assert data["fb_overlay"] == 2
     assert data["fb_overlay_items"] == 5
     assert data["launch_boost"] is False

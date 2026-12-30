@@ -410,6 +410,7 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 		libannibale-media.dylib libannibale-vt.dylib libannibale-store.dylib \
 		libannibale-store26.dylib libannibale-fp26.dylib libannibale-chrono26.dylib \
 		libannibale-fairplay.dylib libannibale-app.dylib libannibale-tweaks.dylib \
+		libannibale-roothide-shim.dylib \
 		libannibalemetal.dylib libannibale-bb.dylib libBKDM1.dylib; do
 		[ -f obj/$l ] && cp obj/$l root/lib/
 	done

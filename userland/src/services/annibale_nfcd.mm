@@ -796,8 +796,14 @@ static void anfc_attach_protocol(Class cls, const char *protoName) {
 int main(int argc, char *argv[]) {
 	(void)argc; (void)argv;
 	signal(SIGPIPE, SIG_IGN);
+	signal(SIGTERM, SIG_IGN);
 	@autoreleasepool {
 		g_hwQueue = dispatch_queue_create("com.annibale.nfcd.hw", DISPATCH_QUEUE_SERIAL);
+		static dispatch_source_t gTermSrc = nil;
+		gTermSrc = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0,
+		    dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0));
+		dispatch_source_set_event_handler(gTermSrc, ^{ _exit(0); });
+		dispatch_resume(gTermSrc);
 
 		/* Load stock CoreNFC & libnfshared from dyld_shared_cache so XPC interfaces & models match 100% */
 		(void)dlopen("/usr/lib/libnfshared.dylib", RTLD_NOW | RTLD_GLOBAL);

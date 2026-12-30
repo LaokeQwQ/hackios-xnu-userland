@@ -595,7 +595,7 @@ code = "\n".join((
     block("static IOHIDEventRef\nservice_copy_event", "static Boolean\nservice_set_property"),
     environment,
     block("static IOHIDServiceClientRef motion_accel_service", "static void\nspu_registry_id"),
-    block("static IOHIDEventRef\ncreate_motion_event(", "static void\nstart_motion_services"),
+    block("static IOHIDEventRef\ncreate_motion_event(", "static uint64_t\nstart_motion_services"),
     TESTS,
 ))
 with tempfile.TemporaryDirectory(prefix="input26-poll-") as tmp:

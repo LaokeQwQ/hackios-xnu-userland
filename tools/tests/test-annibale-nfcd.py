@@ -28,8 +28,8 @@ struct mock_bus {
 	uint8_t t4t_cc[15];
 	uint8_t t4t_ndef[128];
 	uint16_t t4t_sel_fid;
-	/* Mock T2T state (pages 0..31 = 128 B) */
-	uint8_t t2t_mem[128];
+	/* Mock T2T state (pages 0..63 = 256 B; covers 144 B CC + trailing 16 B reads) */
+	uint8_t t2t_mem[256];
 	/* Mock T3T state */
 	uint8_t t3t_aib[16];
 	uint8_t t3t_blk1[16];

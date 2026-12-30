@@ -141,10 +141,12 @@ ann_settingsd_load_and_apply_boot(struct ann_daemon_ctx *ctx)
 		memset(&ctx->last_boot, 0, sizeof(ctx->last_boot));
 		if (args_rc == 0 && rc == 0) rc = set_next_safemode(ctx, "");
 	} else {
-		if (load_rc == 0 && schema_ver == 1) {
+		(void)ann_roothide_repair_irisin_boot(&ctx->jb_paths);
+		if (load_rc == 0 && schema_ver > 0 && schema_ver < ANN_SETTINGS_SCHEMA_VERSION) {
 			int mig_rc = ann_settings_save_plist(ctx->plist_path, &ctx->state);
 			if (mig_rc != 0) {
-				fprintf(stderr, "annibale-settingsd: schema v1->v2 migration save rc=%d\n", mig_rc);
+				fprintf(stderr, "annibale-settingsd: schema v%d->v%d migration save rc=%d\n",
+				    schema_ver, ANN_SETTINGS_SCHEMA_VERSION, mig_rc);
 			}
 		}
 		ann_settingsd_apply_all(ctx, true, ANN_GROUP_COUNT, &ctx->last_boot);

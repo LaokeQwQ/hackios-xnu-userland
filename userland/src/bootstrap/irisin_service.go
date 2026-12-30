@@ -151,12 +151,18 @@ func (in installation) irisinService(action string) error {
 			return err
 		}
 		if layout == "RootHide" {
+			if appPath, aerr := in.appPath(); aerr == nil && appPath != "" {
+				_ = linkIrisinAppJBRoot(appPath, fullPath)
+			}
 			return repairRootHide(root, fullPath, in.run)
 		}
 		return nil
 	case "serve-irisin":
 		if layout == "RootHide" {
 			_ = repairRootHide(root, fullPath, in.run)
+			if appPath, aerr := in.appPath(); aerr == nil && appPath != "" {
+				_ = linkIrisinAppJBRoot(appPath, fullPath)
+			}
 		}
 		daemon := filepath.Join(fullPath, "usr/libexec/irisind")
 		return syscall.Exec(daemon, []string{daemon}, os.Environ())

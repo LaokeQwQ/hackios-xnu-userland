@@ -1026,9 +1026,11 @@ void on_sig(int) { g_stop.store(true); }
 
 int main(int argc, char** argv) {
   @autoreleasepool {
+    struct sigaction sa = {};
+    sa.sa_handler = on_sig;
     signal(SIGPIPE, SIG_IGN);
-    signal(SIGTERM, on_sig);
-    signal(SIGINT, on_sig);
+    (void)sigaction(SIGTERM, &sa, nullptr);
+    (void)sigaction(SIGINT, &sa, nullptr);
 
     uint16_t port = kDefaultPort;
     std::string state_dir = kDefaultStateDir;

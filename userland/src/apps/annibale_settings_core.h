@@ -20,7 +20,7 @@ extern "C" {
 #define ANN_SETTINGS_SOCK_DEFAULT       "/private/var/run/annibale-settingsd.sock"
 #define ANN_SETTINGS_NVRAM_KEY          "annibale-boot-args"
 #define ANN_SETTINGS_FOD_STYLE_NOTIFY   "com.annibale.fod.style"
-#define ANN_SETTINGS_SCHEMA_VERSION     2
+#define ANN_SETTINGS_SCHEMA_VERSION     3
 
 /* K90 logical display geometry & factory Dynamic Island defaults (MiniFramebufferIsland.h). */
 #define ANN_ISLAND_DISPLAY_W            1206

@@ -26,6 +26,8 @@
 	</dict>
 	<key>ThrottleInterval</key>
 	<integer>5</integer>
+	<key>ExitTimeOut</key>
+	<integer>3</integer>
 	<key>StandardOutPath</key>
 	<string>/dev/null</string>
 	<key>StandardErrorPath</key>

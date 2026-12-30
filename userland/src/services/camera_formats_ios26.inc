@@ -119,6 +119,7 @@ output_info(int width, int height, double max_fps)
 	    !put(o, "SashimiRawPixelFormat", number_i(PF_BGRA)) ||
 	    !put(o, "SushiRawPixelFormat", number_i(PF_BGRA)) ||
 	    !put(o, "FocusPixelDataSupported", CFRetain(kCFBooleanFalse)) ||
+	    !put(o, "CameraIntrinsicMatrixDeliverySupported", CFRetain(kCFBooleanTrue)) ||
 	    !put(o, "GeometricDistortionCorrectionSupported", CFRetain(kCFBooleanTrue))) {
 		CFRelease(o);
 		return NULL;
@@ -215,6 +216,7 @@ native_format(const struct annibale_camera_profile *profile, uint32_t width, uin
 	    !put(f, "SashimiRawPixelFormat", number_i(PF_BGRA)) ||
 	    !put(f, "SushiRawPixelFormat", number_i(PF_BGRA)) ||
 	    !put(f, "FocusPixelDataSupported", CFRetain(kCFBooleanFalse)) ||
+	    !put(f, "CameraIntrinsicMatrixDeliverySupported", CFRetain(kCFBooleanTrue)) ||
 	    !put(f, "SensorCropWidth", number_i(profile->width)) ||
 	    !put(f, "SensorCropHeight", number_i(profile->height)) ||
 	    !put(f, "PreGDCSensorCropWidth", number_i(profile->width)) ||
@@ -263,6 +265,7 @@ v57_stream_format(const struct ios26_stream_format_spec *sp, double field_of_vie
 	    !put(f, "SashimiRawPixelFormat", number_i(PF_BGRA)) ||
 	    !put(f, "SushiRawPixelFormat", number_i(PF_BGRA)) ||
 	    !put(f, "FocusPixelDataSupported", CFRetain(kCFBooleanFalse)) ||
+	    !put(f, "CameraIntrinsicMatrixDeliverySupported", CFRetain(kCFBooleanTrue)) ||
 	    !put(f, "SensorCropWidth", number_i(sp->sensor_w)) ||
 	    !put(f, "SensorCropHeight", number_i(sp->sensor_h)) ||
 	    !put(f, "PreGDCSensorCropWidth", number_i(sp->sensor_w)) ||
@@ -401,4 +404,25 @@ output_config_geometry(CFDictionaryRef config, uint32_t *pf, uint32_t *width, ui
 			}
 		}
 	}
+}
+
+/* Column-major simd_float3x3 (3 x float4 = 48 bytes) matching Apple's
+ * kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix ("CameraIntrinsicMatrix"). */
+static CFDataRef
+camera_intrinsic_matrix_data(size_t width, size_t height, double hfov_deg)
+{
+	if (width == 0 || height == 0) {
+		return NULL;
+	}
+	double fov = (hfov_deg > 10.0 && hfov_deg < 170.0) ? hfov_deg : 69.4;
+	double half_rad = (fov * 3.14159265358979323846 / 180.0) * 0.5;
+	float f = (float)(((double)width * 0.5) / tan(half_rad));
+	float cx = (float)((double)width * 0.5);
+	float cy = (float)((double)height * 0.5);
+	float mat[12] = {
+		f,    0.0f, 0.0f, 0.0f,
+		0.0f, f,    0.0f, 0.0f,
+		cx,   cy,   1.0f, 0.0f,
+	};
+	return CFDataCreate(NULL, (const UInt8 *)mat, (CFIndex)sizeof(mat));
 }

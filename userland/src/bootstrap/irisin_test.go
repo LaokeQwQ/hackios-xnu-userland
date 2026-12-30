@@ -257,6 +257,57 @@ func TestRootHideNameAndLinks(t *testing.T) {
 	}
 }
 
+func TestRootHideShimAndIrisinAppLink(t *testing.T) {
+	jbDir := t.TempDir()
+	root, err := os.OpenRoot(jbDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+
+	shimSrc := filepath.Join(t.TempDir(), "libannibale-roothide-shim.dylib")
+	if err := os.WriteFile(shimSrc, []byte("SHIM_BYTES"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureRootHideShim(root, shimSrc); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(jbDir, "usr/lib/libroothide.dylib"))
+	if err != nil || string(got) != "SHIM_BYTES" {
+		t.Fatalf("libroothide.dylib = %q (%v)", string(got), err)
+	}
+
+	// Never overwrite an existing libroothide.dylib (e.g. real RootHide library).
+	if err := os.WriteFile(filepath.Join(jbDir, "usr/lib/libroothide.dylib"), []byte("REAL_ROOTHIDE"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureRootHideShim(root, shimSrc); err != nil {
+		t.Fatal(err)
+	}
+	got, err = os.ReadFile(filepath.Join(jbDir, "usr/lib/libroothide.dylib"))
+	if err != nil || string(got) != "REAL_ROOTHIDE" {
+		t.Fatalf("existing libroothide.dylib overwritten: %q (%v)", string(got), err)
+	}
+
+	// Verify linkIrisinAppJBRoot creates and updates <irisin.app>/.jbroot cleanly.
+	appDir := filepath.Join(t.TempDir(), "irisin.app")
+	if err := os.MkdirAll(appDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := linkIrisinAppJBRoot(appDir, "/old/jbroot"); err != nil {
+		t.Fatal(err)
+	}
+	if target, err := os.Readlink(filepath.Join(appDir, ".jbroot")); err != nil || target != "/old/jbroot" {
+		t.Fatalf("initial .jbroot = %q (%v)", target, err)
+	}
+	if err := linkIrisinAppJBRoot(appDir, jbDir); err != nil {
+		t.Fatal(err)
+	}
+	if target, err := os.Readlink(filepath.Join(appDir, ".jbroot")); err != nil || target != jbDir {
+		t.Fatalf("updated .jbroot = %q (%v)", target, err)
+	}
+}
+
 func TestIrisinDeviceState(t *testing.T) {
 	if runtime.GOOS != "ios" {
 		t.Skip("requires the device settings service")

@@ -547,6 +547,15 @@ attach_metadata(struct stream *s, struct output *out, CVPixelBufferRef pb, CFDic
 	}
 	CVBufferSetAttachment(pb, md_attachment, m, kCVAttachmentMode_ShouldPropagate);
 	CFRelease(m);
+	if (s->intrinsic_matrix_enabled || out->intrinsic_matrix_enabled) {
+		CFDataRef intr = camera_intrinsic_matrix_data(
+		    CVPixelBufferGetWidth(pb), CVPixelBufferGetHeight(pb), s->camera->field_of_view);
+		if (intr != NULL) {
+			CVBufferSetAttachment(pb, CFSTR("CameraIntrinsicMatrix"), intr,
+			    kCVAttachmentMode_ShouldPropagate);
+			CFRelease(intr);
+		}
+	}
 }
 
 /* Kept only during an explicitly traced stream. Sensor and handler timestamps
@@ -1029,6 +1038,13 @@ stream_add_attachments(CMBaseObjectRef o, CMSampleBufferRef sbuf, CFDictionaryRe
 	CMSetAttachment(sbuf, md_attachment, m, kCMAttachmentMode_ShouldPropagate);
 	CFRelease(m);
 	CFRelease(ours);
+	if (image != NULL) {
+		CFTypeRef intr = CVBufferCopyAttachment(image, CFSTR("CameraIntrinsicMatrix"), NULL);
+		if (intr != NULL) {
+			CMSetAttachment(sbuf, CFSTR("CameraIntrinsicMatrix"), intr, kCMAttachmentMode_ShouldPropagate);
+			CFRelease(intr);
+		}
+	}
 	return 0;
 }
 

@@ -43,6 +43,8 @@ static uint32_t mock_dispatch_count;
 static double mock_last_xyz[3];
 static uint64_t mock_last_ts;
 static uint64_t mock_abs_time = 1000000ULL;
+static uint64_t mock_bound_spu_id;
+static CFNumberRef mock_reg_id_num;
 
 struct mock_snap_v1 {
     uint64_t received_at;
@@ -86,6 +88,18 @@ IOHIDServiceClientRef make_service_ext(IOHIDEventSystemClientRef client, const c
     int page, int usage, bool display, bool require_open) {
     (void)client; (void)product; (void)page; (void)usage; (void)display; (void)require_open;
     return (IOHIDServiceClientRef)(uintptr_t)0x1234;
+}
+CFTypeRef IOHIDServiceClientGetRegistryID(IOHIDServiceClientRef service) {
+    (void)service;
+    if (!mock_reg_id_num) {
+        long long id = 0x100000420LL;
+        mock_reg_id_num = CFNumberCreate(NULL, kCFNumberLongLongType, &id);
+    }
+    return mock_reg_id_num;
+}
+void input26_bind_spu_id(uint64_t registry_id, const char *name) {
+    (void)name;
+    mock_bound_spu_id = registry_id;
 }
 IOHIDEventRef IOHIDEventCreateCompassEvent(CFAllocatorRef alloc, uint64_t ts,
     double x, double y, double z, uint32_t options) {
@@ -140,6 +154,7 @@ static void feed_sample(uint32_t seq, uint64_t status, double x, double y, doubl
 
 int main(void) {
     input26_mag_start(NULL);
+    assert(mock_bound_spu_id == 0x100000420ULL);
     assert(input26_mag_copy_event(HID_EVENT_TYPE_MAG) == NULL);
 
     /* 1. Stationary / planar points must NOT trigger a bad hard-iron fit. */

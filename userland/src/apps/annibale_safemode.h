@@ -109,6 +109,8 @@ int  ann_jb_reconcile_boot(const struct ann_jb_paths *paths, bool boot_safemode)
 int  ann_jb_set_enabled(const struct ann_jb_paths *paths, bool enabled, bool boot_safemode);
 int  ann_jb_set_tweaks_enabled(const struct ann_jb_paths *paths, bool enabled);
 int  ann_jb_wipe(const struct ann_jb_paths *paths);
+int  ann_roothide_repair_irisin_at(const struct ann_jb_paths *paths, const char *shim_src);
+int  ann_roothide_repair_irisin_boot(const struct ann_jb_paths *paths);
 
 /* Read-only masked SerialNumber formatter. */
 void ann_device_mask_serial(const char *raw_serial, char *out, size_t cap);

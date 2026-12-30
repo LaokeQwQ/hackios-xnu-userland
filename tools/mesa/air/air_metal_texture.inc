@@ -632,8 +632,9 @@ rwa_texture_set_view_slices(struct rwa_texture *texture, unsigned mtl_type,
 {
    if (!texture || !texture->res)
       return;
-   unsigned max_layers = mtl_type == RWA_TYPE_3D ? texture->res->depth0
-      : texture->res->array_size ? texture->res->array_size : 1u;
+   unsigned max_layers = texture->res->target == PIPE_TEXTURE_3D
+      ? MAX2(texture->res->depth0 >> texture->first_level, 1u)
+      : (texture->res->array_size ? texture->res->array_size : 1u);
    unsigned base = texture->first_layer + first_slice;
    if (base >= max_layers)
       return;
@@ -643,6 +644,8 @@ rwa_texture_set_view_slices(struct rwa_texture *texture, unsigned mtl_type,
    texture->shape.type = mtl_type;
    texture->first_layer = base;
    texture->layers = count;
+   if (mtl_type != RWA_TYPE_3D && texture->shape.depth > 1u)
+      texture->shape.depth = 1u;
    if (mtl_type == RWA_TYPE_1D_ARRAY || mtl_type == RWA_TYPE_2D_ARRAY)
       texture->shape.array_length = count;
    else if (mtl_type == RWA_TYPE_CUBE_ARRAY)

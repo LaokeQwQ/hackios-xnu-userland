@@ -366,7 +366,14 @@ func (in installation) install(parent *os.Root, version string) (err error) {
 		if err != nil {
 			return err
 		}
-		return os.Rename(in.staging(), filepath.Join(in.roothideParent, jbName))
+		jbRootPath := filepath.Join(in.roothideParent, jbName)
+		if err = os.Rename(in.staging(), jbRootPath); err != nil {
+			return err
+		}
+		if appPath, aerr := in.appPath(); aerr == nil && appPath != "" {
+			_ = linkIrisinAppJBRoot(appPath, jbRootPath)
+		}
+		return nil
 	}
 	if err = parent.Chmod(stageDir, 0755); err != nil {
 		return err
